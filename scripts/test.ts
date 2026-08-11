@@ -266,6 +266,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "autopilot: calls generation services without draft/image HTTP", fn: testAutopilotGenerationBoundary },
   { name: "sse-client: parses split, CRLF, and multiline events", fn: testSseClientParser },
   { name: "accessibility: keeps dialog, tabs, and route boundaries", fn: testUiAccessibilityContracts },
+  { name: "theme: named spacing keys never shadow the max-w scale", fn: testThemeSpacingNamespace },
   { name: "home: preserves topic grouping and publish progress helpers", fn: testHomePureHelpers },
   { name: "home: keeps extracted modules independent from HomeClient", fn: testHomeModuleBoundaries },
   { name: "session: every naver entry point ensures the login session", fn: testNaverSessionGuardCoverage },
@@ -1835,6 +1836,19 @@ async function testUiAccessibilityContracts() {
     regenerateRoute.indexOf('if (result.status !== "done")') < regenerateRoute.indexOf('SELECT payload FROM draft_body_images'),
     "failed regeneration must return before overwriting cached payload"
   );
+}
+
+// Tailwind v4의 `--spacing-*`는 단순 변수가 아니라 **네임스페이스**다. `--spacing-md`를
+// 정의하면 `p-md`만 생기는 게 아니라 `max-w-md`·`min-w-md`까지 그 값으로 재정의되어
+// 기본 `--container-md`(28rem)를 덮는다. 실제로 `--spacing-md: 0.5rem` 때문에
+// `max-w-md`가 8px이 되어 `EmptyState` 설명문이 한 글자씩 세로로 흘렀고,
+// 오류 화면 3곳의 `max-w-xl`은 16px, 카테고리 셀렉트의 `max-w-xs`는 2px이었다.
+// 폭이 조용히 붕괴할 뿐 예외가 없어 빌드·타입 검사에 전혀 걸리지 않는다.
+async function testThemeSpacingNamespace() {
+  const css = await fs.readFile(path.join(process.cwd(), "src/app/globals.css"), "utf8");
+  // `--spacing` 자체(기본 단위 재정의)는 허용하고, 이름이 붙은 파생 키만 막는다.
+  const named = css.match(/^\s*--spacing-[a-z0-9-]+\s*:/gim) ?? [];
+  assert.deepEqual(named, [], `globals.css가 이름 붙은 --spacing-* 키를 정의한다(max-w 스케일을 덮는다): ${named.join(" ")}`);
 }
 
 function testHomePureHelpers() {

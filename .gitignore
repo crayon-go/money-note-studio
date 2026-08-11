@@ -48,3 +48,7 @@ next-env.d.ts
 /.playwright-session/
 # 백업에 세션 쿠키(naver.json) 등 민감 파일이 포함되므로 git에 올리지 않는다.
 /backups/
+
+# Playwright MCP가 브라우저 확인 중에 남기는 스냅샷·콘솔 로그. 화면에 실제 계정
+# ID·블로그 문구가 그대로 찍히므로 저장소에 올리지 않는다.
+/.playwright-mcp/

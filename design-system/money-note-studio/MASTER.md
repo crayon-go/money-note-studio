@@ -78,6 +78,8 @@
 
 *Density: 9/10 — Dense / Dashboard*
 
+> ⛔ **이 표를 CSS 토큰으로 옮기지 않았다.** Tailwind v4에서 `--spacing-md` 같은 이름 붙은 키는 **네임스페이스**라 `p-md`만 만드는 게 아니라 `max-w-md`·`max-w-xl`·`max-w-xs`까지 같은 값으로 덮는다. 실제로 그렇게 정의해 둔 동안 `max-w-md`가 28rem이 아니라 8px이 되어 `EmptyState` 설명문이 한 글자씩 세로로 흘렀다(오류 화면 `max-w-xl`은 16px). 예외 없이 폭만 붕괴하므로 빌드·타입·테스트에 걸리지 않는다. 아래 스케일은 **기본 `--spacing`(0.25rem) 위에서 `p-2`(8) `p-3`(12) `p-4`(16)만 골라 쓰는 규칙**으로 지킨다. `scripts/test.ts`가 이름 붙은 키의 재등장을 막는다.
+
 | Token | Value | Usage |
 |-------|-------|-------|
 | `--space-xs` | `2px` / `0.125rem` | Tight gaps |

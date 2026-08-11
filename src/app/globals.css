@@ -134,14 +134,19 @@
   --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
 
   /* ── 간격 (밀도 9/10) ───────────────────────────────────────────────────
-     MASTER.md의 dense 스케일 2–32px. 대시보드라 정보 밀도를 높게 잡는다. */
-  --spacing-xs: 0.125rem;
-  --spacing-sm: 0.25rem;
-  --spacing-md: 0.5rem;
-  --spacing-lg: 0.75rem;
-  --spacing-xl: 1rem;
-  --spacing-2xl: 1.5rem;
-  --spacing-3xl: 2rem;
+     MASTER.md의 dense 스케일 2–32px는 **토큰이 아니라 사용 규칙으로** 지킨다.
+     Tailwind 기본 `--spacing`(0.25rem) 위에서 `p-2`(8) `p-3`(12) `p-4`(16)
+     `gap-2`~`gap-4`만 쓰면 그 스케일이 그대로 나온다.
+
+     ⛔ **`--spacing-md` 같은 이름 붙은 키를 여기에 추가하지 않는다.**
+     `--spacing-*`는 Tailwind v4의 **네임스페이스**라 `p-md`뿐 아니라
+     `max-w-md`·`max-w-xl`·`max-w-xs`까지 같은 키로 만들어낸다. 실제로 그렇게
+     정의해 두는 동안 `max-w-md`가 28rem이 아니라 **0.5rem(8px)**이 되어
+     `EmptyState` 설명문이 한 글자씩 세로로 흘렀고, 오류 페이지 3곳의
+     `max-w-xl`은 16px, 카테고리 셀렉트의 `max-w-xs`는 2px이었다.
+     크래시가 아니라 조용한 폭 붕괴라 빌드·타입·테스트 전부 통과했다.
+     `scripts/test.ts`의 소스 테스트가 재발을 막는다.
+     화면 폭 상한이 필요하면 `--container-*`(max-w-md=28rem 등 기본값)를 쓴다. */
 
   /* ── 그림자 ────────────────────────────────────────────────────────────
      **라이트에서는 그림자가 계층의 주 수단이다.** 다크에서는 검정 그림자가 어두운
