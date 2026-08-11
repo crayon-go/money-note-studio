@@ -377,6 +377,21 @@ async function processMobileBuddyAdd(
       return { status: "skipped", message: "서로이웃 신청 폼이 노출되지 않음(이웃추가만 가능하거나 비공개)" };
     }
 
+    // 서로이웃 신청을 받지 않는 블로그는 라디오가 `disabled`로 렌더된다(probe 2026-08-11 실측:
+    // `<input id="bothBuddyRadio" ng-disabled="true" disabled="disabled">`). 본문에는 "서로이웃을
+    // 신청합니다." 문구가 그대로 남아 있어 위의 폼 노출 검사에 걸리지 않고, `selectMutualNeighbor()`의
+    // 확인 로직도 **라벨 텍스트로 통과한다**. 그대로 진행하면 서로이웃이 아니라 일반 이웃추가가
+    // 제출되고, 그게 "신청 완료"로 집계된다 — 조용히 다른 동작을 하는 자리라 명시적으로 건너뛴다.
+    const mutualDisabled = await page
+      .evaluate(() => {
+        const radio = document.querySelector<HTMLInputElement>("#bothBuddyRadio");
+        return radio ? radio.disabled || radio.getAttribute("ng-disabled") === "true" : false;
+      })
+      .catch(() => false);
+    if (mutualDisabled) {
+      return { status: "skipped", message: "서로이웃 신청을 받지 않는 블로그(신청 항목 비활성)" };
+    }
+
     await selectMutualNeighbor(page);
     await selectGroup(page, groupName);
     await fillRequestMessage(page, message);
@@ -476,13 +491,35 @@ async function selectMutualNeighbor(page: Page) {
   await page.waitForTimeout(1000);
 }
 
-// 그룹 선택 UI는 select#buddyGroupSelect (AngularJS ng-model) — probe(2026-06-12) 실측.
-// option 요소를 JS click()하는 방식은 select 값을 바꾸지 못해 디폴트 '새그룹'으로 남는다.
-// 반드시 selectOption(input+change 이벤트 발생)으로 선택하고, 결과를 검증해 실패 시 throw한다.
+// 그룹 UI는 **두 분기 중 하나만** 렌더된다. AngularJS `ng-if`가 상호배타적이다(probe 2026-08-11 실측):
+//
+//   <!-- ngIf: bafCtrl.buddyGroupList.entityExist -->    → select#buddyGroupSelect (기존 그룹 선택)
+//   <!-- ngIf: !bafCtrl.buddyGroupList.entityExist -->   → input#groupAddText  (새 그룹 이름 입력)
+//
+// 즉 **이웃그룹이 하나도 없는 계정**에는 select가 아예 없고 이름 입력칸이 뜬다. 예전 코드는
+// select 분기만 알고 없으면 `page.locator("select").first()`로 폴백했는데, 그 자리에 있는 유일한
+// select가 `#buddyGroupOpenYnSelect`(공개/비공개)라서 "그룹 '서로이웃' 선택 실패 (선택지: 공개, 비공개)"로
+// 후보 전원이 실패했다(신규 계정 첫 실행에서 8/8 실패의 실제 원인).
 async function selectGroup(page: Page, groupName: string) {
   const select = page.locator("select#buddyGroupSelect").first();
-  const fallback = page.locator("select").first();
-  const target = (await select.count().catch(() => 0)) > 0 ? select : fallback;
+  const hasSelect = (await select.count().catch(() => 0)) > 0;
+
+  // 그룹이 없는 계정: 이름을 입력하면 첫 신청 때 그룹이 만들어지고, 이후 요청부터는 select 분기로
+  // 넘어간다. 공개 여부(#buddyGroupOpenYnSelect)는 네이버 기본값 '공개'를 그대로 둔다 — 이웃그룹
+  // 공개 여부는 이 자동화가 정할 성질이 아니고, 기본값이 사용자가 수동으로 만들 때와 같다.
+  if (!hasSelect) {
+    const nameInput = page.locator("input#groupAddText").first();
+    if ((await nameInput.count().catch(() => 0)) === 0) {
+      // 두 분기 어디에도 해당하지 않으면 폼 구조가 바뀐 것이다. 폴백하면 엉뚱한 요소를 건드리게 되니 던진다.
+      throw new Error("그룹 선택/생성 UI를 찾지 못했습니다(select#buddyGroupSelect·input#groupAddText 모두 없음).");
+    }
+    await nameInput.fill(groupName);
+    const filled = await nameInput.inputValue().catch(() => "");
+    if (filled !== groupName) throw new Error(`새 그룹 이름 입력 실패 (현재 값: '${filled}')`);
+    return;
+  }
+
+  const target = select;
 
   await target.waitFor({ state: "visible", timeout: 5_000 }).catch(() => {});
 

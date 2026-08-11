@@ -246,6 +246,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "naver-publisher: treats required image insertion as blocking", fn: testPublisherImageContract },
   { name: "naver-publisher: dry-run dump detects the representative image", fn: testDryRunRepresentativeDetection },
   { name: "neighbors: daily cap actually stops execution", fn: testNeighborDailyCapStopsExecution },
+  { name: "neighbors: handles both group UI branches (existing group / new group)", fn: testNeighborGroupBranches },
   { name: "topics: published patch preserves publish schedule", fn: testPublishedPatchPreservesSchedule },
   { name: "topics: enforces status transition rules", fn: testTopicStatusTransitions },
   { name: "topics: requires quality and representative image for review completion", fn: testReviewCompletionGate },
@@ -2611,6 +2612,21 @@ function testNeighborTemplateQuality() {
   const warn = analyzeTemplateRisk("잘 봤어요!");
   assert.equal(warn.level, "warn");
 
+  // 금융 도메인 오탐 방지 — `제 글`을 부분 일치로 두면 "경제 글"·"경제 블로그"가 자기 블로그 유도로
+  // 걸려 신청 메시지가 전부 폐기되고 실행 자체가 중단된다(실측 2026-08-11). 이 블로그 주제어라
+  // 계속 나타날 문구이므로 테스트로 고정한다.
+  for (const text of [
+    "경제 글 잘 읽었습니다. 서로이웃 신청드립니다.",
+    "경제 블로그 운영 중인데 서로이웃 신청드립니다.",
+    "국제 금융 글 잘 봤습니다. 앞으로도 참고하겠습니다.",
+  ]) {
+    assert.equal(analyzeTemplateRisk(text).level, "safe", `정상 금융 문구가 위험으로 걸렸다: ${text}`);
+  }
+  // 그렇다고 진짜 1인칭 유도를 통과시키면 안 된다(조사·문장 시작 뒤의 `제`).
+  for (const text of ["제 글도 한번 봐주세요.", "제 블로그도 놀러오세요.", "그리고 제 글 보러 오세요."]) {
+    assert.equal(analyzeTemplateRisk(text).level, "risky", `자기 블로그 유도를 통과시켰다: ${text}`);
+  }
+
   const summary = summarizeTemplateRisks(["좋은 글 잘 읽었습니다. 정리해주신 내용이 도움이 됐어요.", "공감 꾹 누르고 갑니다", "반사 부탁드려요"]);
   assert.deepEqual(summary, { risky: 1, warn: 1 });
   const safe = safeCommentTemplates(["반사 부탁드려요", "제 블로그도 놀러오세요"]);
@@ -2705,6 +2721,41 @@ async function testNeighborDailyCapStopsExecution() {
   } finally {
     cleanup();
   }
+}
+
+// 모바일 BuddyAddForm은 그룹 UI를 상호배타적 두 분기로 렌더한다(AngularJS `ng-if`):
+//   그룹 있음 → select#buddyGroupSelect · 그룹 없음 → input#groupAddText(새 그룹 이름)
+// 신규 계정은 그룹이 0개라 **두 번째 분기만** 나타난다. 예전 코드는 select 분기만 알고
+// 없으면 `page.locator("select").first()`로 폴백했고, 그 자리의 유일한 select가
+// 공개/비공개(#buddyGroupOpenYnSelect)라서 후보 전원이 실패했다.
+// 브라우저를 띄우는 테스트는 못 하므로 소스 텍스트로 두 분기 처리를 고정한다
+// (`testNeighborDailyCapStopsExecution`과 같은 기법).
+async function testNeighborGroupBranches() {
+  const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-neighbor.ts"), "utf8");
+
+  assert.match(
+    source,
+    /input#groupAddText/,
+    "그룹이 없는 계정의 새 그룹 이름 입력칸(input#groupAddText)을 다루지 않는다 — 신규 계정에서 신청이 전부 실패한다"
+  );
+  // 주석에 폴백 코드를 **인용**하고 있으므로(왜 없앴는지 남긴 기록) 주석 줄을 걷어내고 본다.
+  // 인용까지 금지하면 이유를 적을 수 없고, 이유 없는 금지는 다음 사람이 그대로 되살린다.
+  const code = source
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("//"))
+    .join("\n");
+  assert.doesNotMatch(
+    code,
+    /page\.locator\("select"\)\.first\(\)/,
+    "select 폴백이 남아 있다 — 그룹 select가 없을 때 공개/비공개 select를 잡는다"
+  );
+  // 서로이웃을 받지 않는 블로그는 라디오가 disabled인데 본문 문구는 그대로다. 이 검사를
+  // 지우면 일반 이웃추가가 제출되고 그게 "신청 완료"로 집계된다.
+  assert.match(
+    source,
+    /#bothBuddyRadio/,
+    "서로이웃 라디오 비활성(disabled) 검사가 없다 — 일반 이웃추가가 서로이웃 신청으로 집계된다"
+  );
 }
 
 function testNeighborLikeHistory() {
