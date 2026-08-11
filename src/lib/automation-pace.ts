@@ -9,6 +9,11 @@
 //
 // 값은 **실행 시작 시점에 한 번** 읽는 것을 권한다(러너 상단에서 지역 변수로). 반복마다
 // 읽으면 실행 중 설정을 바꿨을 때 같은 루프 안에서 속도가 바뀌어 로그 해석이 어려워진다.
+//
+// 설정의 단위는 **초**다(2026-08-11 변경). 서로이웃 신청 간격은 처음부터 초였는데 하트·댓글만
+// ms였다 — 같은 설정 화면에서 `2000`과 `60`이 나란히 있으면 어느 쪽이 어느 단위인지 읽는
+// 사람이 매번 다시 확인해야 한다. ms 변환은 이 파일 안에서만 한다(`page.waitForTimeout()`이
+// ms를 받으므로 경계는 여기가 맞다).
 
 import { intSetting } from "./settings";
 
@@ -17,35 +22,39 @@ export function failureBreakerThreshold(): number {
   return intSetting("failure_breaker_threshold");
 }
 
+/** 동작 사이 대기 시간. 단위는 초 — 설정 화면에 보이는 값과 같다. */
 export interface Pace {
-  minMs: number;
-  jitterMs: number;
+  /** 기본으로 기다리는 초. */
+  minSec: number;
+  /** 여기에 0초~이 값 사이를 무작위로 더한다. */
+  extraSec: number;
 }
 
 /** 하트(공감) 사이 간격. 이웃 새 글·검색 하트가 같은 값을 쓴다. */
 export function likePace(): Pace {
   return {
-    minMs: intSetting("like_pace_min_ms"),
-    jitterMs: intSetting("like_pace_jitter_ms"),
+    minSec: intSetting("like_pace_min_sec"),
+    extraSec: intSetting("like_pace_extra_sec"),
   };
 }
 
 /** 댓글 사이 간격. 스팸 판정 위험이 커서 하트보다 길다. */
 export function commentPace(): Pace {
   return {
-    minMs: intSetting("comment_pace_min_ms"),
-    jitterMs: intSetting("comment_pace_jitter_ms"),
+    minSec: intSetting("comment_pace_min_sec"),
+    extraSec: intSetting("comment_pace_extra_sec"),
   };
 }
 
 /**
- * 다음 동작까지 기다릴 ms. `extraMs`는 실패 직후 백오프처럼 상황에 따라 더하는 시간.
+ * 다음 동작까지 기다릴 ms(`page.waitForTimeout()`에 그대로 넘긴다). `extraMs`는 실패 직후
+ * 백오프처럼 상황에 따라 더하는 시간이라 호출부의 단위(ms)를 유지한다.
  *
  * 여기서는 `Math.random()`을 쓴다 — 스케줄러와 달리 재현성이 필요 없고, 오히려 간격이
- * 매번 같으면 그 자체가 봇 시그니처다.
+ * 매번 같으면 그것만으로 자동화라는 게 드러난다.
  */
 export function nextPaceMs(pace: Pace, extraMs = 0): number {
-  return pace.minMs + extraMs + Math.floor(Math.random() * pace.jitterMs);
+  return pace.minSec * 1000 + extraMs + Math.floor(Math.random() * pace.extraSec * 1000);
 }
 
 /** 사람이 읽을 수 있는 중단 사유. 5개 러너가 같은 문구를 쓴다. */

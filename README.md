@@ -57,7 +57,7 @@ AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_API_KEY  # 이미지 생성(gpt-image)
 AZURE_OPENAI_DEPLOYMENT_15 / AZURE_OPENAI_DEPLOYMENT_2
 ```
 
-**운영 수치(발행량·이웃 신청수·간격·지터·상한)는 env가 아니라 대시보드 설정 화면에서 조절한다.** 값은 `settings` 테이블에 저장되고 수동 실행·루틴 티커·오토파일럿이 같은 값을 읽는다. 브라우저 localStorage에는 수치를 두지 않는다 — 더 안전해진 코드 기본값보다 오래 살아남아 사고를 낸 전례가 있다.
+**운영 수치(발행량·이웃 신청수·간격·추가 대기 시간·상한)는 env가 아니라 대시보드 설정 화면에서 조절한다.** 시간 단위는 전부 초·분·시·일로 노출한다 — ms는 쓰지 않는다. 값은 `settings` 테이블에 저장되고 수동 실행·루틴 티커·오토파일럿이 같은 값을 읽는다. 브라우저 localStorage에는 수치를 두지 않는다 — 더 안전해진 코드 기본값보다 오래 살아남아 사고를 낸 전례가 있다.
 
 제목 자막 오버레이용 폰트(`assets/fonts/Pretendard-Black.otf`)가 포함되어 있어야 한다(배포 시 함께 배포). UI 본문 폰트와는 별개로, sharp가 이미지 합성에 쓴다.
 

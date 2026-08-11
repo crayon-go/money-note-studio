@@ -160,7 +160,7 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
     let consecutiveFailures = 0;
     // 실행 시작 시점에 한 번 읽는다 — 루프 도중 값이 바뀌면 로그 해석이 어려워진다.
     const breakerThreshold = failureBreakerThreshold();
-    const jitterMs = intSetting("neighbor_request_jitter_sec") * 1000;
+    const extraWaitMs = intSetting("neighbor_request_extra_sec") * 1000;
     const ghostWithinMs = activeWithinMs();
     let index = 0;
     while (summary.requested < target) {
@@ -274,7 +274,7 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
 
       if (summary.requested >= target) break;
       input.onEvent?.({ type: "step", message: `다음 후보까지 ${input.intervalSeconds}초 대기 (성공 ${summary.requested}/${target})` });
-      await waitWithJitter(input.intervalSeconds, jitterMs, input.signal);
+      await waitBeforeNextRequest(input.intervalSeconds, extraWaitMs, input.signal);
     }
 
     input.onEvent?.({ type: "summary", summary });
@@ -612,10 +612,11 @@ function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new Error("서로이웃 신청 작업이 취소되었습니다.");
 }
 
-async function waitWithJitter(seconds: number, jitterMs: number, signal?: AbortSignal) {
-  // 지터는 봇 시그니처 완화용이라 재현성이 필요 없다(스케줄러와 반대).
-  const jitter = Math.floor(Math.random() * Math.max(0, jitterMs));
-  const ms = Math.max(0, seconds * 1000 + jitter);
+async function waitBeforeNextRequest(seconds: number, extraMs: number, signal?: AbortSignal) {
+  // 무작위 추가 시간은 매번 같은 간격으로 신청하지 않기 위한 것이라 재현성이 필요 없다
+  // (발행 스케줄러와 반대 — 그쪽은 재계산 때 같은 결과가 나와야 한다).
+  const extra = Math.floor(Math.random() * Math.max(0, extraMs));
+  const ms = Math.max(0, seconds * 1000 + extra);
   await new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error("서로이웃 신청 작업이 취소되었습니다."));

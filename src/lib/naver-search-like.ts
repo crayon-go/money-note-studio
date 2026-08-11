@@ -3,7 +3,7 @@ import { desktopUserAgent } from "./browser-ua";
 import { NAVER_SESSION_PATH } from "./naver-session";
 import { clickLikeButton } from "./naver-like-button";
 import { createSearchFeeder, gotoMobileSearch } from "./naver-search-feeder";
-import { hasRecentLikeHistory, recordLikeHistory } from "./neighbor-like-history";
+import { recordLikeHistory } from "./neighbor-like-history";
 import fs from "node:fs";
 import { breakerMessage, failureBreakerThreshold, likePace, nextPaceMs } from "./automation-pace";
 
@@ -96,13 +96,9 @@ export async function runSearchLikes(input: SearchLikeInput): Promise<SearchLike
       }
       index++;
       const pcUrl = `https://blog.naver.com/PostView.naver?blogId=${encodeURIComponent(post.blogId)}&logNo=${post.logNo}`;
-      if (hasRecentLikeHistory(post.blogId, post.logNo)) {
-        summary.visited++;
-        summary.skipped++;
-        const result = { status: "skipped" as const, message: "최근 하트 이력이 있어 건너뜀", index, url: pcUrl };
-        input.onEvent?.({ type: "result", ...result });
-        continue;
-      }
+      // 여기서 하트 이력(DB)으로 미리 건너뛰지 않는다 — 이미 눌렀는지는 글을 열어 버튼
+      // 상태를 읽는 `clickLikeButton()`이 판정하고, 눌려 있으면 '이미하트'로 손대지 않는다.
+      // DB 이력은 다른 기기·수동 하트·취소를 모르므로 "이력 없음"이 "안 눌림"을 뜻하지 않는다.
       // 확인(visited) = 하트+이미하트+건너뜀+실패 합 (글 1개당 결과 1건 보장)
       summary.visited++;
       let result: { status: "liked" | "already-liked" | "skipped" | "failed"; message: string };
@@ -135,7 +131,8 @@ export async function runSearchLikes(input: SearchLikeInput): Promise<SearchLike
       } else {
         consecutiveFailures = 0;
       }
-      // 사람은 글 하나 보는 데 수 초 걸린다 — 고정 간격은 기계적 패턴이라 간격에 지터를 더한다.
+      // 사람은 글 하나 보는 데 수 초 걸린다 — 매번 같은 간격이면 기계라는 게 드러나므로
+      // 기본 간격에 무작위 추가 시간을 더한다.
       await page.waitForTimeout(nextPaceMs(pace));
     }
 

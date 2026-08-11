@@ -2,7 +2,7 @@ import { chromium, type Browser, type BrowserContext } from "playwright";
 import { desktopUserAgent } from "./browser-ua";
 import { NAVER_SESSION_PATH } from "./naver-session";
 import { clickLikeButton } from "./naver-like-button";
-import { hasRecentLikeHistory, normalizePostIdentity, recordLikeHistory } from "./neighbor-like-history";
+import { normalizePostIdentity, recordLikeHistory } from "./neighbor-like-history";
 import fs from "node:fs";
 import { breakerMessage, failureBreakerThreshold, likePace, nextPaceMs } from "./automation-pace";
 
@@ -94,12 +94,10 @@ export async function runNeighborFeedLikes(input: NeighborLikeInput): Promise<Ne
         summary.visited++;
         const button = page.locator("div.item a.u_likeit_button").nth(index);
         const postIdentity = normalizePostIdentity(await extractFeedPostUrl(button).catch(() => ""));
-        if (postIdentity && hasRecentLikeHistory(postIdentity.blogId, postIdentity.logNo)) {
-          summary.skipped++;
-          input.onEvent?.({ type: "result", pageNo, index: index + 1, status: "skipped", message: "최근 하트 이력이 있어 건너뜀" });
-          continue;
-        }
 
+        // 하트 이력(DB)으로 미리 건너뛰지 않는다 — 이미 눌렀는지는 `clickLikeButton()`이
+        // 버튼 상태로 판정하고(누르기 전에 읽는다), 눌려 있으면 '이미하트'로 손대지 않는다.
+        // DB 이력은 다른 기기·수동 하트·취소를 모르므로 "이력 없음"이 "안 눌림"을 뜻하지 않는다.
         const result = await clickLikeButton(button);
         if (result.status === "liked") summary.liked++;
         else if (result.status === "already-liked") summary.alreadyLiked++;
@@ -144,8 +142,9 @@ export async function runNeighborFeedLikes(input: NeighborLikeInput): Promise<Ne
         } else {
           consecutiveFailures = 0;
         }
-        // 사람은 글 하나 보는 데 수 초 걸린다 — 고정 간격은 기계적 패턴이라 간격에 지터를 더한다.
-        // 실패 직후엔 살짝 더 쉬어(백오프) 일시적 부하/지연을 흘려보낸다.
+        // 사람은 글 하나 보는 데 수 초 걸린다 — 매번 같은 간격이면 기계라는 게 드러나므로
+        // 기본 간격에 무작위 추가 시간을 더한다.
+        // 실패 직후엔 살짝 더 쉬어 일시적 부하·지연을 흘려보낸다.
         const backoff = result.status === "failed" ? 1500 : 0;
         await page.waitForTimeout(nextPaceMs(pace, backoff));
       }

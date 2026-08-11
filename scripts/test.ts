@@ -27,7 +27,7 @@ import { SHOT_TYPE_GUIDE, buildBodyImagePrompt, buildRepresentativePrompt } from
 import { loadSceneRoleResolver } from "../src/lib/image-scene-roles";
 import { analyzeTemplateRisk, safeCommentTemplates, summarizeTemplateRisks } from "../src/lib/neighbor-template-quality";
 import { isAccountLevelCommentBlock, pickCommentTemplate } from "../src/lib/naver-neighbor-comment";
-import { normalizePostIdentity, recordLikeHistory, hasRecentLikeHistory } from "../src/lib/neighbor-like-history";
+import { normalizePostIdentity, recordLikeHistory } from "../src/lib/neighbor-like-history";
 import { hasRecentSearchCommentForBlog, recordCommentAttempt } from "../src/lib/neighbor-comment-attempt-history";
 import { getNeighborActivitySummary } from "../src/lib/neighbor-activity-summary";
 import { getLatestCreatorAdvisorSnapshot, parseCreatorAdvisorText, saveCreatorAdvisorArticleMetrics, saveCreatorAdvisorDetailSnapshot, saveCreatorAdvisorSnapshot } from "../src/lib/creator-advisor";
@@ -285,6 +285,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "neighbor-template-quality: flags spammy templates", fn: testNeighborTemplateQuality },
   { name: "neighbor-comment: separates account-level blocks from per-blog spam settings", fn: testAccountLevelCommentBlock },
   { name: "neighbor-like-history: normalizes and records like history", fn: testNeighborLikeHistory },
+  { name: "likes: already-liked posts are detected by button state, not DB history", fn: testLikeDedupeUsesButtonState },
   { name: "neighbor-comment-attempt-history: records search comment cooldown", fn: testNeighborCommentAttemptHistory },
   { name: "neighbor-activity-summary: aggregates recent activity", fn: testNeighborActivitySummary },
   { name: "creator-advisor: parses snapshot text", fn: testCreatorAdvisorParser },
@@ -2768,7 +2769,6 @@ function testNeighborLikeHistory() {
 
   const conn = db();
   conn.prepare("DELETE FROM neighbor_like_history WHERE blog_id = ? AND log_no = ?").run("test_blog", "123456789");
-  assert.equal(hasRecentLikeHistory("test_blog", "123456789"), false);
   recordLikeHistory({
     source: "search",
     blogId: "test_blog",
@@ -2778,8 +2778,49 @@ function testNeighborLikeHistory() {
     status: "liked",
     message: "테스트 기록",
   });
-  assert.equal(hasRecentLikeHistory("test_blog", "123456789"), true);
+  const row = conn
+    .prepare("SELECT status, keyword FROM neighbor_like_history WHERE blog_id = ? AND log_no = ?")
+    .get("test_blog", "123456789") as { status: string; keyword: string } | undefined;
+  assert.deepEqual(row, { status: "liked", keyword: "테스트" });
   conn.prepare("DELETE FROM neighbor_like_history WHERE blog_id = ? AND log_no = ?").run("test_blog", "123456789");
+}
+
+/**
+ * 하트 중복 판정은 **버튼 상태**가 유일한 기준이다.
+ *
+ * 같은 글에 하트를 두 번 누르면 네이버는 취소로 처리한다. 그래서 판정을 어디서 하는지가
+ * 기능이다 — DB 이력으로 방문 전에 걸러내던 예전 방식은 두 방향으로 틀렸다: 다른 기기·수동
+ * 하트를 몰라서 안 눌린 걸 눌렸다고 보고, 실패로 남은 이력 때문에 아직 안 누른 글을
+ * 건너뛰었다. `clickLikeButton()`이 누르기 전에 face·레이어의 `aria-pressed`/`on`을 읽는
+ * 것만이 실제 상태다. 이력 필터가 되살아나면 이 테스트가 막는다.
+ */
+async function testLikeDedupeUsesButtonState() {
+  const root = process.cwd();
+  const button = await fs.readFile(path.join(root, "src/lib/naver-like-button.ts"), "utf8");
+
+  // 누르기 전 상태 판정 → 이미 눌림이면 손대지 않고 반환.
+  assert.match(button, /const initial = await readState\(\)/, "누르기 전 상태를 읽지 않는다 — 기존 하트를 취소시킨다");
+  assert.match(
+    button,
+    /if \(initial\.liked\) return \{ status: "already-liked"/,
+    "이미 눌린 글을 그냥 지나치지 않는다 — 다시 누르면 하트가 취소된다"
+  );
+  // face·레이어 양쪽을 본다. 한쪽만 보면 미러 갱신이 늦은 렌더에서 오판한다.
+  assert.match(button, /aria-pressed"\) === "true"/, "aria-pressed 판정이 없다");
+  assert.match(button, /u_likeit_list_button/, "레이어 버튼 상태를 보지 않는다");
+  // reaction.js 바인딩 대기 — 이게 없으면 '이미 하트'인 글도 false로 읽혀 취소된다.
+  assert.match(button, /reaction\.js 바인딩 대기/, "위젯 바인딩 대기 주석·로직이 사라졌다");
+
+  // 두 하트 러너는 이력으로 방문 전 필터를 하지 않는다.
+  for (const file of ["src/lib/naver-neighbor-like.ts", "src/lib/naver-search-like.ts"]) {
+    const code = stripComments(await fs.readFile(path.join(root, file), "utf8"));
+    assert.doesNotMatch(code, /hasRecentLikeHistory/, `${file}가 하트 이력으로 방문 전에 건너뛴다 — 판정 기준은 버튼 상태다`);
+    assert.match(code, /clickLikeButton\(/, `${file}가 공용 하트 클릭 로직을 쓰지 않는다`);
+    assert.match(code, /recordLikeHistory\(/, `${file}가 하트 결과를 기록하지 않는다`);
+  }
+
+  // 설정 항목도 함께 사라져야 한다. 남아 있으면 아무 동작도 안 하는 값이 화면에 보인다.
+  assert.equal(settingDef("like_dedup_days"), undefined, "재하트 금지 기간 설정이 남아 있다 — 이제 아무 곳에서도 읽지 않는다");
 }
 
 function testNeighborCommentAttemptHistory() {
@@ -4728,6 +4769,23 @@ function testSettingsRegistryContracts() {
     }
   }
 
+  // 시간 단위는 **초·분·시·일만** 쓴다. ms는 설정 화면에 노출하지 않는다 —
+  // 서로이웃 신청 간격은 초인데 하트·댓글만 ms였고, 같은 화면에서 `2000`과 `60`이 나란히
+  // 있으면 어느 쪽이 어느 단위인지 볼 때마다 다시 확인해야 한다(2026-08-11 사용자 지적).
+  // ms 변환은 `automation-pace.ts` 안에서만 한다.
+  for (const def of visibleSettingDefs()) {
+    assert.notEqual(def.unit, "ms", `${def.key}의 단위가 ms다 — 설정은 초 단위로 노출한다`);
+    assert.doesNotMatch(def.key, /_ms$/, `${def.key}가 ms 단위 키다 — 초 단위(_sec)로 바꾼다`);
+  }
+
+  // 사용자 화면에 전문용어를 쓰지 않는다(2026-08-11 사용자 지적: "'지터'가 뭐야?").
+  // 라벨·도움말 양쪽을 본다 — 도움말은 라벨보다 길어서 용어가 숨기 쉽다.
+  const JARGON = /지터|jitter|쿨다운|시그니처|폴백|클램프|브레이커|스로틀|백오프/i;
+  for (const def of visibleSettingDefs()) {
+    assert.doesNotMatch(def.label, JARGON, `설정 라벨에 전문용어: ${def.key} — ${def.label}`);
+    if (def.help) assert.doesNotMatch(def.help, JARGON, `설정 도움말에 전문용어: ${def.key}`);
+  }
+
   // 표시 순서가 `internal`을 제외한 모든 그룹을 덮는다. 빠진 그룹은 화면에서 사라진다.
   const visibleGroups = new Set(visibleSettingDefs().map((def) => def.group));
   for (const group of visibleGroups) {
@@ -5297,8 +5355,9 @@ async function testNeighborNumbersComeFromSettings() {
     // `?? 30`·`?? 20`·`?? 5` — 설정을 못 읽었을 때의 폴백 상수. 이게 있으면 설정이
     // 비어 있는 채로 러너가 "그럴싸한" 개수로 돌아간다.
     assert.doesNotMatch(code, /\?\?\s*\d+/, `${file}에 숫자 폴백(?? N)이 남아 있다 — 설정에서 읽을 것`);
-    // 지터를 직접 계산하는 형태. 간격·지터는 설정이고 `nextPaceMs()`가 조립한다.
-    assert.doesNotMatch(code, /Math\.random\(\)\s*\*\s*\d{3,}/, `${file}가 지터를 직접 만든다`);
+    // 무작위 대기 시간을 직접 계산하는 형태. 기본 간격·추가 시간은 설정이고
+    // `nextPaceMs()`가 조립한다.
+    assert.doesNotMatch(code, /Math\.random\(\)\s*\*\s*\d{3,}/, `${file}가 대기 시간을 직접 만든다`);
     // 차단 임계값. 5개 파일에 복붙돼 있던 `>= 8`이 되돌아오는 걸 막는다.
     assert.doesNotMatch(code, /consecutiveFailures\s*>=\s*\d+/, `${file}에 차단 임계값이 박혀 있다`);
     // 전체 방문 모드 상한(옛 `visitAll ? 500`). 429개 댓글 사고의 직접 원인이다.

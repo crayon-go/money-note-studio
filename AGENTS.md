@@ -22,7 +22,8 @@ This version has breaking changes — APIs, conventions, and file structure may 
 - **블로그 이름·태그라인·계정 ID를 코드에 쓰지 않는다.** 저장소를 공개할 예정이다. 브랜드 문구는 `NEXT_PUBLIC_BLOG_NAME`/`NEXT_PUBLIC_BLOG_TAGLINE`(→`brand.ts`), 계정 ID는 `NAVER_BLOG_ID` 또는 DB 설정(→`blog-id.ts`)에서만 온다. 주석·테스트·문서에도 실제 값을 남기지 않는다.
 - **자격증명을 로그·커밋에 남기지 않는다.** 네이버 id/pw는 `.playwright-session/credential.enc`에 AES-256-GCM으로 암호화돼 있고 키는 `credential.key`(0600) 또는 `NAVER_CREDENTIAL_KEY`다. `.env.local`, `/data/`, `/.playwright-session/`, `/backups/`는 gitignore 대상이다. 값을 출력할 일이 있으면 마스킹한다.
 - **`Math.random()`으로 발행 시각을 정하지 않는다.** 스케줄은 재계산 시 같은 결과가 나와야 이월이 안정적이다. 날짜 기반 결정적 해시를 쓴다(`isRestDay()` 패턴).
-- **운영 수치를 코드에 하드코딩하지 않는다.** 사용자 요구사항이다("개수는 내가 지정할거야"). 발행량·이웃 신청수·간격·지터·상한·쿨다운은 전부 설정 레지스트리를 통한다. `?? 30`·`?? 20`·`>= 8`·`500` 같은 리터럴이 이웃 러너와 라우트에 남으면 안 된다.
+- **운영 수치를 코드에 하드코딩하지 않는다.** 사용자 요구사항이다("개수는 내가 지정할거야"). 발행량·이웃 신청수·간격·추가 대기 시간·상한·재시도 금지 기간은 전부 설정 레지스트리를 통한다. `?? 30`·`?? 20`·`>= 8`·`500` 같은 리터럴이 이웃 러너와 라우트에 남으면 안 된다.
+- **설정 화면에 ms와 전문용어를 쓰지 않는다.** 시간 단위는 초·분·시·일만 노출한다(ms 변환은 `automation-pace.ts` 안에서만 한다). 라벨·도움말에 "지터"·"쿨다운"·"백오프"처럼 읽는 사람이 사전을 찾아야 하는 말을 넣지 않는다. `scripts/test.ts`의 레지스트리 계약 테스트가 둘 다 단정으로 막는다.
 - **`settings` 값을 브라우저 localStorage에 저장하지 않는다.** 2026-07-31 네이버 어뷰징 경고의 실제 원인이 브라우저에 남은 `commentVisitAll=true`/`commentAi=false`가 **더 안전해진 코드 기본값보다 오래 살아남은 것**이었다. 키워드 목록·메시지 템플릿처럼 양이 많은 텍스트만 localStorage에 남긴다.
 
 ## 모듈 경계 (컴파일은 되지만 런타임에 깨지는 것들)

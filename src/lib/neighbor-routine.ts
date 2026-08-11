@@ -138,10 +138,10 @@ async function runRoutineSteps(routine: NeighborRoutine) {
       });
       // 한 단계 실패해도 다음 단계는 계속.
     }
-    // 단계 사이 휴식 — 연속 활동 패턴 완화. 시간은 설정값(기본 60초 + 0~120초).
+    // 단계 사이 휴식 — 쉬지 않고 몰아서 활동하지 않기 위한 것. 시간은 설정값(기본 60초 + 0~120초).
     const restMs =
       intSetting("routine_step_rest_sec") * 1000 +
-      Math.floor(Math.random() * intSetting("routine_step_rest_jitter_sec") * 1000);
+      Math.floor(Math.random() * intSetting("routine_step_rest_extra_sec") * 1000);
     await new Promise((resolve) => setTimeout(resolve, restMs));
   }
   // 루틴 마지막에 수락 동기화 — 신청→수락 전환율(keywordStats) 데이터를 매일 채운다.

@@ -49,6 +49,12 @@ const DEFAULT_KEYWORDS = [
 
 const DEFAULT_GROUPS = ["그룹1"];
 
+// 기본 간격 + 추가 대기 시간을 "2~5초" 형태로 읽어준다. 추가 시간이 0이면 범위가 아니라
+// 고정 간격이므로 물결표를 붙이지 않는다(사람 눈에는 "2~2초"가 오류로 보인다).
+function paceRangeText(minSec: number, extraSec: number): string {
+  return extraSec > 0 ? `${minSec}~${minSec + extraSec}초` : `${minSec}초`;
+}
+
 const DEFAULT_NEIGHBOR_MESSAGES = [
   `블로그에 좋은 정보가 많아
 읽다 보니 시간 가는 줄 몰랐어요!
@@ -221,7 +227,14 @@ export default function NeighborsPage() {
 
   // 서버 설정에서 파생 — 실행 요청과 화면 문구가 같은 값을 본다.
   const requestCount = settings.int("neighbor_request_per_run");
-  const requestInterval = settings.int("neighbor_request_interval_sec");
+  // 활동 계획 문구의 간격은 설정에서 계산한다. "2~5초"처럼 적어두면 설정을 바꿔도
+  // 화면만 옛 숫자로 남아, 사용자가 보는 값과 실제로 도는 값이 갈린다.
+  const requestPaceText = paceRangeText(
+    settings.int("neighbor_request_interval_sec"),
+    settings.int("neighbor_request_extra_sec")
+  );
+  const likePaceText = paceRangeText(settings.int("like_pace_min_sec"), settings.int("like_pace_extra_sec"));
+  const commentPaceText = paceRangeText(settings.int("comment_pace_min_sec"), settings.int("comment_pace_extra_sec"));
   const likeTargetCount = settings.int("like_feed_per_run");
   const searchLikeTargetCount = settings.int("like_search_per_run");
   const commentVisitCount = settings.int("comment_neighbor_per_run");
@@ -713,7 +726,8 @@ export default function NeighborsPage() {
                   <div className="text-sm">
                     <div className="font-semibold">현재 신청 계획</div>
                     <div className="mt-1 text-xs text-ink-mid">
-                      키워드 `{selectedKeyword}` · 그룹 `{selectedGroup}` · 신청 성공 {requestCount}명 도달까지 반복 · 간격 {requestInterval}초 · 메시지 {requestMessages.length}종 랜덤
+                      키워드 `{selectedKeyword}` · 그룹 `{selectedGroup}` · 신청 성공 {requestCount}명 도달까지 반복 · 신청 사이{" "}
+                      {requestPaceText} 간격 · 메시지 {requestMessages.length}종 무작위
                       {status && ` · 오늘 잔여 한도 ${Math.max(0, status.dailyLimit - status.todayRequested)}명`}
                     </div>
                   </div>
@@ -866,7 +880,9 @@ export default function NeighborsPage() {
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
                     <div className="font-semibold">하트 활동 계획</div>
-                    <div className="mt-1 text-xs text-ink-mid">목표 {likeTargetCount}개 · 이웃 새 글 페이지 순회 · 글 사이 2~5초 랜덤 간격</div>
+                    <div className="mt-1 text-xs text-ink-mid">
+                      목표 {likeTargetCount}개 · 이웃 새 글 페이지 순회 · 글 사이 {likePaceText} 간격
+                    </div>
                   </div>
                   <RunButton
                     running={feedLike.running}
@@ -921,7 +937,9 @@ export default function NeighborsPage() {
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
                     <div className="font-semibold">검색 하트 활동 계획</div>
-                    <div className="mt-1 text-xs text-ink-mid">키워드 `{selectedKeyword}` · 목표 {searchLikeTargetCount}개 · 글 사이 2~5초 랜덤 간격</div>
+                    <div className="mt-1 text-xs text-ink-mid">
+                      키워드 `{selectedKeyword}` · 목표 {searchLikeTargetCount}개 · 글 사이 {likePaceText} 간격
+                    </div>
                   </div>
                   <RunButton
                     running={searchLike.running}
@@ -1025,7 +1043,7 @@ export default function NeighborsPage() {
                     <div className="font-semibold">댓글 활동 계획</div>
                     <div className="mt-1 text-xs text-ink-mid">
                       {commentVisitAll ? "전체 방문(방문 수 무시)" : `${commentVisitCount}명 방문`} · {commentStrategy === "updated" ? "업데이트순" : "이웃추가순"} ·{" "}
-                      {commentAi ? "AI 맞춤 댓글" : "템플릿 랜덤"} · 이웃 사이 4~9초 랜덤 간격
+                      {commentAi ? "AI 맞춤 댓글" : "저장 문구 무작위"} · 이웃 사이 {commentPaceText} 간격
                     </div>
                     {commentVisitAll && (
                       <div className="mt-1 text-xs font-semibold text-warn-fg">
@@ -1105,7 +1123,8 @@ export default function NeighborsPage() {
                   <div className="text-sm">
                     <div className="font-semibold">검색 댓글 활동 계획</div>
                     <div className="mt-1 text-xs text-ink-mid">
-                      키워드 `{selectedKeyword}` · 댓글 {searchCommentVisitCount}개 도달까지 · {searchCommentAi ? "AI 맞춤 댓글" : "템플릿 랜덤"} · 글 사이 4~9초 랜덤 간격
+                      키워드 `{selectedKeyword}` · 댓글 {searchCommentVisitCount}개 도달까지 ·{" "}
+                      {searchCommentAi ? "AI 맞춤 댓글" : "저장 문구 무작위"} · 글 사이 {commentPaceText} 간격
                     </div>
                     {!searchCommentAi && (
                       <div className="mt-1 text-xs font-semibold text-warn-fg">

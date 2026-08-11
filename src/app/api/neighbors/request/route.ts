@@ -21,7 +21,7 @@ const handlers = neighborRouteHandlers<Omit<NeighborRequestInput, "signal" | "on
     // 개수·간격은 body를 보지 않는다. 신원(키워드·그룹·메시지)만 요청에서 받고
     // 정책 수치는 설정에서 읽는다 — 수동 실행·루틴·오토파일럿이 같은 값으로 돌아야 한다.
     // 간격에는 레지스트리 하한 10초가 걸려 있다. 이전에는 하한이 없어 0초도 통과했고,
-    // 그러면 지터만 남아 사실상 연속 신청이 된다.
+    // 그러면 무작위 추가 시간만 남아 사실상 연속 신청이 된다.
     const limit = intSetting("neighbor_request_per_run");
     return {
       input: {
