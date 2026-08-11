@@ -1,6 +1,7 @@
 // 검색 의도 10개. 이 목록은 INTENT_LABELS(topic-card.tsx)·ANGLES(topic-universe.ts)·
-// INTENT_PATTERNS(아래)·INTENT_TERMS(content-studio.ts)·EXPERIENCE_INTENT_COMPATIBILITY의
-// 키 집합과 같아야 한다. 어긋나도 컴파일은 통과하고 해당 의도만 조용히 폴백한다.
+// INTENT_PATTERNS(아래)·INTENT_TERMS(content-studio.ts)·NARRATIVE_INTENT_COMPATIBILITY
+// (narrative-archetypes.ts)의 키 집합과 같아야 한다. 어긋나도 컴파일은 통과하고 해당
+// 의도만 조용히 폴백한다.
 //
 // **유니언을 타입으로 직접 쓰지 않고 배열에서 파생시킨다.** 타입만 있으면 런타임에 멤버를
 // 열거할 수 없어 위 다섯 곳과의 일치를 테스트로 고정할 방법이 없다(타입은 컴파일 후 사라진다).
@@ -11,7 +12,7 @@ export const TOPIC_INTENTS = [
   "cause",
   "how_to",
   "eligibility",
-  "review",
+  "impact",
   "comparison",
   "seasonal",
   "outlook",
@@ -29,7 +30,7 @@ export const INTENT_LABELS: Record<TopicIntent, string> = {
   cause: "배경",
   how_to: "방법",
   eligibility: "자격",
-  review: "후기",
+  impact: "파급",
   comparison: "비교",
   seasonal: "시의성",
   outlook: "전망",
@@ -92,8 +93,10 @@ export const INTENT_PATTERNS: { intent: TopicIntent; re: RegExp }[] = [
   { intent: "risk", re: /(위험|주의|손실|리스크|함정|폭락|하락장|연체|부실|사기|피해야|하면 안)/ },
   { intent: "eligibility", re: /(자격|조건|대상|한도|요건|가능한가|가입 ?가능|무주택|소득 ?기준|가점)/ },
   { intent: "how_to", re: /(신청 ?방법|가입 ?방법|하는 ?법|방법|절차|서류|해지|발급|계산 ?법|등록)/ },
-  { intent: "cause", re: /(원인|이유|왜|배경|영향|뜻|의미|무엇|구조)/ },
-  { intent: "review", re: /(후기|내돈내산|리뷰|해보니|가입해보니|계산해보니|비교해보니)/ },
+  { intent: "cause", re: /(원인|이유|왜|배경|뜻|의미|무엇|구조)/ },
+  // `영향`은 cause에서 뺐다. find()가 위에서부터 첫 매칭을 쓰므로 남겨두면
+  // "금리 인상이 대출에 미치는 영향"이 impact가 아니라 cause로 잡힌다.
+  { intent: "impact", re: /(파급|영향|여파|충격|타격|부담|가계|체감|미치는)/ },
   { intent: "comparison", re: /(비교|추천|차이|순위|대신|고르|어디가|vs)/ },
   { intent: "seasonal", re: /(연말정산|종합소득세|종부세|재산세|만기|납부|공고|일정|분기|상반기|하반기)/ },
   { intent: "outlook", re: /(전망|예상|시나리오|앞으로|추이|향방|내년|다음 ?달|흐름)/ },
@@ -242,7 +245,7 @@ function classifyTopicStrategy(input: {
   if (input.performance) return "performance";
   if (input.trend && (input.competition?.opportunityScore ?? 50) >= 35) return "trend";
   if (input.autocomplete && input.intent !== "general") return "longtail";
-  if (input.intent === "outlook" || input.intent === "review") return "experiment";
+  if (input.intent === "outlook" || input.intent === "impact") return "experiment";
   return "evergreen";
 }
 

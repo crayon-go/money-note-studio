@@ -647,7 +647,7 @@ function buildPrompt(input: PromptInput): string {
     if (theme) {
       lines.push(`**소재 분류(이 안에서 구체 소재를 떠올릴 것):** ${theme.themes.map((g) => g.label).join(" / ")}`);
       lines.push(`**강조 축:** ${theme.axes}`);
-      lines.push(`**제목 패턴 힌트:** ${theme.autocompleteHint}`);
+      lines.push(`**제목 형태 예시(축을 골고루 돌릴 것):** ${theme.titleHint}`);
     }
     const priorityGroups = input.priorityGroupsByCategory[cat] ?? [];
     if (priorityGroups.length) {

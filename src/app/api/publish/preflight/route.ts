@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db, type BodyImagesPayload } from "@/lib/db";
-import { extractBodyHeadings } from "@/lib/markdown";
+import { imageSlotsForBody } from "@/lib/markdown";
 import { previewSchedules } from "@/lib/scheduler";
 import { resolveNaverCategoryNo } from "@/lib/naver-categories";
 import { ensureNaverSession } from "@/lib/ensure-naver-session";
@@ -192,8 +192,8 @@ export async function GET() {
 }
 
 function inspectImages(bodyMd: string, payload: string | null) {
-  const headings = extractBodyHeadings(bodyMd).filter((h) => !h.isClosing);
-  const expectedBody = headings.length;
+  const bodySlots = imageSlotsForBody(bodyMd).filter((slot) => slot.sectionIndex >= 0);
+  const expectedBody = bodySlots.length;
   let images: BodyImagesPayload["images"] = [];
   if (payload) {
     try {
@@ -207,8 +207,8 @@ function inspectImages(bodyMd: string, payload: string | null) {
   );
   let doneBody = 0;
   let failed = 0;
-  for (const h of headings) {
-    const img = images.find((item) => item.sectionIndex === h.sectionIndex);
+  for (const slot of bodySlots) {
+    const img = images.find((item) => item.sectionIndex === slot.sectionIndex);
     if (img?.status === "done" && img.imageUrl) doneBody++;
     if (img?.status === "failed") failed++;
   }

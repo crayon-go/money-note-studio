@@ -1,3 +1,7 @@
+// 이미지 개수의 유일한 출처. `markdown.ts`는 brand.ts만 import하는 순수 모듈이라
+// (DB·node:* 없음) 클라이언트 번들 경계를 넘어도 안전하다 — AGENTS.md의 모듈 경계 참조.
+import { plannedImageCount } from "./markdown";
+
 export interface TopicSignalInput {
   text: string;
   source: string;
@@ -30,35 +34,43 @@ export interface SeasonalContext {
   [key: string]: string | null;
 }
 
+// 글의 전개 골격. **소제목 개수가 아니라 서술 단계**를 담는다.
+//
+// 이전 버전은 `h2Count`(소제목 4~7개) + `quoteCount`(인용구 3~5개) +
+// `preClosingChecklist`(마무리 앞 체크리스트) + `closing.required`(## 마무리)를 계약으로
+// 강제했다. 생활건강 리뷰 블로그의 골격이고, 벤치마크 실측은 그 전부가 0건이었다
+// (docs/benchmark-finance-blog.md §3-1: 소제목 0 · 인용구 0 · 구분선 0 · 표 0).
+//
+// 새 계약은 "사건 → 배경 → 인과 → 파급 → 한줄 코멘트"다(§4-2). 단계마다 문단 몇 개를
+// 쓰는지로 분량을 잡고, 이미지는 소제목이 아니라 분량이 정한다(markdown.ts).
 export interface StructureArchetype {
   id: string;
   label: string;
-  h2Count: number;
-  quoteCount: number;
-  preClosingChecklist: true;
-  closing: {
-    required: true;
-    contract: string;
-  };
-  imageForEveryNonClosingH2: true;
+  /** 서술 단계 수. 소제목이 아니라 문단 묶음의 개수다. */
+  stageCount: number;
+  /** 목표 본문 글자수(공백 제외). 벤치마크 중앙값 2,747자 → 2,400~3,200 구간. */
+  targetChars: number;
+  /** 이 골격에서 원문 인용을 쓸 자리 수. 0이 기본이고 발표문·법 조항이 있을 때만 1~2. */
+  quoteBudget: number;
   sectionPlan?: SectionStructurePlan;
 }
 
 export interface SectionStructureItem {
   index: number;
-  heading: string;
-  phase: string;
-  purpose: string;
-  experienceMoment: string | null;
-  quoteCount: number;
-  checklist: boolean;
-  imageRole: string | null;
+  /** 전개 단계 이름. 라벨을 "-"로 쪼갠 토큰이다. */
+  stage: string;
+  /** 이 단계에서 다룰 내용. **발행되지 않는다** — LLM 지시문에만 들어간다. */
+  focus: string;
+  /** 목표 문단 수. 벤치마크 48자/문단 기준으로 분량이 여기서 나온다. */
+  paragraphCount: number;
+  /** 이 단계에서 허용하는 원문 인용 수. 대개 0이다. */
+  quoteBudget: number;
 }
 
 export interface SectionStructurePlan {
   schemaVersion: 1;
   archetypeId: string;
-  experienceArchetype: string;
+  narrativeArchetype: string;
   subject: string;
   sourceKey: string;
   sections: SectionStructureItem[];
@@ -74,7 +86,9 @@ export interface VisualSceneRole {
 export interface VisualPlan {
   representative: VisualSceneRole;
   sceneRolePool: VisualSceneRole[];
-  expectedNonClosingH2Images: number;
+  /** 본문 이미지 수. **분량이 정한다**(markdown.ts의 550자/장), 소제목 수가 아니다. */
+  expectedBodyImages: number;
+  /** 대표 1장 + 본문. 벤치마크 중앙값 5장. */
   expectedTotalImages: number;
   diversity: {
     minSceneRoles: number;
@@ -82,7 +96,6 @@ export interface VisualPlan {
     variedSubjects: true;
     variedActions: true;
   };
-  imageForEveryNonClosingH2: true;
 }
 
 export interface TopicBlueprintShadow {
@@ -93,7 +106,12 @@ export interface TopicBlueprintShadow {
   angle: string;
   situation: TopicSituation;
   seasonalContext: SeasonalContext;
-  experienceArchetype: string;
+  /**
+   * 서술 각도 22개 중 하나. DB 컬럼 이름은 역사적 이유로 `experience_archetype`이다
+   * (v2 마이그레이션이 NOT NULL로 고정해서 이름을 바꾸려면 v4가 필요하다). 값의 의미는
+   * "필자가 겪은 경험 유형"이 아니라 **"이 소재를 어떤 각도로 해설하는가"**로 바뀌었다.
+   */
+  narrativeArchetype: string;
   titleArchetype: string;
   introArchetype: string;
   structureArchetype: StructureArchetype;
@@ -101,44 +119,62 @@ export interface TopicBlueprintShadow {
   visualPlan: VisualPlan;
 }
 
-// 경험 아키타입 22개. **이 배열과 experience-archetypes.ts의 EXPERIENCE_PROFILES 키가
-// 정확히 같아야 한다** — 다르면 import 시점에 throw한다. 한쪽만 고치지 않는다.
-export const EXPERIENCE_ARCHETYPES = [
-  "첫시도", "실패후조정", "시간대비교", "조건비교", "중단", "상품이동", "신청실수", "비용고민",
-  "지인질문", "일주일기록", "한달관찰", "가족반응", "창구상담", "대체재시도", "금액조절",
-  "계절변화", "모바일신청", "재가입판단", "습관화과정", "예상밖결과", "초보자실수", "장단점재평가",
-] as const;
-
-export const TITLE_ARCHETYPES = [
-  "질문해결형", "비교결론형", "실패교정형", "조건명시형", "체크리스트형", "경험고백형", "시간순서형",
-  "오해교정형", "비용판단형", "초보가이드형", "상황대응형", "핵심요약형", "선택기준형", "변화관찰형",
-  "주의환기형", "대안제시형",
-] as const;
-
-export const INTRO_ARCHETYPES = [
-  "구체적장면", "독자질문", "실수회상", "결론선공개", "작은변화", "비교계기", "생활불편", "지인대화",
-  "기대와현실", "관찰메모", "선택의고민", "오해에서출발", "검증동기",
-] as const;
-
-// 라벨을 "-"로 쪼갠 조각이 section-structure.ts의 PHASE_HEADINGS 키가 된다.
-// **키가 없으면 크래시가 아니라 "○○에서 확인한 핵심" 류 일반 문구로 폴백해 그대로 발행된다.**
-// 여기 phase 토큰을 바꾸거나 추가하면 PHASE_HEADINGS를 같이 고친다(테스트로 고정).
+// 서술 각도 22개. 같은 소재를 매번 다른 각도로 잡게 만드는 로테이션 어휘다.
 //
-// export하는 이유는 그 테스트 하나다 — 런타임 코드는 STRUCTURE_ARCHETYPES만 쓴다.
-export const STRUCTURE_NAMES = [
-  "문제-관찰-조정-결론", "질문-기준-비교-선택", "계기-과정-실수-교훈", "현황-배경-대응-주의",
-  "기대-사용-변화-판단", "상황-선택지-검증-추천", "준비-실행-점검-정리", "오해-사실-적용-한계",
-  "비용-효율-대안-결론", "초보실수-교정-습관-회고", "시간대-차이-적응-결론",
+// 이전 버전은 `첫시도`·`실패후조정`·`가족반응`처럼 **필자가 겪은 경험 유형**이었고
+// (생활건강 리뷰 블로그 유래), 금융에서는 그게 곧 지어낸 경험·지어낸 수치가 됐다.
+// 지금은 전부 "해설자가 소재를 붙잡는 방식"이다 — 1인칭이 필요 없다.
+export const NARRATIVE_ARCHETYPES = [
+  "발표해설", "숫자검증", "배경추적", "인과연결", "파급예측", "제도비교", "국제대조", "과거사례",
+  "시나리오분기", "쟁점정리", "오해정정", "일정정리", "조건해부", "구조설명", "이해관계추적",
+  "통계해석", "정책의도", "시장반응", "위험점검", "대안검토", "용어해설", "후속점검",
 ] as const;
 
-export const STRUCTURE_ARCHETYPES: readonly StructureArchetype[] = STRUCTURE_NAMES.map((label, index) => ({
+// 제목 축 16개. docs/benchmark-finance-blog.md §4-5의 5개 축(질문형 32.1% · 미완 서술형 ·
+// `(feat …)` 24.2% · 날짜·고유명사 25.8% · `A/S` 후속 8.3%)을 변형까지 펼친 것이다.
+// **`총정리`·`알아보기`·`~하는법`·`신청방법` 계열은 240편 실측 0~0.8%라 축에서 뺐다.**
+export const TITLE_ARCHETYPES = [
+  "질문형", "미완서술형", "이유형", "속사정형", "feat부가형", "날짜명시형", "고유명사형",
+  "숫자명시형", "후속점검형", "대조형", "전환점형", "쟁점형", "관건형", "역설형", "예고형", "인용형",
+] as const;
+
+// 도입 축 13개. 벤치마크 20편은 **전부 사건 제시로 시작한다**(인사말 0/20, 개인 회상 0/20).
+// 우리는 인사말 3줄이 브랜드 규약이라 그 뒤 첫 문장이 이 축을 따른다.
+export const INTRO_ARCHETYPES = [
+  "사건제시", "날짜명시", "발표인용", "수치제시", "질문던지기", "대비제시", "일정예고", "용어정의",
+  "과거대조", "시장반응", "소문확인", "후속연결", "배경요약",
+] as const;
+
+// 전개 골격. 라벨을 "-"로 쪼갠 **모든** 토큰이 section-structure.ts의 STAGE_FOCUS 키여야 한다.
+// **키가 없으면 크래시가 아니라 일반 문구로 폴백한다** — 발행되지는 않지만(지시문 전용)
+// 그 단계의 지시가 통째로 비어 LLM이 아무 내용이나 채운다. 테스트로 고정한다.
+//
+// `targetChars`는 벤치마크 실측 2,747자 중앙값을 §4-2의 2,400~3,200 구간으로 펼친 것이고,
+// `quoteBudget`은 **발표문·법 조항 원문이 실제로 있는 골격에만** 1을 준다(§4-3).
+const STRUCTURE_SPECS = [
+  { label: "사건-배경-인과-파급", targetChars: 2800, quoteBudget: 0 },
+  { label: "발표-조건-쟁점-전망", targetChars: 3000, quoteBudget: 1 },
+  { label: "수치-비교-해석-한계", targetChars: 2600, quoteBudget: 0 },
+  { label: "제도-대상-절차-주의", targetChars: 3000, quoteBudget: 1 },
+  { label: "시장-원인-반응-대응", targetChars: 2600, quoteBudget: 0 },
+  { label: "일정-준비-변수-대비", targetChars: 2400, quoteBudget: 0 },
+  { label: "주장-근거-반론-판단", targetChars: 2800, quoteBudget: 0 },
+  { label: "과거-현재-차이-시사", targetChars: 2800, quoteBudget: 0 },
+  { label: "구조-이해관계-마찰-귀결", targetChars: 3200, quoteBudget: 0 },
+  { label: "오해-사실-근거-정정", targetChars: 2600, quoteBudget: 1 },
+  { label: "신호-확인-분기-대비", targetChars: 2400, quoteBudget: 0 },
+] as const;
+
+// export하는 이유는 STAGE_FOCUS 커버리지 테스트 하나다 — 런타임은 STRUCTURE_ARCHETYPES만 쓴다.
+export const STRUCTURE_NAMES: readonly string[] = STRUCTURE_SPECS.map((spec) => spec.label);
+
+export const STRUCTURE_ARCHETYPES: readonly StructureArchetype[] = STRUCTURE_SPECS.map((spec, index) => ({
   id: `structure-${index + 1}`,
-  label,
-  h2Count: 4 + (index % 4),
-  quoteCount: 3 + (index % 3),
-  preClosingChecklist: true,
-  closing: { required: true, contract: "핵심 판단과 다음 행동을 독자 상황에 연결해 마무리" },
-  imageForEveryNonClosingH2: true,
+  label: spec.label,
+  // 단계 수를 라벨에서 **파생**한다. 따로 적으면 둘이 어긋나 빈 단계가 생긴다.
+  stageCount: spec.label.split("-").length,
+  targetChars: spec.targetChars,
+  quoteBudget: spec.quoteBudget,
 }));
 
 // 검색어에 붙는 패턴어. cleanEntityText()가 이것들을 떼어내 "실체"만 남긴다
@@ -186,17 +222,18 @@ const PARTICLE_SUFFIXES = [
 // 키는 TopicIntent(topic-strategy.ts)와 같은 집합이어야 한다. 없는 키는 intent 문자열이
 // 그대로 각도로 쓰이는 폴백이 있어 조용히 지나가므로 테스트로 고정한다(그래서 export한다).
 //
-// ⚠️ `Record<TopicIntent, string>`으로 좁히지 않는다 — topic-universe.ts는 experience-archetypes.ts가
-// import하는 하위 모듈이고, 여기서 topic-strategy를 import하면 순환이 된다(topic-strategy는
-// 지금 순수 상수 모듈이지만 그 불변을 이 방향 의존에 걸어두고 싶지 않다). 대신 키 집합
-// 일치를 테스트가 단정한다.
+// ⚠️ `Record<TopicIntent, string>`으로 좁히지 않는다 — 여기서 topic-strategy를 import하면
+// 순환이 된다(topic-strategy는 지금 순수 상수 모듈이지만 그 불변을 이 방향 의존에 걸어두고
+// 싶지 않다). 대신 키 집합 일치를 테스트가 단정한다.
 export const ANGLES: Record<string, string> = {
   benefit: "기대 수익과 조건",
   risk: "위험과 손실 가능성",
   cause: "배경과 구분 기준",
   how_to: "신청 절차와 실수 방지",
   eligibility: "자격 조건과 제외 대상",
-  review: "직접 실행 경험과 재선택 판단",
+  // `impact`는 원래 `review`("직접 실행 경험과 재선택 판단")였다. 1인칭 경험을 금지하면서
+  // 그 각도 자체가 지어낸 경험을 요구하게 돼 **독자에게 미치는 파급**으로 교체했다.
+  impact: "가계·시장에 미치는 파급",
   comparison: "조건별 비교와 선택 기준",
   seasonal: "시기·일정과 대응",
   outlook: "전망 시나리오와 대비",
@@ -383,6 +420,10 @@ function stablePick<T>(items: readonly T[], seed: string, recent: readonly strin
 // 장면 역할 풀 — 금융 글에는 접사로 찍을 실물이 없다(기준금리·연말정산에 "핵심 소재 접사"가
 // 성립하지 않는다). 그래서 소재를 **서류·화면·공간**으로 잡는다. 이미지 프롬프트 쪽에서
 // 글자와 읽히는 수치를 금지하므로(thumbnails.ts) 여기 subject도 "내용이 읽히지 않는" 전제다.
+//
+// 이미지 개수는 **분량이 정한다**(plannedImageCount → markdown.ts의 550자/장). 소제목이
+// 없어졌으므로 H2 개수에서 파생시킬 수 없고, 애초에 벤치마크도 문단 수로 배치한다
+// (docs/benchmark-finance-blog.md §3-4: 문단 5~10개마다 1장, 중앙값 5장).
 function buildVisualPlan(structure: StructureArchetype): VisualPlan {
   const representative = { role: "representative", shotType: "hero-wide", subject: "주제를 상징하는 장면", action: "주제를 한 장면으로 제시" };
   const sceneRolePool: VisualSceneRole[] = [
@@ -392,19 +433,23 @@ function buildVisualPlan(structure: StructureArchetype): VisualPlan {
     { role: "comparison", shotType: "split-view", subject: "두 선택지", action: "차이 비교하기" },
     { role: "result", shotType: "medium", subject: "추상적인 그래프 화면", action: "흐름 확인하기" },
     { role: "caution", shotType: "medium-close", subject: "스마트폰 앱 화면", action: "주의 지점 짚기" },
-    { role: "checklist", shotType: "top-down", subject: "체크 항목이 적힌 메모", action: "마지막 확인하기" },
+    { role: "scale", shotType: "top-down", subject: "겹쳐 놓은 서류 더미", action: "규모 가늠하기" },
   ];
+  const planned = plannedImageCount(structure.targetChars);
   return {
     representative,
     sceneRolePool,
-    expectedNonClosingH2Images: structure.h2Count - 1,
-    expectedTotalImages: structure.h2Count,
-    // 하한 5. 원래 7 고정이었는데 h2Count가 4인 구조에서도 7개 역할을 요구해 빡빡했다.
-    // h2Count로 올려 잡는 이유는 topic-universe-store.ts의 검증이
-    // `minSceneRoles >= expectedTotalImages`를 요구하기 때문이다 — 5로 고정하면
-    // h2Count 6·7 구조가 Blueprint 저장 단계에서 던진다.
-    diversity: { minSceneRoles: Math.max(5, structure.h2Count), variedShotTypes: true, variedSubjects: true, variedActions: true },
-    imageForEveryNonClosingH2: true,
+    expectedBodyImages: planned.body,
+    expectedTotalImages: planned.total,
+    // 하한 5. topic-universe-store.ts의 검증이 `minSceneRoles >= expectedTotalImages`를
+    // 요구하므로 목표 분량이 큰 골격에서는 그만큼 올려 잡는다 — 5로 고정하면 3,200자
+    // 골격(총 6장)이 Blueprint 저장 단계에서 던진다. 풀이 7개라 상한도 7이다.
+    diversity: {
+      minSceneRoles: Math.min(sceneRolePool.length, Math.max(5, planned.total)),
+      variedShotTypes: true,
+      variedSubjects: true,
+      variedActions: true,
+    },
   };
 }
 
@@ -432,7 +477,7 @@ export function buildTopicBlueprint(input: {
   const angle = ANGLES[input.intent] ?? (input.intent.trim() || "핵심 정보와 적용 기준");
   const seed = [entity.normalizedName, input.intent, angle, ...Object.values(situation)].join("|");
   const recent = recentIds(input.recentArchetypes);
-  const experienceArchetype = stablePick(EXPERIENCE_ARCHETYPES, `${seed}:experience`, recent, String);
+  const narrativeArchetype = stablePick(NARRATIVE_ARCHETYPES, `${seed}:narrative`, recent, String);
   const titleArchetype = stablePick(TITLE_ARCHETYPES, `${seed}:title`, recent, String);
   const introArchetype = stablePick(INTRO_ARCHETYPES, `${seed}:intro`, recent, String);
   const structureArchetype = stablePick(STRUCTURE_ARCHETYPES, `${seed}:structure`, recent, (item) => item.id);
@@ -444,7 +489,7 @@ export function buildTopicBlueprint(input: {
     angle,
     situation,
     seasonalContext,
-    experienceArchetype,
+    narrativeArchetype,
     titleArchetype,
     introArchetype,
     structureArchetype,
@@ -469,7 +514,7 @@ export function summarizeBlueprintDiversity(blueprints: readonly TopicBlueprintS
   }, {});
   return {
     archetypeCounts: count(blueprints.flatMap((item) => [
-      item.experienceArchetype,
+      item.narrativeArchetype,
       item.titleArchetype,
       item.introArchetype,
       item.structureArchetype.id,

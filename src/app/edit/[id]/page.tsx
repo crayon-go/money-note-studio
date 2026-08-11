@@ -38,26 +38,27 @@ interface DraftFull {
   quality_report: string | null;
   title_candidates: string | null;
   generation_choices: string | null;
-  experience_metadata: ExperienceMetadata | null;
+  narrative_metadata: NarrativeMetadata | null;
 }
 
-interface ExperienceMetadata {
+// `/api/drafts/[id]`가 돌려주는 `narrative_metadata`의 모양. 서버의
+// `NarrativeMetadata`(narrative-archetypes.ts)와 필드가 같아야 한다 — 이 파일은
+// `"use client"`라서 서버 모듈을 import하면 better-sqlite3가 클라이언트 번들에 들어간다.
+interface NarrativeMetadata {
   archetype: string;
   label: string;
-  outcomeTone: string;
+  stance: string;
   introDirection: string;
-  bodyMoments: string[];
-  closingDirection: string;
-  detailAxes: string[];
+  bodyAngles: string[];
+  commentDirection: string;
+  sourceAxes: string[];
   avoidPhrases: string[];
   structure: {
     id: string;
     label: string;
-    h2Count: number;
-    quoteCount: number;
-    preClosingChecklist: boolean;
-    closingRequired: boolean;
-    imageForEveryNonClosingH2: boolean;
+    stageCount: number;
+    targetChars: number;
+    quoteBudget: number;
     sectionPlan?: SectionStructurePlan;
   };
 }
@@ -231,12 +232,12 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
       });
       if (!res.ok) throw new Error(`저장 실패: HTTP ${res.status}`);
       const data = (await res.json().catch(() => ({}))) as Partial<DraftFull>;
-      if (data.quality_report || data.title_candidates || "experience_metadata" in data) {
+      if (data.quality_report || data.title_candidates || "narrative_metadata" in data) {
         setDraft((prev) => prev ? {
           ...prev,
           quality_report: data.quality_report ?? prev.quality_report,
           title_candidates: data.title_candidates ?? prev.title_candidates,
-          experience_metadata: data.experience_metadata === undefined ? prev.experience_metadata : data.experience_metadata,
+          narrative_metadata: data.narrative_metadata === undefined ? prev.narrative_metadata : data.narrative_metadata,
         } : prev);
       }
       const imageRes = await fetch(`/api/drafts/${id}/body-images`, { method: "GET" });
@@ -410,8 +411,8 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
               report={quality}
               onUseTitle={(title) => setDraft({ ...draft, title })}
             />
-            <ExperiencePlanPanel metadata={draft.experience_metadata} />
-            <StructurePlanPanel plan={draft.experience_metadata?.structure.sectionPlan} bodyMd={draft.body_md} />
+            <NarrativePlanPanel metadata={draft.narrative_metadata} />
+            <StructurePlanPanel plan={draft.narrative_metadata?.structure.sectionPlan} bodyMd={draft.body_md} />
             <GenerationChoicesPanel choices={generationChoices} draft={draft} />
           </div>
           <ImageLightbox url={zoomUrl} onClose={() => setZoomUrl(null)} />
@@ -594,18 +595,18 @@ const CHECK_BADGE_TONES: Record<CheckStatus, "ok" | "warn" | "fail"> = {
   bad: "fail",
 };
 
-function ExperiencePlanPanel({ metadata }: { metadata: ExperienceMetadata | null }) {
+function NarrativePlanPanel({ metadata }: { metadata: NarrativeMetadata | null }) {
   if (!metadata) return null;
   const structure = metadata.structure;
   return (
     <aside className={PANEL}>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-sm font-bold text-ink">경험 구성</h2>
+          <h2 className="text-sm font-bold text-ink">서술 각도</h2>
           <p className="mt-1 text-xs text-ink-mid">Blueprint에서 확정된 읽기 전용 작성 계약입니다.</p>
         </div>
         <Badge tone="ok">
-          {metadata.label} · {metadata.outcomeTone}
+          {metadata.label} · {metadata.stance}
         </Badge>
       </div>
       <dl className="grid gap-3 text-xs sm:grid-cols-2 xl:grid-cols-1 2xl:grid-cols-2">
@@ -614,18 +615,24 @@ function ExperiencePlanPanel({ metadata }: { metadata: ExperienceMetadata | null
           <dd className="leading-relaxed text-ink">{metadata.introDirection}</dd>
         </div>
         <div className="rounded-xl bg-raised p-3">
-          <dt className="mb-1 font-bold text-ink-mid">본문 장면 2개</dt>
+          <dt className="mb-1 font-bold text-ink-mid">본문 각도</dt>
           <dd className="space-y-1 leading-relaxed text-ink">
-            {metadata.bodyMoments.slice(0, 2).map((moment, index) => (
-              <div key={moment}>
-                <span className="tabular font-mono">{index + 1}.</span> {moment}
+            {metadata.bodyAngles.map((angle, index) => (
+              <div key={angle}>
+                <span className="tabular font-mono">{index + 1}.</span> {angle}
               </div>
             ))}
           </dd>
         </div>
         <div className="rounded-xl bg-raised p-3">
-          <dt className="mb-1 font-bold text-ink-mid">마무리 방향</dt>
-          <dd className="leading-relaxed text-ink">{metadata.closingDirection}</dd>
+          <dt className="mb-1 font-bold text-ink-mid">한줄 코멘트 방향</dt>
+          <dd className="leading-relaxed text-ink">{metadata.commentDirection}</dd>
+        </div>
+        {/* 근거 축은 금융 글 검수에서 가장 자주 보는 항목이라 피할 표현보다 위에 둔다 —
+            "이 각도가 무엇으로 뒷받침돼야 하는가"가 곧 출처 확인 목록이다. */}
+        <div className="rounded-xl bg-raised p-3">
+          <dt className="mb-1 font-bold text-ink-mid">근거 축</dt>
+          <dd className="leading-relaxed text-ink">{metadata.sourceAxes.join(" · ")}</dd>
         </div>
         <div className="rounded-xl bg-raised p-3">
           <dt className="mb-1 font-bold text-ink-mid">피할 표현</dt>
@@ -635,20 +642,15 @@ function ExperiencePlanPanel({ metadata }: { metadata: ExperienceMetadata | null
       <div className="mt-3 flex flex-wrap gap-1.5">
         <Badge>{structure.label}</Badge>
         <Badge>
-          H2 <span className="tabular font-mono">{structure.h2Count}</span>개
+          전개 <span className="tabular font-mono">{structure.stageCount}</span>단계
         </Badge>
         <Badge>
-          quote <span className="tabular font-mono">{structure.quoteCount}</span>개
+          목표 <span className="tabular font-mono">{structure.targetChars.toLocaleString()}</span>자
         </Badge>
-        <Badge>체크리스트 {structure.preClosingChecklist ? "필수" : "선택"}</Badge>
-        <Badge>마무리 {structure.closingRequired ? "필수" : "선택"}</Badge>
         <Badge>
-          비마무리 이미지{" "}
-          <span className="tabular font-mono">
-            {structure.imageForEveryNonClosingH2 ? structure.h2Count - 1 : 0}
-          </span>
-          장
+          인용 예산 <span className="tabular font-mono">{structure.quoteBudget}</span>개
         </Badge>
+        <Badge>소제목 없음</Badge>
       </div>
     </aside>
   );
@@ -656,44 +658,56 @@ function ExperiencePlanPanel({ metadata }: { metadata: ExperienceMetadata | null
 
 function StructurePlanPanel({ plan, bodyMd }: { plan: SectionStructurePlan | undefined; bodyMd: string }) {
   if (!plan) return null;
-  const actualHeadings = [...bodyMd.matchAll(/^##\s+(.+)$/gm)].map((match) => match[1].trim());
-  const edited = plan.sections.some((section, index) => actualHeadings[index] !== section.heading) || actualHeadings.length !== plan.sections.length;
+  // 이전 버전은 본문의 `##`을 세어 계획과 대조했다. 소제목을 쓰지 않는 골격에서는 그 값이
+  // 항상 0이라 "구조 편집됨"이 영구히 켜져 있게 된다. 지금은 **문단 수**로 대조한다 —
+  // 계획이 정하는 것이 단계별 문단 수이기 때문이다(48자/문단, section-structure.ts).
+  const actualParagraphs = bodyMd.split(/\n\s*\n/).map((block) => block.trim()).filter(Boolean).length;
+  const plannedParagraphs = plan.sections.reduce((sum, section) => sum + section.paragraphCount, 0);
+  // ±20%는 `assertTopicBlueprint()`가 쓰는 허용 폭과 같다. 그 안이면 계획대로 쓰인 것이다.
+  const drifted = actualParagraphs < Math.floor(plannedParagraphs * 0.8) || actualParagraphs > Math.ceil(plannedParagraphs * 1.2);
   return (
     <aside className={PANEL}>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-sm font-bold text-ink">H2 구조 계획</h2>
-          <p className="mt-1 text-xs text-ink-mid">경험·인용구·이미지 역할을 섹션별로 조립한 읽기 전용 계약입니다.</p>
+          <h2 className="text-sm font-bold text-ink">전개 단계 계획</h2>
+          <p className="mt-1 text-xs text-ink-mid">
+            단계 이름은 발행되지 않습니다 — 문단 흐름 지시용 읽기 전용 계약입니다.
+          </p>
         </div>
         <div className="flex shrink-0 gap-1.5">
           <Badge className="font-mono">{plan.archetypeId}</Badge>
-          {edited && <Badge tone="info">구조 편집됨</Badge>}
+          {drifted && <Badge tone="warn">문단 수 이탈</Badge>}
         </div>
       </div>
       <ol className="space-y-2">
         {plan.sections.map((section) => (
-          <li key={`${section.index}:${section.heading}`} className="rounded-xl border border-line bg-raised p-3 text-xs">
+          <li key={`${section.index}:${section.stage}`} className="rounded-xl border border-line bg-raised p-3 text-xs">
             <div className="flex items-start gap-2">
               <span className="tabular flex size-5 shrink-0 items-center justify-center rounded-full bg-raised font-mono text-[10px] font-black text-ink">
                 {section.index + 1}
               </span>
               <div className="min-w-0 flex-1">
-                <div className="font-bold text-ink">## {section.heading}</div>
-                <p className="mt-1 leading-relaxed text-ink-mid">{section.purpose}</p>
+                <div className="font-bold text-ink">{section.stage}</div>
+                <p className="mt-1 leading-relaxed text-ink-mid">{section.focus}</p>
               </div>
             </div>
             <div className="mt-2 flex flex-wrap gap-1.5">
-              <Badge>{section.phase}</Badge>
               <Badge>
-                quote <span className="tabular font-mono">{section.quoteCount}</span>
+                문단 <span className="tabular font-mono">{section.paragraphCount}</span>개
               </Badge>
-              {section.experienceMoment && <Badge tone="ok">경험 장면</Badge>}
-              {section.checklist && <Badge tone="warn">체크리스트</Badge>}
-              {section.imageRole && <Badge>이미지 {section.imageRole}</Badge>}
+              {section.quoteBudget > 0 && (
+                <Badge tone="info">
+                  인용 <span className="tabular font-mono">{section.quoteBudget}</span>
+                </Badge>
+              )}
             </div>
           </li>
         ))}
       </ol>
+      <p className="mt-3 text-[11px] text-ink-mid">
+        계획 <span className="tabular font-mono">{plannedParagraphs}</span>문단 · 현재{" "}
+        <span className="tabular font-mono">{actualParagraphs}</span>문단
+      </p>
     </aside>
   );
 }

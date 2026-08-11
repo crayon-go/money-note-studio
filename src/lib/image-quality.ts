@@ -33,7 +33,7 @@ export function scoreImageQualityItem(input: {
   const reasons: string[] = [];
   if (!input.expected) {
     score -= 25;
-    reasons.push("현재 본문 소제목과 매칭되지 않음");
+    reasons.push("현재 본문 이미지 자리와 맞지 않음");
   }
   if (input.status !== "done" || !input.imageUrl) {
     score -= 60;
@@ -76,7 +76,7 @@ export function analyzeImageQuality(input: { expectedSlots: { sectionIndex: numb
   const recommendations: string[] = [];
   if (!byIndex.get(-1)?.imageUrl) recommendations.push("대표 이미지를 먼저 생성하세요.");
   if (bad > 0) recommendations.push("실패/누락 이미지를 다시 생성하세요.");
-  if (warn > 0) recommendations.push("fallback 또는 본문 매칭 경고 이미지를 확인하세요.");
+  if (warn > 0) recommendations.push("fallback 또는 본문 자리 경고 이미지를 확인하세요.");
   return {
     overallScore,
     status: bad > 0 ? "bad" : warn > 0 ? "warn" : "good",

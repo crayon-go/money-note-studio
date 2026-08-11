@@ -11,7 +11,7 @@
 import { requireBlogId } from "./blog-id";
 import { GREETING_FIRST_LINE, GREETING_LAST_LINE } from "./brand";
 import { db } from "./db";
-import { extractBodyHeadings, mdToHtml, splitBodyByHeadings } from "./markdown";
+import { mdToHtml, splitBodyForImages } from "./markdown";
 import { resolveNaverCategoryNo } from "./naver-categories";
 import { publishToNaver, type BodyBlockInput, type BlockInsert } from "./naver-publisher";
 import type { BodyImagesPayload } from "./db";
@@ -318,12 +318,15 @@ function imageUrlToLocalPath(url: string | null): string | null {
   return fs.existsSync(candidate) ? candidate : null;
 }
 
-// body_md를 소제목 블록으로 나누고, 각 블록 뒤에 삽입할 요소(스티커/이미지)를 구성한다.
-// 배치 규칙(사용자 요청):
+// body_md를 이미지 슬롯 블록으로 나누고, 각 블록 뒤에 삽입할 요소(스티커/이미지)를 구성한다.
+// 슬롯 경계는 `splitBodyForImages()`가 정한다 — **소제목이 아니라 분량**(550자)이다.
+// 이미지 생성기와 같은 함수를 쓰므로 슬롯 개수·순서가 어긋날 수 없다.
+//
+// 배치 규칙:
 //   - 인사말 뒤 → 스티커 1개 → 대표이미지
-//   - 각 본문 소제목 블록 뒤 → 그 섹션 본문 이미지
-//   - 중간 소제목 1곳 뒤 → 스티커 1개
-//   - 마무리 섹션 마지막 문장 직전 → 스티커 1개
+//   - 각 본문 조각 뒤 → 그 조각의 본문 이미지 (텍스트↔이미지 교대)
+//   - 중간 조각 1곳 뒤 → 스티커 1개
+//   - 맺음(한줄 코멘트~면책) 마지막 문장 직전 → 스티커 1개. 이미지는 넣지 않는다
 // 본문 이미지/대표이미지가 하나도 없으면 null(통짜 paste).
 export function buildBodyBlocks(
   bodyMd: string,
@@ -337,7 +340,12 @@ export function buildBodyBlocks(
   } catch {
     throw new Error("발행 이미지 정보가 손상됐습니다.");
   }
-  const requiredSections = [-1, ...extractBodyHeadings(bodyMd).filter((heading) => !heading.isClosing).map((heading) => heading.sectionIndex)];
+
+  const segments = splitBodyForImages(bodyMd);
+  const requiredSections = [
+    -1,
+    ...segments.filter((s) => !s.isClosing && s.sectionIndex >= 0).map((s) => s.sectionIndex),
+  ];
   for (const sectionIndex of requiredSections) {
     const image = images.find((item) => item.sectionIndex === sectionIndex && item.status === "done" && item.imageUrl);
     if (!image || !imageUrlToLocalPath(image.imageUrl)) {
@@ -352,41 +360,31 @@ export function buildBodyBlocks(
   }
   const repPath = bySection.get(-1);
 
-  const blocks = splitBodyByHeadings(bodyMd);
-  const closingSections = new Set(
-    extractBodyHeadings(bodyMd).filter((heading) => heading.isClosing).map((heading) => heading.sectionIndex)
-  );
-  // 본문 섹션(sectionIndex>=0) 인덱스 목록 — 중간 스티커 위치 계산용. 마무리는 제외.
-  const bodyIdx = blocks
-    .filter((b) => b.sectionIndex >= 0 && !closingSections.has(b.sectionIndex))
-    .map((b) => b.sectionIndex);
+  // 본문 조각 인덱스 목록 — 중간 스티커 위치 계산용. 맺음은 제외.
+  const bodyIdx = segments.filter((s) => !s.isClosing && s.sectionIndex >= 0).map((s) => s.sectionIndex);
   const midSection = bodyIdx.length >= 2 ? bodyIdx[Math.floor(bodyIdx.length / 2)] : -999;
 
   const out: BodyBlockInput[] = [];
-  for (const b of blocks) {
+  for (const seg of segments) {
     const after: BlockInsert[] = [];
-    if (b.sectionIndex === -1) {
-      const intro = splitIntroAfterGreeting(b.md);
+    if (seg.sectionIndex === -1 && !seg.isClosing) {
+      const intro = splitIntroAfterGreeting(seg.md);
       const coverInserts: BlockInsert[] = [{ type: "sticker" }];
       if (repPath) coverInserts.push({ type: "image", filePath: repPath });
       out.push({ html: mdToHtml(intro.before), after: coverInserts });
       if (intro.after.trim()) out.push({ html: mdToHtml(intro.after) });
       continue;
-    } else {
-      // 본문 섹션: 섹션 이미지 + (중간/마지막이면) 스티커
-      if (closingSections.has(b.sectionIndex)) {
-        const closing = splitBeforeLastNonEmptyLine(b.md);
-        out.push({ html: mdToHtml(closing.before), after: [{ type: "sticker" }] });
-        if (closing.after.trim()) out.push({ html: mdToHtml(closing.after) });
-        continue;
-      }
-      const img = bySection.get(b.sectionIndex);
-      if (img) after.push({ type: "image", filePath: img });
-      if (b.sectionIndex === midSection) {
-        after.push({ type: "sticker" });
-      }
     }
-    out.push({ html: mdToHtml(b.md), after: after.length ? after : undefined });
+    if (seg.isClosing) {
+      const closing = splitBeforeLastNonEmptyLine(seg.md);
+      out.push({ html: mdToHtml(closing.before), after: [{ type: "sticker" }] });
+      if (closing.after.trim()) out.push({ html: mdToHtml(closing.after) });
+      continue;
+    }
+    const img = bySection.get(seg.sectionIndex);
+    if (img) after.push({ type: "image", filePath: img });
+    if (seg.sectionIndex === midSection) after.push({ type: "sticker" });
+    out.push({ html: mdToHtml(seg.md), after: after.length ? after : undefined });
   }
   return out;
 }

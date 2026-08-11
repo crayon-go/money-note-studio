@@ -21,7 +21,7 @@ import { requireBlogId } from "../src/lib/blog-id";
 import { db } from "../src/lib/db";
 import { ensureNaverSession } from "../src/lib/ensure-naver-session";
 import type { BodyImagesPayload } from "../src/lib/db";
-import { mdToHtml, extractBodyHeadings } from "../src/lib/markdown";
+import { mdToHtml, imageSlotsForBody } from "../src/lib/markdown";
 import { resolveNaverCategoryNo } from "../src/lib/naver-categories";
 import { selectRelatedPosts } from "../src/lib/related-posts";
 import { publishToNaver, type NaverPublishInput } from "../src/lib/naver-publisher";
@@ -299,8 +299,8 @@ function printChecks(checks: CheckItem[]) {
 }
 
 function inspectImages(bodyMd: string, payload: string | null) {
-  const headings = extractBodyHeadings(bodyMd).filter((h) => !h.isClosing);
-  const expectedBody = headings.length;
+  const bodySlots = imageSlotsForBody(bodyMd).filter((slot) => slot.sectionIndex >= 0);
+  const expectedBody = bodySlots.length;
   let images: BodyImagesPayload["images"] = [];
   if (payload) {
     try {
@@ -314,8 +314,8 @@ function inspectImages(bodyMd: string, payload: string | null) {
   );
   let doneBody = 0;
   let failed = 0;
-  for (const h of headings) {
-    const img = images.find((item) => item.sectionIndex === h.sectionIndex);
+  for (const slot of bodySlots) {
+    const img = images.find((item) => item.sectionIndex === slot.sectionIndex);
     if (img?.status === "done" && img.imageUrl) doneBody++;
     if (img?.status === "failed") failed++;
   }

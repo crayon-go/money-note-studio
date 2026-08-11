@@ -3,7 +3,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { __testPickSlotsForDay } from "../src/lib/scheduler";
-import { extractBodyHeadings, mdToHtml, normalizeGeneratedMarkdown, splitBodyByHeadings } from "../src/lib/markdown";
+import { imageSlotsForBody, mdToHtml, normalizeGeneratedMarkdown, splitBodyForImages } from "../src/lib/markdown";
 import { buildBodyBlocks } from "../src/lib/naver-worker";
 import type { BodyImagesPayload } from "../src/lib/db";
 import { db } from "../src/lib/db";
@@ -88,7 +88,7 @@ import { publishStepLabel, publishStepPercent } from "../src/app/home/publish-pr
 import type { TopicRow } from "../src/app/home/types";
 import {
   ANGLES,
-  EXPERIENCE_ARCHETYPES,
+  NARRATIVE_ARCHETYPES,
   INTRO_ARCHETYPES,
   STRUCTURE_ARCHETYPES,
   STRUCTURE_NAMES,
@@ -103,21 +103,22 @@ import {
 import {
   insertTopicBlueprint,
   loadRecentArchetypes,
-  loadRecentDraftExperienceArchetypes,
+  loadRecentDraftNarrativeArchetypes,
   loadRecentDraftTitleIntroSnapshots,
   loadTopicBlueprint,
   upsertContentEntity,
 } from "../src/lib/topic-universe-store";
 import {
-  EXPERIENCE_INTENT_COMPATIBILITY,
-  EXPERIENCE_PROFILES,
-  buildExperienceMetadata,
-  buildExperiencePrompt,
-  getExperienceProfile,
-  inspectExperienceComposition,
-  isExperienceArchetypeCompatible,
-  resolveExperiencePlan,
-} from "../src/lib/experience-archetypes";
+  FABRICATED_EXPERIENCE_RE,
+  NARRATIVE_INTENT_COMPATIBILITY,
+  NARRATIVE_PROFILES,
+  buildNarrativeMetadata,
+  buildNarrativePrompt,
+  getNarrativeProfile,
+  inspectNarrativeComposition,
+  isNarrativeArchetypeCompatible,
+  resolveNarrativePlan,
+} from "../src/lib/narrative-archetypes";
 import { backfillTopicUniverse } from "../src/lib/topic-universe-backfill";
 import {
   buildRecentDiversityProfile,
@@ -131,6 +132,10 @@ import {
 import { loadRecentDiversityProfile } from "../src/lib/topic-diversity-store";
 import {
   INTENT_TERMS,
+  TITLE_HARD_MAX,
+  TITLE_HARD_MIN,
+  TITLE_PREFERRED_MAX,
+  TITLE_PREFERRED_MIN,
   assembleCanonicalIntro,
   buildFallbackStudioCandidates,
   createContentStudioSelection,
@@ -172,7 +177,7 @@ import {
   buildContentStudioCandidatePrompt,
   generateContentStudioSelection,
 } from "../src/lib/content-studio-generation";
-import { PHASE_HEADINGS, assembleSectionStructure, buildSectionStructurePrompt } from "../src/lib/section-structure";
+import { STAGE_FOCUS, assembleSectionStructure, buildSectionStructurePrompt } from "../src/lib/section-structure";
 import { josa } from "../src/lib/josa";
 import {
   isFinanceHeadline,
@@ -237,7 +242,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "migrations: validates recorded v2 CHECK and NOT NULL contracts", fn: testMigrationVersion2Contracts },
   { name: "migrations: validates the recorded v3 CHECK contract", fn: testMigrationVersion3Contract },
   { name: "scheduler: skips past slots and keeps 10-minute grid", fn: testSchedulerSlots },
-  { name: "markdown: extracts headings and splits intro/body blocks", fn: testMarkdownBlocks },
+  { name: "markdown: splits body segments by length, not by heading", fn: testMarkdownBlocks },
   { name: "markdown: renders naver-friendly HTML", fn: testMarkdownHtml },
   { name: "markdown: normalizes generated draft markdown", fn: testMarkdownNormalize },
   { name: "thumbnail: creates stable title lines", fn: testThumbnailTitleLines },
@@ -305,16 +310,16 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "topic-universe: fingerprints semantic dimensions", fn: testTopicUniverseFingerprint },
   { name: "topic-universe: maintains archetype and content contracts", fn: testTopicUniverseBlueprintContracts },
   { name: "topic-universe: calculates pool and diversity deterministically", fn: testTopicUniverseDeterminism },
-  { name: "section-structure: assembles exact H2, experience, quote, checklist, and image slots", fn: testSectionStructureAssembler },
-  { name: "experience-archetypes: covers profiles and resolves deterministic plans", fn: testExperienceArchetypeProfiles },
-  { name: "experience-archetypes: builds prompt contracts without mutating input", fn: testExperiencePromptContract },
-  { name: "draft-generation: injects the selected experience and blueprint into the pure prompt", fn: testDraftUserPromptContract },
+  { name: "section-structure: assembles stages, paragraph budgets, and quote budgets without headings", fn: testSectionStructureAssembler },
+  { name: "narrative-archetypes: covers profiles and resolves deterministic plans", fn: testNarrativeArchetypeProfiles },
+  { name: "narrative-archetypes: builds prompt contracts without mutating input", fn: testNarrativePromptContract },
+  { name: "draft-generation: injects the selected narrative angle and blueprint into the pure prompt", fn: testDraftUserPromptContract },
   { name: "draft-generation: connects content studio selection through writer and persistence", fn: testDraftContentStudioSourceContract },
   { name: "draft UI: renders generation choices without adding them to PATCH", fn: testDraftGenerationChoicesUiContract },
-  { name: "draft prompt: preserves experience, structure, quote, checklist, and image contracts", fn: testDraftSystemPromptContract },
-  { name: "experience-archetypes: inspects good, partial, and absent experiences", fn: testExperienceCompositionInspection },
+  { name: "draft prompt: bans first person and pins tone, length, heading, and image contracts", fn: testDraftSystemPromptContract },
+  { name: "narrative-archetypes: rejects first-person, image pointing, and missing comment", fn: testExperienceCompositionInspection },
   { name: "topic-universe-store: merges entities and stores blueprint shadows", fn: testTopicUniverseStore },
-  { name: "topic-universe-store: reads valid blueprints and draft experience history", fn: testTopicUniverseReadHelpers },
+  { name: "topic-universe-store: reads valid blueprints and draft narrative history", fn: testTopicUniverseReadHelpers },
   { name: "draft route: returns blueprint metadata and keeps PATCH quality context", fn: testDraftRouteExperienceMetadata },
   { name: "topic-universe: backfills existing topics idempotently", fn: testTopicUniverseBackfill },
   { name: "topics: keeps suggestion selection before universe shadow storage", fn: testTopicSuggestionShadowContract },
@@ -330,7 +335,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "content-studio: selects deterministically without input mutation", fn: testContentStudioSelection },
   { name: "content-studio: builds usable deterministic fallback choices", fn: testContentStudioFallback },
   { name: "content-studio: keeps rejection diagnostics when the threshold fallback fires", fn: testContentStudioFallbackDiagnostics },
-  { name: "content-studio: ranks a natural review above the generic formula", fn: testContentStudioGenericTitleRegression },
+  { name: "content-studio: ranks a specific title above the generic formula", fn: testContentStudioGenericTitleRegression },
   { name: "content-studio: extracts and strips stored intros", fn: testContentStudioIntroExtraction },
   { name: "topic-universe-store: reads recent title and intro snapshots", fn: testRecentTitleIntroSnapshots },
   { name: "content-studio generation: builds the candidate-only prompt contract", fn: testContentStudioGenerationPrompt },
@@ -345,11 +350,13 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "settings-registry: defines defaults, bounds, groups, and parsers", fn: testSettingsRegistryContracts },
   { name: "settings: validates, rejects, and reads every registry key", fn: testSettingsReadWrite },
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
-  { name: "section-structure: PHASE_HEADINGS covers every structure phase exactly", fn: testPhaseHeadingCoverage },
-  { name: "josa: picks particles for every profile axis, heading, and fallback intro", fn: testJosaSelection },
+  { name: "section-structure: STAGE_FOCUS covers every structure stage exactly", fn: testPhaseHeadingCoverage },
+  { name: "josa: picks particles for every narrative axis and fallback title/intro", fn: testJosaSelection },
   { name: "brand: keeps the greeting identical across prompt, studio, quality, and publisher", fn: testGreetingSingleSource },
   { name: "categories: resolves all 12 options against a naver category map", fn: testNaverCategoryResolution },
   { name: "neighbors: forbids hardcoded operational numbers in runners and routes", fn: testNeighborNumbersComeFromSettings },
+  { name: "titles: length bands agree between studio and quality scorers", fn: testTitleLengthBandsAgree },
+  { name: "fixtures: sample archetypes exist in the real archetype arrays", fn: testSampleArchetypeMembership },
   { name: "ui: difficulty labels stay text, not emoji", fn: testDifficultyLabelsWithoutEmoji },
 ];
 
@@ -962,30 +969,63 @@ function testSchedulerSlots() {
   assert.ok(remaining[0].scheduledAt.getHours() >= 16);
 }
 
+/**
+ * 본문 조각 나누기 — 경계가 **분량**이고 소제목이 아니다.
+ *
+ * 소제목 기반 분할기(`extractBodyHeadings`·`splitBodyByHeadings`)는 지웠다. 새 골격에는
+ * 소제목이 없어서(docs/benchmark-finance-blog.md §3-1) H2 경계로는 조각이 하나도 생기지
+ * 않았고, 그 상태로 남겨 두면 "이미지가 안 붙는다"가 아니라 **대표 이미지 하나만 붙은
+ * 3,000자 글**이 조용히 발행된다.
+ *
+ * 문단을 60자로 고정한 합성 픽스처를 쓴다. 실제 초안 본문(`SAMPLE_BODY_MD`)으로는 조각
+ * 개수가 문장 길이에 딸려 흔들려서, 여기서 보려는 경계 계산(550자마다 자르고 275자 미만
+ * 꼬리는 앞에 붙인다)을 단정할 수 없다.
+ */
 function testMarkdownBlocks() {
-  const md = [
-    "안녕하세요.",
-    "",
-    "## 첫 번째 소제목",
-    "본문입니다.",
-    "",
-    "## 마무리",
-    "정리합니다.",
-  ].join("\n");
+  // 60자 + 마침표 = 61자(공백 없음). 10개면 610자로 550을 넘어 한 조각이 된다.
+  const para = (index: number) => `${"가".repeat(58)}${String(index).padStart(2, "0")}.`;
+  const paras = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => para(from + i));
 
-  const headings = extractBodyHeadings(md);
-  assert.equal(headings.length, 2);
-  assert.equal(headings[0].sectionIndex, 0);
-  assert.equal(headings[1].isClosing, true);
-  const closingOnlyLast = extractBodyHeadings("## 정리 전에 확인할 것\n내용\n\n## 마무리\n끝");
-  assert.equal(closingOnlyLast[0].isClosing, false);
-  assert.equal(closingOnlyLast[1].isClosing, true);
+  // 25문단 = 10 + 10 + 5. 마지막 5문단은 305자로 꼬리 병합 하한(275자)을 넘어 제 조각이 된다.
+  const withTail = splitBodyForImages(paras(1, 25).join("\n\n"));
+  assert.deepEqual(withTail.map((s) => s.sectionIndex), [-1, 0, 1]);
+  assert.deepEqual(withTail.map((s) => s.isClosing), [false, false, false]);
 
-  const blocks = splitBodyByHeadings(md);
-  assert.equal(blocks.length, 3);
-  assert.equal(blocks[0].sectionIndex, -1);
-  assert.equal(blocks[1].sectionIndex, 0);
-  assert.equal(blocks[2].sectionIndex, 1);
+  // 22문단 = 10 + 10 + 2. 꼬리 2문단(122자)은 하한 미달이라 **앞 조각에 붙는다** —
+  // 안 붙이면 100자 뒤에 이미지가 또 들어간다.
+  const merged = splitBodyForImages(paras(1, 22).join("\n\n"));
+  assert.deepEqual(merged.map((s) => s.sectionIndex), [-1, 0]);
+  assert.ok(merged[1].md.includes(para(22)), "짧은 꼬리가 앞 조각에 병합되지 않았다");
+
+  // 첫 조각은 항상 -1(대표 이미지 자리)이다. 본문이 한 조각도 안 될 만큼 짧아도 그렇다.
+  const tiny = splitBodyForImages("한 문장뿐인 초안입니다.");
+  assert.deepEqual(tiny.map((s) => s.sectionIndex), [-1]);
+
+  // 맺음은 별도 조각으로 떨어지고 이미지 대상에서 빠진다.
+  const withClosing = splitBodyForImages([...paras(1, 25), "한줄 코멘트. 조건은 시점마다 달라진다.", "면책 문구입니다."].join("\n\n"));
+  assert.deepEqual(withClosing.map((s) => s.sectionIndex), [-1, 0, 1, 2]);
+  assert.deepEqual(withClosing.map((s) => s.isClosing), [false, false, false, true]);
+  assert.equal(withClosing[3].label, "한줄 코멘트");
+  assert.ok(withClosing[3].md.includes("면책 문구입니다."), "면책이 맺음 조각에 함께 들어가야 한다");
+  assert.deepEqual(
+    imageSlotsForBody([...paras(1, 25), "한줄 코멘트. 조건은 시점마다 달라진다."].join("\n\n")).map((s) => s.sectionIndex),
+    [-1, 0, 1],
+    "맺음 조각에 이미지 슬롯이 잡혔다"
+  );
+
+  // **소제목은 경계가 아니다.** 최대 2개까지 허용되므로 초안에 들어올 수 있는데,
+  // 여기서 조각이 갈리면 이미지 장수가 분량과 무관해져 이미지 생성·발행이 어긋난다.
+  const withHeading = splitBodyForImages([...paras(1, 10), "## 소제목", ...paras(11, 20)].join("\n\n"));
+  assert.deepEqual(withHeading.map((s) => s.sectionIndex), [-1, 0]);
+
+  // 펜스 블록은 쪼개지지 않는다 — 중간에서 갈리면 발행 HTML의 인용 블록이 열린 채 남는다.
+  const withFence = splitBodyForImages(
+    [...paras(1, 10), ":::quote\n발표문 원문입니다.\n한 줄 더 있습니다.\n:::", ...paras(11, 20)].join("\n\n")
+  );
+  for (const segment of withFence) {
+    const opens = (segment.md.match(/^:::/gm) ?? []).length;
+    assert.equal(opens % 2, 0, `펜스가 조각 경계에서 갈렸다: ${segment.md.slice(0, 40)}`);
+  }
 }
 
 function testMarkdownHtml() {
@@ -997,7 +1037,10 @@ function testMarkdownHtml() {
   ].join("\n"));
 
   assert.match(html, /blockquote/);
-  assert.match(html, /border-left:5px solid #2f8f5b/);
+  // 인용 띠는 **눌린 회색**이다. 원색이면 실수로 들어간 `>` 한 줄이 본문에서 튄다
+  // (프롬프트가 `>` 인용을 금지하므로 정상 초안에는 아예 나오지 않는다).
+  assert.match(html, /border-left:3px solid #94a3b8/);
+  assert.doesNotMatch(html, /#6366f1/);
   assert.match(html, /중요한 소제목/);
   assert.match(html, /첫 문장입니다/);
   assert.match(html, /<b style="font-weight:bold;">두 번째 문장입니다\.<\/b>/);
@@ -1079,79 +1122,94 @@ function testNaverTags() {
   );
 }
 
+/**
+ * 발행 블록 조립 — 텍스트와 이미지가 교대로 놓이는지.
+ *
+ * **슬롯 경계가 소제목에서 분량으로 바뀌었다.** 이전 픽스처는 `## 첫 번째`/`## 마무리`로
+ * 조각을 나눴는데, 새 골격에는 소제목이 없다(docs/benchmark-finance-blog.md §3-1).
+ * 지금은 `splitBodyForImages()`가 550자마다 자르고 `한줄 코멘트.`에서 맺음을 뗀다.
+ *
+ * 그래서 픽스처를 **실제 분량의 본문**(`SAMPLE_BODY_MD`, 공백 제외 2,400~3,200자)으로 쓴다.
+ * 짧은 가짜 본문을 쓰면 조각이 1~2개만 나와서 "이미지가 조각마다 붙는가"라는 이 테스트의
+ * 질문 자체가 성립하지 않는다.
+ */
 async function testBodyBlocks() {
   const draftId = 999999;
   const dir = dataPath("thumbnails", String(draftId));
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, "cover-test.jpg"), "cover");
-  await fs.writeFile(path.join(dir, "body-0-test.jpg"), "body0");
-  await fs.writeFile(path.join(dir, "body-1-test.jpg"), "body1");
+  for (const index of [0, 1, 2]) {
+    await fs.writeFile(path.join(dir, `body-${index}-test.jpg`), `body${index}`);
+  }
 
   try {
+    const md = [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
+    // 실제 조각 목록에서 payload를 만든다 — 손으로 적으면 슬롯 계산이 바뀔 때 픽스처가
+    // 먼저 어긋나 "이미지가 없다"는 예외로 죽고, 배치 규칙을 검사하지 못한다.
+    const slots = imageSlotsForBody(md);
+    assert.deepEqual(slots.map((slot) => slot.sectionIndex), [-1, 0, 1, 2]);
     const payload: BodyImagesPayload = {
       generatedAt: new Date().toISOString(),
-      images: [
-        {
-          sectionIndex: -1,
-          heading: "대표 이미지",
-          imageUrl: `/api/drafts/${draftId}/thumbnails/images/cover-test.jpg`,
-          status: "done",
-        },
-        {
-          sectionIndex: 0,
-          heading: "첫 번째",
-          imageUrl: `/api/drafts/${draftId}/thumbnails/images/body-0-test.jpg`,
-          status: "done",
-        },
-        {
-          sectionIndex: 1,
-          heading: "두 번째",
-          imageUrl: `/api/drafts/${draftId}/thumbnails/images/body-1-test.jpg`,
-          status: "done",
-        },
-      ],
+      images: slots.map((slot) => ({
+        sectionIndex: slot.sectionIndex,
+        heading: slot.label,
+        imageUrl: `/api/drafts/${draftId}/thumbnails/images/${
+          slot.sectionIndex === -1 ? "cover-test.jpg" : `body-${slot.sectionIndex}-test.jpg`
+        }`,
+        status: "done" as const,
+      })),
     };
-    const md = [
-      "> 요약 문장입니다.",
-      "> 핵심을 먼저 보여줍니다.",
-      "",
-      ...GREETING_LINES,
-      "",
-      "## 첫 번째",
-      "본문 1입니다.",
-      "",
-      "## 두 번째",
-      "본문 2입니다.",
-      "",
-      "## 마무리",
-      "파킹통장은 내 자금 사정에 맞게 고르는 게 중요합니다.",
-      "정리합니다.",
-    ].join("\n");
 
     const blocks = buildBodyBlocks(md, JSON.stringify(payload));
     assert.ok(blocks);
-    assert.equal(blocks.length, 5);
+    // 도입 2블록(인사말 / 나머지) + 본문 3블록 + 맺음 2블록(면책 앞 / 마지막 문단).
+    assert.equal(blocks.length, 7);
+
+    // 인사말 뒤 → 스티커 → 대표 이미지. 이 순서가 대표 이미지를 첫 화면에 올린다.
     assert.deepEqual(blocks[0].after?.map((x) => x.type), ["sticker", "image"]);
     assert.match(blocks[0].html, /안녕하세요/);
     // 인사말은 작성자가 의도한 3줄 그대로 나가야 한다. splitForNaver가 어절 단위로
     // 재배치하면 블로그 이름이 줄 중간에서 잘린다(이름이 두 어절 이상이면 발생).
     assert.ok(blocks[0].html.includes(GREETING_LAST_LINE));
     assert.ok(blocks[0].html.includes(GREETING_LINES.join("<br>")));
-    assert.deepEqual(blocks[1].after?.map((x) => x.type), ["image"]);
-    assert.deepEqual(blocks[2].after?.map((x) => x.type), ["image", "sticker"]);
-    assert.deepEqual(blocks[3].after?.map((x) => x.type), ["sticker"]);
-    assert.match(blocks[4].html, /정리합니다/);
+    assert.equal(blocks[1].after, undefined, "도입 나머지 뒤에는 삽입물이 없다");
 
-    const middleSummary = buildBodyBlocks([
-      ...GREETING_LINES,
-      "",
-      "## 정리 전에 확인할 것",
-      "본문입니다.",
-      "",
-      "## 마무리",
-      "끝입니다.",
-    ].join("\n"), JSON.stringify(payload));
-    assert.ok(middleSummary?.some((block) => block.after?.some((insert) => insert.type === "image" && insert.filePath.endsWith("body-0-test.jpg"))));
+    // 본문 조각 3개는 각각 자기 이미지를 뒤에 달고, 가운데 조각에만 스티커가 하나 더 붙는다.
+    assert.deepEqual(blocks[2].after?.map((x) => x.type), ["image"]);
+    assert.deepEqual(blocks[3].after?.map((x) => x.type), ["image", "sticker"]);
+    assert.deepEqual(blocks[4].after?.map((x) => x.type), ["image"]);
+    assert.deepEqual(
+      blocks.slice(2, 5).map((block) => path.basename((block.after?.find((x) => x.type === "image") as { filePath: string }).filePath)),
+      ["body-0-test.jpg", "body-1-test.jpg", "body-2-test.jpg"],
+      "본문 이미지가 조각 순서대로 붙어야 한다"
+    );
+
+    // 맺음(한줄 코멘트~면책)에는 이미지를 넣지 않는다 — 스티커 하나로만 닫는다.
+    assert.match(blocks[5].html, /한줄 코멘트/);
+    assert.deepEqual(blocks[5].after?.map((x) => x.type), ["sticker"]);
+    assert.doesNotMatch(
+      JSON.stringify(blocks.slice(5).map((block) => block.after ?? [])),
+      /"image"/,
+      "맺음 블록에 본문 이미지가 붙었다"
+    );
+    assert.match(blocks[6].html, /확인하시는 것이 좋습니다/);
+
+    // 이미지가 하나라도 비면 **조용히 넘기지 않고 던진다.** 대표 이미지 없이 발행되면
+    // 네이버 목록·검색 결과에서 썸네일 자리가 비어 클릭률이 통째로 떨어진다.
+    assert.throws(
+      () => buildBodyBlocks(md, JSON.stringify({
+        ...payload,
+        images: payload.images.filter((image) => image.sectionIndex !== -1),
+      })),
+      /대표 이미지 파일이 없습니다/
+    );
+    assert.throws(
+      () => buildBodyBlocks(md, JSON.stringify({
+        ...payload,
+        images: payload.images.filter((image) => image.sectionIndex !== 1),
+      })),
+      /본문 이미지 파일이 없습니다: section 1/
+    );
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
@@ -1374,12 +1432,15 @@ async function testReviewCompletionGate() {
       "review"
     );
 
+    // **본문이 길어지면 이미지 슬롯이 늘어난다.** 슬롯 경계는 소제목이 아니라 분량(550자)이라
+    // 소제목을 쓰지 않는 새 골격에서도 이 게이트가 작동해야 한다 — 짧은 본문에 대표 이미지만
+    // 붙여 두고 나중에 본문을 2,700자로 채우면 본문 이미지가 3장 비게 된다.
     conn.prepare("UPDATE drafts SET body_md = ?, quality_report = ? WHERE id = ?").run(
-      "## 새 본문 섹션\n내용입니다.\n\n## 마무리\n정리합니다.",
+      [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n"),
       JSON.stringify({ overallScore: 75, safetyScore: 90, checks: [{ status: "good" }] }),
       draftId
     );
-    assert.ok(reviewCompletionIssues(topicId).some((reason) => reason.includes("본문 소제목 이미지")));
+    assert.ok(reviewCompletionIssues(topicId).some((reason) => /본문 이미지 \d+개가 없습니다/.test(reason)));
 
     conn.prepare("UPDATE topics SET status = 'scheduled' WHERE id = ?").run(topicId);
     const scheduledEdit = await patchDraft(
@@ -2299,116 +2360,166 @@ function testContentQuality() {
   assert.equal(report.checks.find((c) => c.label === "AI 티 패턴")?.status, "good");
 }
 
+/**
+ * Blueprint를 낀 채점 경로용 본문. `SAMPLE_BODY_MD`를 그대로 쓴다.
+ *
+ * 예전에는 여기 별도 본문이 있었다 — 소제목 5개 + `:::quote` 4개 + 1인칭 경험 + 체크리스트
+ * 목록의 건강 리뷰 골격이고, 그때는 그게 **계약을 만족하는 형태**였다. 새 계약에서는 같은
+ * 본문이 `소제목 절제`·`인용 절제`·`서술 각도`·`본문 분량`을 한꺼번에 어긴다.
+ *
+ * 두 벌을 유지하지 않는 이유: 계약이 바뀔 때마다 두 곳을 같이 고쳐야 하고, 한쪽만 고치면
+ * **Blueprint 경로만 낡은 골격으로 채점**되는 상태가 조용히 생긴다(양쪽 다 통과하므로
+ * 테스트로는 안 보인다). 픽스처 파일이 도메인 어휘의 단일 출처라는 원칙과 같은 이유다.
+ */
 function blueprintQualityBody(): string {
-  return `제가 직접 처음 시도했을 때 실패한 이유를 기록했습니다.
-
-## 처음 실패한 장면
-당시 양을 잘못 잡아 불편을 직접 확인했습니다.
-
-:::quote
-첫 실패의 조건부터 적었습니다.
-:::
-
-## 조건을 바꾼 과정
-저는 원인을 살핀 뒤 한 조건만 바꿔 다시 시도했습니다.
-
-:::quote
-한 번에는 한 조건만 바꿨습니다.
-:::
-
-## 다시 확인한 차이
-같은 시간에 직접 비교했고 이전보다 나았지만 한계도 느꼈습니다.
-
-:::quote
-전후를 같은 기준으로 봤습니다.
-:::
-
-## 마지막 체크리스트
-직접 다시 할 때 확인할 항목입니다.
-
-:::quote
-불편하면 바로 멈추기로 했습니다.
-:::
-
-- 첫 용량 확인
-- 불편 신호 기록
-- 한 조건만 변경
-
-## 마무리
-제 판단은 효과가 있었던 조정만 유지하고 불편하면 중단하는 것입니다.`;
+  return [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
 }
 
 function testBlueprintContentQuality() {
-  const structure = STRUCTURE_ARCHETYPES[1];
-  const blueprint = { experienceArchetype: "실패후조정", structureArchetype: structure };
+  // 픽스처의 각도·골격과 짝을 맞춘다. 짝이 어긋나면 `근거 축`이 본문에서 확인되지 않아
+  // `서술 각도`가 warn으로 떨어지고, 그게 이 테스트가 보려던 것을 가린다.
+  const structure = STRUCTURE_ARCHETYPES.find((item) => item.label === SAMPLE_ARCHETYPES.structure);
+  assert.ok(structure, `SAMPLE_ARCHETYPES.structure가 STRUCTURE_ARCHETYPES에 없다: ${SAMPLE_ARCHETYPES.structure}`);
+  const blueprint = { narrativeArchetype: SAMPLE_ARCHETYPES.narrative, structureArchetype: structure };
   const goodBody = blueprintQualityBody();
-  const good = analyzeDraftQuality({ title: "실패 뒤 조정한 기록", keyword: "조정 기록", bodyMd: goodBody, blueprint });
-  for (const label of ["소제목 구조", "시각적 호흡", "경험 구성", "체크리스트 계약", "마무리 계약"]) {
-    assert.equal(good.checks.find((check) => check.label === label)?.status, "good", `${label} must be good`);
+  const good = analyzeDraftQuality({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: goodBody, blueprint });
+  // 새 계약을 만족하는 본문은 **11개 항목 전부 good**이어야 한다. 하나라도 warn이면
+  // 프롬프트가 요구하는 형태와 채점기가 요구하는 형태가 어긋난 것이다 — 그 어긋남이
+  // 이번 리셋 전의 상태였다(프롬프트를 정확히 따른 초안이 4~7개 소제목을 요구하는
+  // 채점기에서 bad를 받았다).
+  for (const check of good.checks) {
+    assert.equal(check.status, "good", `${check.label}이 good이 아니다: ${check.message}`);
   }
 
-  const warnBody = goodBody
-    .replace(/\n## 다시 확인한 차이[\s\S]*?:::quote\n전후를 같은 기준으로 봤습니다\.\n:::\n/, "\n")
-    .replace("- 한 조건만 변경\n", "");
-  const warn = analyzeDraftQuality({ title: "실패 뒤 조정한 기록", keyword: "조정 기록", bodyMd: warnBody, blueprint });
-  assert.equal(warn.checks.find((check) => check.label === "소제목 구조")?.status, "bad");
-  assert.equal(warn.checks.find((check) => check.label === "시각적 호흡")?.status, "bad");
-  assert.equal(warn.checks.find((check) => check.label === "체크리스트 계약")?.status, "bad");
-  const fakeQuote = analyzeDraftQuality({
-    title: "실패 뒤 조정한 기록",
-    keyword: "조정 기록",
-    bodyMd: goodBody.replace(":::quote\n", ":::quoteX\n"),
-    blueprint,
-  });
-  assert.equal(fakeQuote.checks.find((check) => check.label === "시각적 호흡")?.status, "bad");
-  const unclosedQuote = analyzeDraftQuality({
-    title: "실패 뒤 조정한 기록",
-    keyword: "조정 기록",
-    bodyMd: goodBody.replace(":::quote\n한 번에는 한 조건만 바꿨습니다.\n:::", ":::quote\n한 번에는 한 조건만 바꿨습니다."),
-    blueprint,
-  });
-  assert.equal(unclosedQuote.checks.find((check) => check.label === "마크다운 블록")?.status, "bad");
-  const scatteredChecklist = analyzeDraftQuality({
-    title: "실패 뒤 조정한 기록",
-    keyword: "조정 기록",
-    bodyMd: goodBody.replace("- 첫 용량 확인\n- 불편 신호 기록\n- 한 조건만 변경", "- 첫 용량 확인\n설명 문장\n- 불편 신호 기록\n다른 설명\n- 한 조건만 변경"),
-    blueprint,
-  });
-  assert.equal(scatteredChecklist.checks.find((check) => check.label === "체크리스트 계약")?.status, "bad");
-  const quoteAfterChecklist = analyzeDraftQuality({
-    title: "실패 뒤 조정한 기록",
-    keyword: "조정 기록",
+  // 1인칭 경험 서술 — 단독으로 bad다. 이 검사가 이번 리셋의 이유다(지어낸 수치).
+  const firstPerson = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
     bodyMd: goodBody.replace(
-      ":::quote\n불편하면 바로 멈추기로 했습니다.\n:::\n\n- 첫 용량 확인\n- 불편 신호 기록\n- 한 조건만 변경",
-      "- 첫 용량 확인\n- 불편 신호 기록\n- 한 조건만 변경\n\n:::quote\n불편하면 바로 멈추기로 했습니다.\n:::"
+      "1,000만 원을 연 3.0%로 1년 둔다고 가정하면",
+      "제가 1,000만 원을 연 3.0%로 1년 넣어 계산해보니"
     ),
     blueprint,
   });
-  assert.equal(quoteAfterChecklist.checks.find((check) => check.label === "체크리스트 계약")?.status, "bad");
+  assert.equal(firstPerson.checks.find((check) => check.label === "서술 각도")?.status, "bad");
+  assert.match(firstPerson.checks.find((check) => check.label === "서술 각도")!.message, /1인칭/);
 
-  const badBody = `일반 원리를 설명합니다.
+  // 없는 이미지를 말로 가리키는 표현 — AI 이미지에는 읽을 수 있는 숫자가 없다.
+  const pointing = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: goodBody.replace("숫자로 놓고 보면 차이가 눈에 들어온다.", "아래 표를 보면 차이가 눈에 들어온다."),
+    blueprint,
+  });
+  assert.equal(pointing.checks.find((check) => check.label === "서술 각도")?.status, "bad");
 
-## 정보
-기준입니다.
+  // 한줄 코멘트 — 없으면 견해가 놓일 자리가 사라지고, 여러 개면 본문에 흩어진다.
+  const noComment = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: goodBody.replace(/^한줄 코멘트\..*$/m, "표면 금리만 보고 옮기는 방식은 순서가 아니다."),
+    blueprint,
+  });
+  assert.equal(noComment.checks.find((check) => check.label === "한줄 코멘트")?.status, "bad");
+  const twoComments = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: `${goodBody}\n\n한줄 코멘트. 하나 더 붙였다.`,
+    blueprint,
+  });
+  assert.equal(twoComments.checks.find((check) => check.label === "한줄 코멘트")?.status, "warn");
 
-:::quote
-짧은 정보입니다.
-:::
+  // 소제목 — 0개가 기본이고 1~2개는 warn, 3개 이상은 bad다(벤치마크 20편 소제목 0건).
+  const twoHeadings = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: goodBody.replace("먼저 배경이다.", "## 배경\n\n먼저 배경이다.").replace("제도 이름부터 갈라진다.", "## 제도 차이\n\n제도 이름부터 갈라진다."),
+    blueprint,
+  });
+  assert.equal(twoHeadings.checks.find((check) => check.label === "소제목 절제")?.status, "warn");
+  const manyHeadings = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: `${goodBody}\n\n## 하나\n\n내용이다.\n\n## 둘\n\n내용이다.\n\n## 셋\n\n내용이다.`,
+    blueprint,
+  });
+  assert.equal(manyHeadings.checks.find((check) => check.label === "소제목 절제")?.status, "bad");
 
-## 사용법
-방법입니다.
+  // 인용 — 골격의 `quoteBudget`을 상한으로 본다. **초과만** 감점하고 미달은 감점하지 않는다
+  // (인용할 원문이 없는 주제가 정상이다).
+  assert.equal(structure.quoteBudget, 1, "제도-대상-절차-주의 골격의 인용 예산이 1이어야 이 단정이 성립한다");
+  const overQuote = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: `${goodBody}\n\n:::quote\n원문 하나.\n:::\n\n:::quote\n원문 둘.\n:::`,
+    blueprint,
+  });
+  assert.equal(overQuote.checks.find((check) => check.label === "인용 절제")?.status, "warn");
+  const wayOverQuote = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: `${goodBody}\n\n:::quote\n하나.\n:::\n\n:::quote\n둘.\n:::\n\n:::quote\n셋.\n:::`,
+    blueprint,
+  });
+  assert.equal(wayOverQuote.checks.find((check) => check.label === "인용 절제")?.status, "bad");
 
-## 결론
-내용을 요약합니다.`;
-  const bad = analyzeDraftQuality({ title: "일반 정보", keyword: null, bodyMd: badBody, blueprint });
-  for (const label of ["소제목 구조", "시각적 호흡", "경험 구성", "체크리스트 계약", "마무리 계약"]) {
-    assert.equal(bad.checks.find((check) => check.label === label)?.status, "bad", `${label} must be bad`);
+  // 닫히지 않은 강조 블록 — 발행 시 본문이 통째로 인용 안에 들어간다.
+  const unclosedQuote = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: `${goodBody}\n\n:::quote\n닫지 않았다.`,
+    blueprint,
+  });
+  assert.equal(unclosedQuote.checks.find((check) => check.label === "마크다운 블록")?.status, "bad");
+
+  // 면책 — 금리·세법은 조회·시행 시점이 지나면 틀린 글이 된다.
+  const noDisclaimer = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: goodBody
+      .replace(/^본문의 수치는.*$/m, "여기까지가 정리다.")
+      .replace(/^개인 상황에 따라.*$/m, "이상이다.")
+      .replace(/^금리는 조회 시점마다 달라진다\.$/m, "금리는 상품마다 다르다.")
+      .replace(/^예금자보호 적용 여부는.*$/m, "예금자보호 적용 여부는 상품마다 갈린다.")
+      .replace(/^출금 제한 조항은 확인이 필요한 자리다\.$/m, "출금 제한 조항도 갈라진다.")
+      .replace(/^제도의 시행 시점도 확인할 항목이다\.$/m, "제도의 시행 시점도 갈린다."),
+    blueprint,
+  });
+  assert.equal(noDisclaimer.checks.find((check) => check.label === "면책 문구")?.status, "bad");
+
+  // Blueprint 없는 경로(수동 초안·과거 데이터). 각도 이행은 볼 수 없으니 warn이 정상이고,
+  // **1인칭 금지는 각도와 무관한 전역 규칙**이라 Blueprint가 없어도 bad여야 한다.
+  const noBlueprint = analyzeDraftQuality({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: goodBody });
+  assert.equal(noBlueprint.checks.find((check) => check.label === "서술 각도")?.status, "warn");
+  const noBlueprintFirstPerson = analyzeDraftQuality({
+    title: SAMPLE_TITLE,
+    keyword: SAMPLE_KEYWORD,
+    bodyMd: goodBody.replace("숫자로 놓고 보면 차이가 눈에 들어온다.", "제가 조회해보니 차이가 있었다."),
+  });
+  assert.equal(noBlueprintFirstPerson.checks.find((check) => check.label === "서술 각도")?.status, "bad");
+
+  // ⚠️ 1인칭 정규식의 낱말 경계 가드. `경제가`·`나타나는`·`안내가`에 걸리면 **모든 초안이**
+  // `서술 각도` bad가 되어 품질 게이트가 반대 방향으로 죽는다(1인칭 없는 글까지 막는다).
+  // 실측으로 확인한 오탐이라 픽스처가 아니라 여기 직접 적는다.
+  for (const line of [
+    "한국 경제가 회복 국면에 들어섰다.",
+    "격차가 그대로 나타나는 셈이다.",
+    "안내가 은행 앱에 올라와 있다.",
+    "청약 통장에 가입해야 대상이 된다.",
+    "2008년 금융위기를 겪었던 투자자들은 다르게 반응했다.",
+  ]) {
+    const probe = analyzeDraftQuality({
+      title: SAMPLE_TITLE,
+      keyword: SAMPLE_KEYWORD,
+      bodyMd: `${goodBody}\n\n${line}`,
+      blueprint,
+    });
+    assert.equal(
+      probe.checks.find((check) => check.label === "서술 각도")?.status,
+      "good",
+      `1인칭 정규식이 정상 문장에 오탐했다: ${line}`
+    );
   }
-
-  const fallback = analyzeDraftQuality({ title: "기존 초안", keyword: null, bodyMd: goodBody.replace(/\n## 마지막 체크리스트[\s\S]*?(?=\n## 마무리)/, "") });
-  assert.equal(fallback.checks.find((check) => check.label === "소제목 구조")?.status, "good");
-  assert.equal(fallback.checks.find((check) => check.label === "시각적 호흡")?.status, "good");
-  assert.equal(fallback.checks.some((check) => check.label === "체크리스트 계약"), false);
 }
 
 function testImagePrompts() {
@@ -2500,10 +2611,16 @@ function testImagePrompts() {
 /**
  * 청사진의 촬영 지시가 이미지 프롬프트까지 실제로 도달하는지.
  *
- * 이 연결이 없던 동안 초안 1의 본문 5장이 전부 같은 사진이었다. 청사진은 섹션마다 다른
- * 역할(comparison·result·caution…)을 배정하고 LLM 프롬프트에도 넣고 편집 화면에도
- * 표시하는데, 이미지 프롬프트만 그 값을 읽지 않았다 — **끊긴 파이프**라서 생성 이벤트는
- * 6/6 성공이고 테스트도 초록이었다. 값이 틀린 게 아니라 안 흐르는 실패는 이렇게 고정한다.
+ * 이 연결이 없던 동안 초안 1의 본문 5장이 전부 같은 사진이었다. 청사진은 슬롯마다 다른
+ * 역할(context·detail·comparison…)을 배정하고 LLM 프롬프트에도 넣는데, 이미지 프롬프트만
+ * 그 값을 읽지 않았다 — **끊긴 파이프**라서 생성 이벤트는 6/6 성공이고 테스트도 초록이었다.
+ * 값이 틀린 게 아니라 안 흐르는 실패는 이렇게 고정한다.
+ *
+ * **슬롯의 출처가 바뀌었다.** 예전에는 소제목마다 1장이라 섹션 계획의 소제목 문자열로
+ * 맞췄다. 새 골격에는 소제목이 없고(docs/benchmark-finance-blog.md §3-1) 슬롯은
+ * `splitBodyForImages()`가 **완성된 본문을 550자마다 자른 조각**이다. 그래서 이 테스트도
+ * 섹션 계획이 아니라 실제 본문(`SAMPLE_BODY_MD`)에서 슬롯을 얻어 확인한다 — 계획에서
+ * 얻으면 운영 경로와 다른 것을 검사하게 된다.
  */
 function testSceneRoleWiring() {
   const conn = new Database(":memory:");
@@ -2511,22 +2628,19 @@ function testSceneRoleWiring() {
     conn.pragma("foreign_keys = ON");
     migrateDatabase(conn);
     const blueprint = buildTopicBlueprint({
-      title: "파킹통장 금리 조건 정리",
+      title: "파킹통장 금리 요건 정리",
       keyword: SAMPLE_KEYWORD,
       category: SAMPLE_CATEGORY,
       intent: SAMPLE_INTENT,
       cluster: SAMPLE_CLUSTER,
     });
-    const profile = getExperienceProfile(blueprint.experienceArchetype);
-    assert.ok(profile);
+    const profile = getNarrativeProfile(blueprint.narrativeArchetype);
+    assert.ok(profile, "청사진의 서술 각도에 Profile이 없다");
     const sectionPlan = assembleSectionStructure({
       structure: blueprint.structureArchetype,
       subject: SAMPLE_CLUSTER,
       sourceKey: `${SAMPLE_KEYWORD}|${SAMPLE_CATEGORY}`,
-      experienceArchetype: blueprint.experienceArchetype,
-      experienceMoments: profile.bodyMoments,
-      closingDirection: profile.closingDirection,
-      imageRoles: blueprint.visualPlan.sceneRolePool.map((scene) => scene.role),
+      narrativeArchetype: blueprint.narrativeArchetype,
     });
     const topicId = Number(
       conn.prepare("INSERT INTO topics (title, category) VALUES (?, ?)")
@@ -2538,53 +2652,55 @@ function testSceneRoleWiring() {
     });
 
     const resolve = loadSceneRoleResolver(conn, topicId);
-    const nonClosing = sectionPlan.sections.filter((section) => section.imageRole);
-    assert.ok(nonClosing.length >= 3);
+    const body = [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
+    const slots = imageSlotsForBody(body);
+    // 대표(-1) 1장 + 본문 여러 장. 슬롯이 대표뿐이면 아래 단정이 전부 공회전한다.
+    assert.equal(slots[0].sectionIndex, -1);
+    const bodySlots = slots.slice(1);
+    assert.ok(bodySlots.length >= 3, `본문 이미지 슬롯이 너무 적다: ${bodySlots.length}장`);
 
     const ctx = {
       draftId: 1,
-      title: "파킹통장 금리 조건 정리",
+      title: "파킹통장 금리 요건 정리",
       category: SAMPLE_CATEGORY,
-      bodySummary: "우대 조건과 한도 구간을 다시 비교한 기록입니다.",
+      bodySummary: "예금자보호와 기준일, 한도 구간을 제도별로 대조한 글입니다.",
     };
     const prompts = new Set<string>();
-    for (const section of nonClosing) {
-      const scene = resolve(section.index, section.heading);
-      assert.ok(scene, `${section.heading}(index ${section.index})의 촬영 지시를 못 찾았다`);
-      assert.equal(scene.role, section.imageRole);
-      prompts.add(buildBodyImagePrompt(ctx, section.heading, undefined, scene));
+    for (const slot of bodySlots) {
+      const scene = resolve(slot.sectionIndex, slot.label);
+      assert.ok(scene, `슬롯 ${slot.sectionIndex}의 촬영 지시를 못 찾았다`);
+      // `deepEqual`을 쓴다 — 해석기는 DB에서 다시 읽은 청사진을 보므로 JSON 왕복을 거쳐
+      // 참조가 다르다. `equal`로 두면 배정이 맞는데도 실패한다.
+      assert.deepEqual(scene, blueprint.visualPlan.sceneRolePool[slot.sectionIndex % blueprint.visualPlan.sceneRolePool.length]);
+      prompts.add(buildBodyImagePrompt(ctx, slot.label, undefined, scene));
     }
-    // 소제목이 다르면 프롬프트는 당연히 다르다. 진짜로 봐야 할 건 **구도 지시가 섹션마다
-    // 다른가**다 — 같은 shotType·subject가 전부 배정되면 다시 같은 사진이 나온다.
-    const shots = nonClosing.map((section) => resolve(section.index, section.heading)!.shotType);
-    assert.ok(new Set(shots).size >= 3, `구도가 겹친다: ${shots.join(", ")}`);
-    assert.equal(prompts.size, nonClosing.length);
+    // 조각의 첫 문장이 다르면 프롬프트는 당연히 다르다. 진짜로 봐야 할 건 **구도 지시가
+    // 슬롯마다 다른가**다 — 같은 shotType·subject가 전부 배정되면 다시 같은 사진이 나온다.
+    const shots = bodySlots.map((slot) => resolve(slot.sectionIndex, slot.label)!.shotType);
+    assert.equal(new Set(shots).size, shots.length, `구도가 겹친다: ${shots.join(", ")}`);
+    assert.equal(prompts.size, bodySlots.length);
 
-    // 마무리 섹션은 이미지가 없다(imageRole === null) — 여기에 역할이 붙으면 본문에
-    // 없는 사진을 만들게 된다.
-    const closing = sectionPlan.sections.at(-1)!;
-    assert.equal(closing.imageRole, null);
-    assert.equal(resolve(closing.index, closing.heading), undefined);
+    // 대표 이미지(-1)는 `visualPlan.representative`가 따로 담당한다. 여기서 본문 역할이
+    // 나오면 대표와 본문 첫 장이 같은 장면이 된다.
+    assert.equal(resolve(-1, ""), undefined);
 
-    // ⚠️ 순서가 아니라 **소제목 문자열**로 먼저 맞춰야 한다. LLM이 한 섹션을 빠뜨리면
-    // 순서만으로는 그 뒤 전체가 한 칸씩 밀려 엉뚱한 구도가 배정되는데, 사진은 나오므로
-    // 눈으로만 잡을 수 있다.
-    const shifted = resolve(nonClosing[0].index, nonClosing[1].heading);
-    assert.equal(shifted?.role, nonClosing[1].imageRole);
-    // 공백·정규화 차이는 흡수한다(에디터에서 손댄 소제목).
-    assert.equal(
-      resolve(999, ` ${nonClosing[0].heading.replace(/\s+/g, "  ")} `)?.role,
-      nonClosing[0].imageRole
-    );
-    // 아는 소제목도 순서도 없으면 undefined — 던지지 않는다(사진 자체는 나와야 한다).
-    assert.equal(resolve(999, "존재하지 않는 소제목"), undefined);
+    // ⚠️ **순서로만 맞춘다.** 두 번째 인자(조각의 첫 문장)는 배정에 쓰지 않는다 — 청사진에는
+    // 그 문장이 없어서(소제목이 없으므로) 문자열 경로를 남기면 항상 빗나가 폴백만 타는 죽은
+    // 코드가 된다. 라벨을 아무 값으로 바꿔도 같은 역할이 나오는지로 고정한다.
+    assert.deepEqual(resolve(0, "전혀 다른 문장"), resolve(0, bodySlots[0].label));
+
+    // 슬롯이 풀보다 많으면 앞에서부터 돌려 쓴다 — undefined로 떨어뜨리면 **뒤쪽 사진만**
+    // 역할을 잃어 앞뒤가 따로 논다. 완성 본문이 목표 분량을 넘기면 실제로 일어난다.
+    const pool = blueprint.visualPlan.sceneRolePool;
+    assert.deepEqual(resolve(pool.length, ""), pool[0]);
+    assert.deepEqual(resolve(pool.length + 2, ""), pool[2]);
 
     // 청사진이 없는 초안(수동 작성·구버전)도 이미지가 필요하다. 다양성만 잃는다.
     const orphan = Number(
       conn.prepare("INSERT INTO topics (title, category) VALUES (?, ?)")
         .run("no blueprint", SAMPLE_CATEGORY).lastInsertRowid
     );
-    assert.equal(loadSceneRoleResolver(conn, orphan)(0, nonClosing[0].heading), undefined);
+    assert.equal(loadSceneRoleResolver(conn, orphan)(0, bodySlots[0].label), undefined);
   } finally {
     conn.close();
   }
@@ -3122,34 +3238,44 @@ function testTopicUniverseFingerprint() {
 }
 
 function testTopicUniverseBlueprintContracts() {
-  assert.ok(EXPERIENCE_ARCHETYPES.length >= 20);
+  assert.ok(NARRATIVE_ARCHETYPES.length >= 20);
   assert.ok(TITLE_ARCHETYPES.length >= 15);
   assert.ok(INTRO_ARCHETYPES.length >= 12);
   assert.ok(STRUCTURE_ARCHETYPES.length >= 10);
   for (const structure of STRUCTURE_ARCHETYPES) {
-    assert.ok(structure.h2Count >= 4 && structure.h2Count <= 7);
-    assert.ok(structure.quoteCount >= 3 && structure.quoteCount <= 5);
-    assert.equal(structure.preClosingChecklist, true);
-    assert.equal(structure.closing.required, true);
-    assert.equal(structure.imageForEveryNonClosingH2, true);
+    // 단계 수는 라벨에서 **파생**한다. 따로 적으면 둘이 어긋나 빈 단계가 생기고, 그 단계의
+    // 지시문이 통째로 비어 LLM이 아무 내용이나 채운다.
+    assert.equal(structure.stageCount, structure.label.split("-").length);
+    // 벤치마크 실측 중앙값 2,747자 → §4-2의 밴드. 밖으로 나가면 `본문 분량` 검사가 bad가
+    // 되어, 골격을 정확히 따른 초안이 그 때문에 감점된다.
+    assert.ok(
+      structure.targetChars >= 2400 && structure.targetChars <= 3200,
+      `${structure.label}의 목표 분량이 밴드 밖이다: ${structure.targetChars}`
+    );
+    // 인용은 발표문·법 조항 원문이 있는 골격에만 1. 벤치마크 20편의 인용구는 0건이다(§4-3).
+    assert.ok(structure.quoteBudget >= 0 && structure.quoteBudget <= 1);
   }
 
   // 상황 어휘가 실제로 추출되는 제목을 쓴다 — `extractSituation()`이 금융 어휘로 교체됐고
   // (`사회초년생`·`월급날`), 여기서 null이 나오면 seed에 상황이 안 들어가 아키타입 회피가
   // 제목만으로 결정된다.
+  //
+  // 제목에 1인칭 경험("넣어 본")을 쓰지 않는다 — 주제 제목이 경험담을 요구하면 초안도 따라간다.
   const blueprintInput = {
-    title: "월급날마다 파킹통장에 넣어 본 사회초년생의 금리 비교 기록",
+    title: "월급날마다 갈리는 사회초년생 파킹통장 금리 비교 기준",
     keyword: SAMPLE_KEYWORD,
     category: SAMPLE_CATEGORY_ALT,
-    intent: "review",
+    // `impact`는 `review`를 대체한 의도다. `review`("직접 실행 경험과 재선택 판단")는
+    // 각도 자체가 지어낸 경험을 요구해서 `ANGLES`에서 사라졌다(topic-universe.ts).
+    intent: "impact",
     cluster: SAMPLE_CLUSTER,
   } as const;
   const first = buildTopicBlueprint(blueprintInput);
   const avoided = buildTopicBlueprint({
     ...blueprintInput,
-    recentArchetypes: [first.experienceArchetype, first.titleArchetype, first.introArchetype, first.structureArchetype.id],
+    recentArchetypes: [first.narrativeArchetype, first.titleArchetype, first.introArchetype, first.structureArchetype.id],
   });
-  assert.notEqual(avoided.experienceArchetype, first.experienceArchetype);
+  assert.notEqual(avoided.narrativeArchetype, first.narrativeArchetype);
   assert.notEqual(avoided.titleArchetype, first.titleArchetype);
   assert.notEqual(avoided.introArchetype, first.introArchetype);
   assert.notEqual(avoided.structureArchetype.id, first.structureArchetype.id);
@@ -3158,10 +3284,15 @@ function testTopicUniverseBlueprintContracts() {
   assert.equal(first.situation.audience, "사회초년생");
   assert.equal(first.situation.timing, "월급날");
   // 의도별 각도(`ANGLES`)가 폴백(intent 문자열 그대로)으로 새지 않는지.
-  assert.equal(first.angle, "직접 실행 경험과 재선택 판단");
-  assert.equal(first.visualPlan.imageForEveryNonClosingH2, true);
-  assert.equal(first.visualPlan.expectedNonClosingH2Images, first.structureArchetype.h2Count - 1);
-  assert.equal(first.visualPlan.expectedTotalImages, first.structureArchetype.h2Count);
+  assert.equal(first.angle, "가계·시장에 미치는 파급");
+
+  // 이미지 개수는 **분량이 정한다**(markdown.ts의 550자/장). 소제목이 없어졌으므로 H2
+  // 개수에서 파생시킬 수 없다 — 여기서 h2Count를 다시 참조하면 새 골격에는 없는 값이다.
+  assert.equal(first.visualPlan.expectedTotalImages, first.visualPlan.expectedBodyImages + 1);
+  assert.ok(
+    first.visualPlan.expectedBodyImages >= 3,
+    `본문 이미지 하한 3장이 깨졌다: ${first.visualPlan.expectedBodyImages}`
+  );
   assert.ok(first.visualPlan.sceneRolePool.length >= 6);
   const scenes = [first.visualPlan.representative, ...first.visualPlan.sceneRolePool];
   assert.ok(new Set(scenes.map((scene) => scene.role)).size >= 7);
@@ -3169,7 +3300,7 @@ function testTopicUniverseBlueprintContracts() {
   assert.ok(new Set(scenes.map((scene) => `${scene.subject}:${scene.action}`)).size >= 7);
   // ⚠️ **`minSceneRoles`가 `expectedTotalImages` 미만이면 저장 단계에서 던진다**
   // (`topic-universe-store.ts`의 `minSceneRoles >= expectedTotalImages` 요구). 하한을 5로
-  // 낮추면서 h2Count로 올려 잡은 이유가 이것이라, 여기서 두 값의 관계를 고정한다.
+  // 두고 목표 분량이 큰 골격에서 올려 잡는 이유가 이것이라, 두 값의 관계를 여기서 고정한다.
   assert.ok(
     first.visualPlan.diversity.minSceneRoles >= first.visualPlan.expectedTotalImages,
     "minSceneRoles가 총 이미지 수보다 작으면 Blueprint 저장이 던진다"
@@ -3177,21 +3308,23 @@ function testTopicUniverseBlueprintContracts() {
   for (const structure of STRUCTURE_ARCHETYPES) {
     const plan = buildTopicBlueprint({ ...blueprintInput, recentArchetypes: STRUCTURE_ARCHETYPES.filter((item) => item.id !== structure.id).map((item) => item.id) });
     assert.ok(plan.visualPlan.diversity.minSceneRoles >= plan.visualPlan.expectedTotalImages);
-    assert.ok(plan.visualPlan.sceneRolePool.length >= plan.visualPlan.expectedNonClosingH2Images);
+    // 풀이 본문 장수보다 적으면 뒤쪽 슬롯이 앞 역할을 돌려 쓴다(image-scene-roles.ts의
+    // 의도된 wrap-around). 그래도 **한 바퀴 안에서는** 겹치지 않아야 사진이 안 반복된다.
+    assert.ok(plan.visualPlan.sceneRolePool.length >= plan.visualPlan.expectedBodyImages);
   }
 
   const saturatedRecent = [
-    first.experienceArchetype,
+    first.narrativeArchetype,
     first.titleArchetype,
     first.introArchetype,
     first.structureArchetype.id,
-    ...EXPERIENCE_ARCHETYPES,
+    ...NARRATIVE_ARCHETYPES,
     ...TITLE_ARCHETYPES,
     ...INTRO_ARCHETYPES,
     ...STRUCTURE_ARCHETYPES.map((structure) => structure.id),
   ];
   const saturated = buildTopicBlueprint({ ...blueprintInput, recentArchetypes: saturatedRecent });
-  assert.notEqual(saturated.experienceArchetype, first.experienceArchetype);
+  assert.notEqual(saturated.narrativeArchetype, first.narrativeArchetype);
   assert.notEqual(saturated.titleArchetype, first.titleArchetype);
   assert.notEqual(saturated.introArchetype, first.introArchetype);
   assert.notEqual(saturated.structureArchetype.id, first.structureArchetype.id);
@@ -3225,7 +3358,7 @@ function testTopicUniverseDeterminism() {
   assert.equal(one.seasonalContext.season, "연말");
   assert.deepEqual(summarizeBlueprintDiversity([one, two]), {
     archetypeCounts: {
-      [one.experienceArchetype]: 2,
+      [one.narrativeArchetype]: 2,
       [one.titleArchetype]: 2,
       [one.introArchetype]: 2,
       [one.structureArchetype.id]: 2,
@@ -3236,154 +3369,217 @@ function testTopicUniverseDeterminism() {
   });
 }
 
+/**
+ * 전개 순서 조립기. **소제목이 아니라 문단 묶음을 만든다.**
+ *
+ * 이전 버전은 골격마다 H2 문자열을 만들고(`## 마무리` 포함) 채점기가 발행된 본문의 소제목이
+ * 그 계획과 일치하는지를 `H2 청사진` 항목으로 검사했다. 그 계약이 통째로 사라졌다 —
+ * 새 골격에는 소제목이 없고(docs/benchmark-finance-blog.md §3-1) 이 계획은 **프롬프트에만**
+ * 들어간다. 그래서 여기서 볼 것도 바뀐다: 발행문과의 일치가 아니라 **분량·인용 예산이
+ * 골격에서 정확히 파생되는지**와 **지시문이 소제목을 요구하지 않는지**다.
+ */
 function testSectionStructureAssembler() {
   for (const structure of STRUCTURE_ARCHETYPES) {
     const input = {
       structure,
       subject: "예금 만기 시점",
       sourceKey: "예금 만기 시점|금융·재테크",
-      experienceArchetype: "시간대비교",
-      experienceMoments: EXPERIENCE_PROFILES.시간대비교.bodyMoments,
-      closingDirection: EXPERIENCE_PROFILES.시간대비교.closingDirection,
-      imageRoles: ["context", "detail", "process", "comparison", "result", "caution"],
+      narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
     } as const;
     const snapshot = JSON.stringify(input);
     const first = assembleSectionStructure(input);
     const second = assembleSectionStructure(input);
     assert.deepEqual(first, second);
     assert.equal(JSON.stringify(input), snapshot);
-    assert.equal(first.sections.length, structure.h2Count);
-    assert.equal(first.sections.at(-1)?.heading, "마무리");
-    assert.equal(first.sections.at(-1)?.imageRole, null);
-    const nonClosing = first.sections.slice(0, -1);
-    assert.equal(nonClosing.reduce((sum, section) => sum + section.quoteCount, 0), structure.quoteCount);
-    assert.equal(nonClosing.filter((section) => section.checklist).length, 1);
-    assert.equal(nonClosing.at(-1)?.checklist, true);
-    assert.ok(nonClosing.every((section) => section.imageRole));
-    assert.ok(nonClosing.filter((section) => section.experienceMoment).length >= 2);
-    assert.equal(new Set(first.sections.map((section) => section.heading)).size, first.sections.length);
+
+    const stages = structure.label.split("-");
+    assert.equal(first.sections.length, structure.stageCount);
+    assert.deepEqual(first.sections.map((section) => section.stage), stages);
+    assert.deepEqual(first.sections.map((section) => section.index), stages.map((_, index) => index));
+
+    // ⚠️ **`STAGE_FOCUS` 키가 빠지면 크래시가 아니라 일반 문구로 폴백한다.** 발행되지는
+    // 않지만 그 단계의 지시가 통째로 비어 LLM이 아무 내용이나 채운다. 폴백 문구가 하나라도
+    // 나오면 실패시킨다 — 이게 조용한 열화를 빨간 테스트로 바꾸는 자리다.
+    for (const section of first.sections) {
+      assert.ok(section.focus.trim(), `${section.stage} 단계의 지시문이 비었다`);
+      assert.ok(
+        !section.focus.includes("단계의 핵심을 공식 자료 기준으로 정리한다"),
+        `STAGE_FOCUS에 "${section.stage}" 키가 없어 일반 문구로 폴백했다`
+      );
+      assert.ok(section.paragraphCount >= 1);
+    }
+
+    // 문단 수는 목표 분량에서 파생된다(48자/문단). 합이 어긋나면 프롬프트가 요구하는 분량과
+    // 채점기의 `본문 분량` 밴드가 서로 다른 값을 보게 된다.
+    const totalParagraphs = first.sections.reduce((sum, section) => sum + section.paragraphCount, 0);
+    assert.equal(totalParagraphs, Math.max(stages.length, Math.round(structure.targetChars / 48)));
+
+    // 인용 예산은 **한 단계에 몰아준다.** 흩뿌리면 편당 인용구가 여러 개가 된다.
+    assert.equal(first.sections.reduce((sum, section) => sum + section.quoteBudget, 0), structure.quoteBudget);
+    assert.ok(first.sections.filter((section) => section.quoteBudget > 0).length <= 1);
+
     const prompt = buildSectionStructurePrompt(first);
-    assert.match(prompt, /H2 구조 조립 필수 계약/);
-    assert.ok(first.sections.every((section) => prompt.includes(`## ${section.heading}`)));
+    assert.match(prompt, /전개 순서 계약/);
+    // ⚠️ **지시문이 소제목을 요구하지 않는지.** 이전 버전은 `## ${heading}`을 그대로 프롬프트에
+    // 박아 넣었고, 그러면 초안이 소제목을 쓴다 — 이번 리셋으로 지운 바로 그 동작이다.
+    assert.ok(!prompt.includes("## "), `지시문에 소제목 문법이 남아 있다:\n${prompt}`);
+    assert.match(prompt, /단계 이름을 소제목으로 쓰지 않습니다/);
+    // 단계 이름과 지시문은 프롬프트에 실제로 들어가야 한다. 안 들어가면 조립기가 계산만 하고
+    // LLM은 그 계획을 못 본다.
+    for (const section of first.sections) {
+      assert.ok(prompt.includes(section.stage), `프롬프트에 단계 "${section.stage}"가 없다`);
+      assert.ok(prompt.includes(section.focus), `프롬프트에 "${section.stage}"의 지시문이 없다`);
+    }
+    assert.ok(prompt.includes(`전체 문단 ${totalParagraphs}개`));
   }
 
-  const structure = STRUCTURE_ARCHETYPES[1];
-  const plan = assembleSectionStructure({
-    structure,
+  // 인용 예산이 있는 골격과 없는 골격이 실제로 갈리는지. 둘 다 0이면 위 합계 단정이 공회전한다.
+  const withQuote = STRUCTURE_ARCHETYPES.find((item) => item.quoteBudget > 0);
+  const withoutQuote = STRUCTURE_ARCHETYPES.find((item) => item.quoteBudget === 0);
+  assert.ok(withQuote, "인용 예산이 있는 골격이 하나도 없다");
+  assert.ok(withoutQuote, "인용 예산이 0인 골격이 하나도 없다");
+  const quotePlan = assembleSectionStructure({
+    structure: withQuote,
     subject: "연말정산 서류",
     sourceKey: "연말정산 서류|금융·재테크",
-    experienceArchetype: "실패후조정",
-    experienceMoments: EXPERIENCE_PROFILES.실패후조정.bodyMoments,
-    closingDirection: EXPERIENCE_PROFILES.실패후조정.closingDirection,
-    imageRoles: ["context", "detail", "process", "comparison"],
+    narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
   });
-  const body = [
-    "저는 연말정산 서류를 빠뜨려서 직접 다시 확인했습니다.",
-    ...plan.sections.flatMap((section) => {
-      const lines = [`## ${section.heading}`, section.experienceMoment ? `저는 직접 ${section.experienceMoment}` : section.purpose];
-      for (let index = 0; index < section.quoteCount; index++) lines.push(":::quote", `확인한 기준 ${index + 1}입니다.`, ":::");
-      if (section.checklist) lines.push("- 서류 목록 확인", "- 제출 기한 확인", "- 공제 항목 기록");
-      return lines;
-    }),
-  ].join("\n");
-  const blueprint = {
-    experienceArchetype: "실패후조정",
-    structureArchetype: { ...structure, sectionPlan: plan },
-  };
-  const good = analyzeDraftQuality({ title: "연말정산 서류 준비 경험", keyword: "연말정산 서류", bodyMd: body, blueprint });
-  assert.equal(good.checks.find((check) => check.label === "H2 청사진")?.status, "good");
-  const changed = analyzeDraftQuality({
-    title: "연말정산 서류 준비 경험",
-    keyword: "연말정산 서류",
-    bodyMd: body.replace(`## ${plan.sections[0].heading}`, "## 바뀐 제목"),
-    blueprint,
+  assert.match(buildSectionStructurePrompt(quotePlan), /발표문·법 조항 원문이 있으면/);
+  const noQuotePlan = assembleSectionStructure({
+    structure: withoutQuote,
+    subject: "연말정산 서류",
+    sourceKey: "연말정산 서류|금융·재테크",
+    narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
   });
-  assert.equal(changed.checks.find((check) => check.label === "H2 청사진")?.status, "bad");
+  assert.ok(!buildSectionStructurePrompt(noQuotePlan).includes("인용"));
+
+  // 주제 문자열은 지시문에 들어가므로 길면 잘린다(18자). 안 자르면 소제목 대신 프롬프트가
+  // 길어지는 것이라 크래시는 없지만, `subject`가 계획의 식별 정보로도 쓰여 비교가 어려워진다.
+  const longSubject = assembleSectionStructure({
+    structure: STRUCTURE_ARCHETYPES[0],
+    subject: "예금자보호 한도 상향 시행 시점과 적용 대상 정리",
+    sourceKey: "x|y",
+    narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
+  });
+  assert.equal(longSubject.subject.length, 18);
+  assert.equal(longSubject.narrativeArchetype, SAMPLE_ARCHETYPES.narrative);
 }
 
-function testExperienceArchetypeProfiles() {
-  assert.equal(Object.keys(EXPERIENCE_PROFILES).length, 22);
-  assert.deepEqual(Object.keys(EXPERIENCE_PROFILES).toSorted(), [...EXPERIENCE_ARCHETYPES].toSorted());
-  for (const id of EXPERIENCE_ARCHETYPES) {
-    const experienceProfile = getExperienceProfile(id);
-    assert.ok(experienceProfile);
-    assert.equal(experienceProfile.id, id);
-    assert.ok(experienceProfile.label.trim());
-    assert.ok(experienceProfile.introDirection.trim());
-    assert.ok(experienceProfile.bodyMoments.length >= 2);
-    assert.ok(experienceProfile.closingDirection.trim());
-    assert.ok(experienceProfile.detailAxes.length >= 4);
-    assert.ok(experienceProfile.avoidPhrases.length >= 2);
-    assert.ok(experienceProfile.signals.length >= 2);
+/**
+ * 서술 각도 프로필 22개. 이전 이름은 `testExperienceArchetypeProfiles`였고 **1인칭 경험 유형**을
+ * 검사했다(`bodyMoments`·`closingDirection`·`outcomeTone`). 그 축이 통째로 뒤집혀
+ * "무엇을 근거로 무엇을 설명할까"(`sourceAxes`·`bodyAngles`·`commentDirection`·`stance`)가 됐다.
+ */
+function testNarrativeArchetypeProfiles() {
+  assert.equal(Object.keys(NARRATIVE_PROFILES).length, 22);
+  assert.deepEqual(Object.keys(NARRATIVE_PROFILES).toSorted(), [...NARRATIVE_ARCHETYPES].toSorted());
+  for (const id of NARRATIVE_ARCHETYPES) {
+    const narrativeProfile = getNarrativeProfile(id);
+    assert.ok(narrativeProfile);
+    assert.equal(narrativeProfile.id, id);
+    assert.ok(narrativeProfile.label.trim());
+    assert.ok(narrativeProfile.introDirection.trim());
+    assert.ok(narrativeProfile.bodyAngles.length >= 2);
+    assert.ok(narrativeProfile.commentDirection.trim());
+    // 근거 축이 4개 미만이면 `inspectNarrativeComposition()`의 `sourceAxisHits >= 3` 조건이
+    // 사실상 전부를 요구하게 되어 정상 초안도 good을 못 받는다.
+    assert.ok(narrativeProfile.sourceAxes.length >= 4);
+    assert.ok(narrativeProfile.avoidPhrases.length >= 2);
+    assert.ok(narrativeProfile.signals.length >= 2);
+    // ⚠️ **프로필 자체가 1인칭을 요구하면 안 된다.** 이전 버전은 여기서 정확히 반대로
+    // 지시했고(`직접 해보며`) 그 결과가 지어낸 수치였다. 각도 어휘에 1인칭이 새면 프롬프트가
+    // 금지하는 것과 요구하는 것이 어긋난다.
+    const directions = [narrativeProfile.introDirection, ...narrativeProfile.bodyAngles, narrativeProfile.commentDirection].join(" ");
+    assert.ok(
+      !FABRICATED_EXPERIENCE_RE.test(directions),
+      `${id} 프로필이 1인칭 경험을 지시한다: ${directions}`
+    );
   }
-  assert.ok(new Set(Object.values(EXPERIENCE_PROFILES).map((item) => item.outcomeTone)).size >= 6);
-  assert.equal(getExperienceProfile("없는유형"), null);
+  // 태도가 한두 종류로 뭉치면 모든 글의 한줄 코멘트 어법이 같아진다.
+  assert.ok(new Set(Object.values(NARRATIVE_PROFILES).map((item) => item.stance)).size >= 6);
+  assert.equal(getNarrativeProfile("없는각도"), null);
 
-  const requested = resolveExperiencePlan({
-    requestedArchetype: "중단",
+  const requested = resolveNarrativePlan({
+    requestedArchetype: "제도비교",
     title: "같은 제목",
     keyword: "같은 키워드",
-    recentArchetypes: ["중단"],
+    recentArchetypes: ["제도비교"],
   });
-  assert.equal(requested.archetype, "중단");
-  assert.equal(requested.outcomeTone, "stopped");
-  // intent 비호환 요청은 거부되고 다른 아키타입으로 대체돼야 한다.
+  assert.equal(requested.archetype, "제도비교");
+  // `stance`는 프로필에서 파생된다. 따로 적으면 프롬프트의 태도 지시와 프로필이 어긋난다.
+  assert.equal(requested.stance, NARRATIVE_PROFILES.제도비교.stance);
+  assert.equal(requested.stance, "대조");
+
+  // intent 비호환 요청은 거부되고 다른 각도로 대체돼야 한다.
   //
-  // **존재하는 아키타입과 존재하는 intent로 써야 의미가 있다.** 복제 원본은
-  // `"공복식후비교"`(Phase 2-2에서 `조건비교`로 교체)와 `intent: "psychology"`
-  // (Phase 2-8에서 `outlook`으로 교체)를 넣고 있었는데, 없는 아키타입은 요청 자체가
-  // null이 되므로 `notEqual`이 **항상 참**이 되어 이 경로를 전혀 검사하지 않았다.
-  // 그래서 둘 다 실재하는 값인지 먼저 단정한다.
-  assert.ok(EXPERIENCE_ARCHETYPES.includes("조건비교"), "픽스처 아키타입이 사라졌다");
-  assert.equal(isExperienceArchetypeCompatible("조건비교", "outlook"), false, "픽스처가 비호환 조합이 아니다");
-  const incompatibleRequested = resolveExperiencePlan({
-    requestedArchetype: "조건비교",
+  // **존재하는 각도와 존재하는 intent로 써야 의미가 있다.** 없는 각도는 요청 자체가 null이
+  // 되므로 `notEqual`이 **항상 참**이 되어 이 경로를 전혀 검사하지 않는다. 그래서 둘 다
+  // 실재하는 값인지, 그리고 진짜로 비호환 조합인지를 먼저 단정한다.
+  assert.ok(NARRATIVE_ARCHETYPES.includes("제도비교"), "픽스처 각도가 사라졌다");
+  assert.equal(isNarrativeArchetypeCompatible("제도비교", "outlook"), false, "픽스처가 비호환 조합이 아니다");
+  const incompatibleRequested = resolveNarrativePlan({
+    requestedArchetype: "제도비교",
     title: "기준금리 전망을 정리한 기록",
     keyword: "기준금리 전망",
     recentArchetypes: [],
     intent: "outlook",
   });
-  assert.notEqual(incompatibleRequested.archetype, "조건비교");
-  assert.ok(isExperienceArchetypeCompatible(incompatibleRequested.archetype, "outlook"));
+  assert.notEqual(incompatibleRequested.archetype, "제도비교");
+  assert.ok(isNarrativeArchetypeCompatible(incompatibleRequested.archetype, "outlook"));
 
-  const recent = ["첫시도", "중단"];
-  const input = { title: "적금 납입일을 직접 바꿔 본 기록", keyword: "적금 납입일", recentArchetypes: recent } as const;
+  // 호환 목록이 없는 각도는 모든 intent에 열려 있다(맵이 Partial이다). 그 폴백이 살아 있는지.
+  const unlisted = NARRATIVE_ARCHETYPES.find((id) => !NARRATIVE_INTENT_COMPATIBILITY[id]);
+  if (unlisted) assert.equal(isNarrativeArchetypeCompatible(unlisted, "outlook"), true);
+
+  const recent = ["발표해설", "숫자검증"];
+  const input = { title: "적금 납입일 변경이 이자에 미치는 영향", keyword: "적금 납입일", recentArchetypes: recent } as const;
   const snapshot = [...recent];
-  const first = resolveExperiencePlan(input);
-  const second = resolveExperiencePlan(input);
+  const first = resolveNarrativePlan(input);
+  const second = resolveNarrativePlan(input);
   assert.deepEqual(first, second);
   assert.ok(!recent.includes(first.archetype));
   assert.deepEqual(recent, snapshot);
 
-  const saturatedRecent = [...EXPERIENCE_ARCHETYPES];
+  const saturatedRecent = [...NARRATIVE_ARCHETYPES];
   const saturatedSnapshot = [...saturatedRecent];
-  const saturated = resolveExperiencePlan({
+  const saturated = resolveNarrativePlan({
     title: "포화 이력에서 선택",
     recentArchetypes: saturatedRecent,
   });
-  assert.equal(saturated.archetype, EXPERIENCE_ARCHETYPES.at(-1));
+  assert.equal(saturated.archetype, NARRATIVE_ARCHETYPES.at(-1));
   assert.deepEqual(saturatedRecent, saturatedSnapshot);
 }
 
-function testExperiencePromptContract() {
-  const plan = resolveExperiencePlan({ requestedArchetype: "실패후조정", title: "실패 뒤 조정", recentArchetypes: [] });
+function testNarrativePromptContract() {
+  const plan = resolveNarrativePlan({ requestedArchetype: "제도비교", title: "제도끼리 나란히", recentArchetypes: [] });
   const snapshot = JSON.stringify(plan);
-  const prompt = buildExperiencePrompt(plan, { h2Count: 6, quoteCount: 4 });
-  const metadata = buildExperienceMetadata(plan, STRUCTURE_ARCHETYPES[2]);
-  assert.match(prompt, /경험 구성 필수 계약/);
-  assert.match(prompt, /본문 장면 1:/);
-  assert.match(prompt, /본문 장면 2:/);
-  assert.match(prompt, /H2는 정확히 6개\(4~7개\)/);
-  assert.match(prompt, /인용구는 정확히 4개\(3~5개\)/);
-  assert.match(prompt, /체크리스트/);
-  assert.match(prompt, /closing/);
-  assert.match(prompt, /closing을 제외한 모든 H2마다 이미지 1개/);
-  assert.match(prompt, /총 5개가 자동으로 붙는다/);
+  const structure = STRUCTURE_ARCHETYPES[2];
+  const prompt = buildNarrativePrompt(plan, { targetChars: structure.targetChars, totalImages: 5 });
+  const metadata = buildNarrativeMetadata(plan, structure);
+  assert.match(prompt, /서술 각도 필수 계약/);
+  assert.match(prompt, /본문 논지 1:/);
+  assert.match(prompt, /본문 논지 2:/);
+  // ⚠️ **이 두 줄이 이 프롬프트에서 가장 하중을 받는다.** 이전 버전은 여기서 "반드시 화자의
+  // 직접 경험 장면을 포함한다"고 지시했고, 그 결과가 겪지 않은 일과 지어낸 수치였다.
+  assert.match(prompt, /화자 규칙\(필수\)/);
+  assert.match(prompt, /1인칭 경험 서술을 쓰지 않습니다/);
+  assert.match(prompt, /근거 축\(필수\)/);
+  assert.ok(prompt.includes(plan.profile.sourceAxes.join(", ")));
+  // 분량·이미지 계약은 골격에서 파생된 값이 그대로 들어가야 한다. 하드코딩되면 골격을 바꿔도
+  // 프롬프트가 옛 숫자를 요구한다.
+  assert.match(prompt, /분량 계약: 본문 공백 제외 2,600자 내외\(2,400~3,200자\)/);
+  assert.match(prompt, /이미지 계약: 발행 단계에서 분량에 맞춰 총 5장/);
+  // 이미지 개수를 소제목에서 파생시키던 표현이 남아 있으면 안 된다.
+  assert.ok(!prompt.includes("H2"), `프롬프트에 소제목 계약이 남아 있다:\n${prompt}`);
+  assert.ok(!prompt.includes("체크리스트"));
+  assert.match(prompt, /이미지를 가리키는 표현도 쓰지 않습니다/);
   assert.equal(JSON.stringify(plan), snapshot);
   assert.deepEqual(JSON.parse(JSON.stringify(metadata)), metadata);
-  assert.equal(metadata.archetype, "실패후조정");
-  assert.equal(metadata.structure.closingRequired, true);
-  assert.equal(metadata.structure.imageForEveryNonClosingH2, true);
+  assert.equal(metadata.archetype, "제도비교");
+  assert.equal(metadata.stance, plan.profile.stance);
+  assert.equal(metadata.structure.stageCount, structure.stageCount);
+  assert.equal(metadata.structure.targetChars, structure.targetChars);
+  assert.equal(metadata.structure.quoteBudget, structure.quoteBudget);
 }
 
 function testDraftUserPromptContract() {
@@ -3391,7 +3587,12 @@ function testDraftUserPromptContract() {
   // `intent: "storage"`를 넘기고 있었는데, 둘 다 Phase 2에서 사라진 이름이라
   // `CATEGORY_GUIDES` 조회와 `ANGLES` 조회가 조용히 폴백했다 — 즉 카테고리 가이드가
   // 프롬프트에 붙는지를 검사하지 않는 상태로 통과했다.
-  const promptTitle = "파킹통장 금리를 놓친 뒤 조건을 다시 정리한 경험";
+  //
+  // 제목에서 1인칭 경험을 지웠다. 이전 픽스처는 `"…놓친 뒤 조건을 다시 정리한 경험"`이었고
+  // 그건 이 리셋이 금지한 서술 그 자체다(docs/benchmark-finance-blog.md §4-1) — 프롬프트
+  // 계약 테스트가 금지된 어법의 제목을 예시로 들고 있으면 계약이 무엇인지 읽을 수 없다.
+  const promptTitle = "파킹통장 금리, 같은 기준으로 놓고 보면 어디서 갈리나";
+  const recentNarratives = ["발표해설", "배경추적"];
   const baseBlueprint = {
     ...buildTopicBlueprint({
       title: promptTitle,
@@ -3399,31 +3600,36 @@ function testDraftUserPromptContract() {
       category: SAMPLE_CATEGORY_ALT,
       intent: SAMPLE_INTENT,
     }),
-    experienceArchetype: "실패후조정",
+    // `숫자검증`은 `SAMPLE_INTENT`(`comparison`)와 호환되는 각도다. 호환되지 않는 각도를
+    // 넣으면 `resolveNarrativePlan()`이 요청을 버리고 다른 각도를 뽑아, 아래 각도 단정이
+    // "요청이 반영됐는지"가 아니라 "해시가 무엇을 골랐는지"를 보게 된다.
+    narrativeArchetype: "숫자검증",
   };
-  const plan = resolveExperiencePlan({
-    requestedArchetype: baseBlueprint.experienceArchetype,
+  const plan = resolveNarrativePlan({
+    requestedArchetype: baseBlueprint.narrativeArchetype,
     title: promptTitle,
     keyword: SAMPLE_KEYWORD,
-    recentArchetypes: ["첫시도", "중단"],
+    recentArchetypes: recentNarratives,
+    intent: baseBlueprint.intent,
   });
-  const structure = STRUCTURE_ARCHETYPES[1];
+  assert.equal(plan.archetype, baseBlueprint.narrativeArchetype, "요청한 각도가 intent 비호환으로 버려졌다");
+  const structure = STRUCTURE_ARCHETYPES[1]; // 발표-조건-쟁점-전망 · 3,000자 · quoteBudget 1
   const sectionPlan = assembleSectionStructure({
     structure,
     subject: baseBlueprint.entity.canonicalName,
     sourceKey: `${SAMPLE_KEYWORD}|${SAMPLE_CATEGORY_ALT}`,
-    experienceArchetype: plan.archetype,
-    experienceMoments: plan.profile.bodyMoments,
-    closingDirection: plan.profile.closingDirection,
-    imageRoles: baseBlueprint.visualPlan.sceneRolePool.map((scene) => scene.role),
+    narrativeArchetype: plan.archetype,
   });
   const blueprint = {
     ...baseBlueprint,
     structureArchetype: { ...structure, sectionPlan },
   };
-  const experiencePrompt = buildExperiencePrompt(plan, {
-    h2Count: blueprint.structureArchetype.h2Count,
-    quoteCount: blueprint.structureArchetype.quoteCount,
+  // 인자 구성을 `draft-generation.ts`의 호출부와 똑같이 맞춘다 — 분량은 골격에서,
+  // 이미지 장수는 visualPlan에서 온다. 여기서 숫자를 손으로 적으면 두 곳이 어긋난 채
+  // 테스트만 통과한다.
+  const narrativePrompt = buildNarrativePrompt(plan, {
+    targetChars: blueprint.structureArchetype.targetChars,
+    totalImages: blueprint.visualPlan.expectedTotalImages,
   });
   const promptTopic = {
     id: 1,
@@ -3436,16 +3642,34 @@ function testDraftUserPromptContract() {
     topic_cluster: SAMPLE_CLUSTER,
     suggestion_reason: "조건 비교 검색 의도",
   };
-  const prompt = buildDraftUserPrompt(promptTopic, blueprint, experiencePrompt, ["첫시도", "중단"]);
+  const prompt = buildDraftUserPrompt(promptTopic, blueprint, narrativePrompt, recentNarratives);
 
-  assert.match(prompt, /실패 뒤 방법을 바꾼 경험 \(실패후조정\)/);
-  assert.match(prompt, new RegExp(plan.profile.bodyMoments[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-  assert.match(prompt, /최근 실제 초안 경험 유형[\s\S]*첫시도, 중단/);
-  assert.match(prompt, /H2 5개, :::quote 4개/);
-  assert.match(prompt, /비마무리 H2마다 이미지 4개가 자동 배치/);
+  assert.match(prompt, /서술 각도: 수치를 원자료와 대조 \(숫자검증\)/);
+  assert.match(prompt, new RegExp(plan.profile.bodyAngles[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.ok(prompt.includes(plan.profile.sourceAxes.join(", ")), "근거 축이 프롬프트에 없다");
+  assert.match(prompt, /최근 실제 초안 서술 각도[\s\S]*발표해설, 배경추적/);
+  // 구조 계약이 **소제목·인용 개수에서 분량·인용 상한으로 바뀌었다.** 이전 단정은
+  // `/H2 5개, :::quote 4개/`와 `/비마무리 H2마다 이미지 4개가 자동 배치/`였고, 둘 다
+  // 벤치마크와 정반대다(§3-1: 20편 중 소제목 0 · 인용구 0).
+  assert.ok(
+    prompt.includes(`정확한 구조 수량: 본문 공백 제외 3,000자 내외, 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 1회.`),
+    `구조 수량 계약이 골격에서 파생되지 않았다:\n${prompt}`
+  );
+  assert.ok(
+    prompt.includes(`이미지 ${blueprint.visualPlan.expectedTotalImages}장이 분량에 맞춰 자동 배치`),
+    "이미지 장수가 visualPlan에서 오지 않는다"
+  );
+  assert.match(prompt, /본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다/);
   assert.match(prompt, /Blueprint 구조 계약은 아래 일반 카테고리 가이드보다 우선/);
-  assert.match(prompt, /H2 구조 조립 필수 계약/);
-  assert.ok(sectionPlan.sections.every((section) => prompt.includes(`## ${section.heading}`)));
+  assert.match(prompt, /전개 순서 계약/);
+  // 단계 이름과 지시문이 **둘 다** 들어가야 한다. 이전에는 `## ${heading}` 하나만 봤는데,
+  // 소제목이 사라진 뒤에는 단계를 알려주는 유일한 통로가 이 두 문자열이다.
+  for (const section of sectionPlan.sections) {
+    assert.ok(prompt.includes(section.stage), `${section.stage} 단계가 프롬프트에 없다`);
+    assert.ok(prompt.includes(section.focus), `${section.stage} 단계의 지시문이 프롬프트에 없다`);
+  }
+  // 소제목 문법이 프롬프트에 남아 있으면 모델이 없는 H2를 만들어 낸다.
+  assert.ok(!prompt.includes("## "), `프롬프트에 소제목 문법이 남아 있다:\n${prompt}`);
   assert.match(prompt, /<title>\/<meta>\/<tags>\/<body>/);
   // 카테고리 가이드가 실제로 붙는지. 없는 카테고리를 넘기면 `categoryGuide()`가 조용히
   // null을 돌려주고 톤 분기가 사라지므로, 픽스처가 실재하는 카테고리인지를 여기서 받는다.
@@ -3464,8 +3688,8 @@ function testDraftUserPromptContract() {
   const studioPrompt = buildDraftUserPrompt(
     promptTopic,
     blueprint,
-    experiencePrompt,
-    ["첫시도", "중단"],
+    narrativePrompt,
+    recentNarratives,
     studioSelection
   );
   assert.match(studioPrompt, /\[확정 제목·도입 계약\]/);
@@ -3474,9 +3698,11 @@ function testDraftUserPromptContract() {
   assert.ok(studioPrompt.includes(`정확한 제목: ${studioSelection.selectedTitle}`));
   assert.ok(studioPrompt.includes(studioSelection.selectedIntro));
   assert.match(studioPrompt, /<title>에는 위 정확한 제목을 글자 하나도 바꾸지 말고 출력/);
+  // 소제목이 없는 골격에서는 "첫 H2부터"라는 지시가 없는 H2를 만들게 한다.
   assert.match(studioPrompt, /<body>는 위 정확한 조립 도입으로 시작/);
+  assert.match(studioPrompt, /도입 다음 문단부터 이어지는 본문만 작성하세요/);
   assert.equal(
-    buildDraftUserPrompt(promptTopic, blueprint, experiencePrompt, ["첫시도", "중단"], null),
+    buildDraftUserPrompt(promptTopic, blueprint, narrativePrompt, recentNarratives, null),
     prompt,
     "studio null must preserve the existing writer prompt"
   );
@@ -3526,8 +3752,9 @@ async function testDraftGenerationChoicesUiContract() {
   assert.match(page, /생성 후 편집됨/);
   assert.match(page, /전체 제목 후보/);
   assert.match(page, /전체 도입 후보/);
-  assert.match(page, /<StructurePlanPanel plan=\{draft\.experience_metadata\?\.structure\.sectionPlan\}/);
-  assert.match(page, /H2 구조 계획/);
+  assert.match(page, /<StructurePlanPanel plan=\{draft\.narrative_metadata\?\.structure\.sectionPlan\}/);
+  // 소제목이 없어졌으므로 패널이 보여 주는 것도 H2가 아니라 **전개 단계와 문단 수**다.
+  assert.match(page, /전개 단계 계획/);
   assert.match(page, /구조 편집됨/);
   assert.match(page, /fetch\(`\/api\/drafts\/\$\{id\}\/body-images`/);
   const patchPayload = page.match(/body: JSON\.stringify\(\{([\s\S]*?)\}\),/)?.[1] ?? "";
@@ -3535,23 +3762,51 @@ async function testDraftGenerationChoicesUiContract() {
   assert.doesNotMatch(patchPayload, /generation_choices/);
   assert.match(route, /for \(const k of \["title", "body_md", "tags", "meta_description", "tistory_category"\]\)/);
   assert.doesNotMatch(route, /\["title", "body_md", "tags", "meta_description", "tistory_category", "generation_choices"\]/);
-  assert.match(bodyImagesRoute, /storedImage\?\.heading === s\.heading/);
+  // **이미지-슬롯 짝은 `sectionIndex`로 맞춘다.** 예전에는 소제목 문자열 일치를 요구했는데,
+  // 소제목이 사라진 뒤 슬롯 라벨이 "그 조각의 첫 문장"이 되었다 — 본문에서 오타 하나만
+  // 고쳐도 이미 생성된 정상 이미지가 `pending`으로 떨어져 다시 만든다(돈과 시간이 든다).
+  assert.match(bodyImagesRoute, /const img = bySection\.get\(s\.sectionIndex\)/);
+  assert.doesNotMatch(bodyImagesRoute, /\.heading === s\.heading/);
 }
 
 function testDraftSystemPromptContract() {
-  // 구조 계약 — `content-quality.ts`의 채점기와 같은 수량을 요구해야 한다. 한쪽만 풀면
-  // 지시대로 쓴 초안이 감점된다(anthropic.ts 상단 주석의 경고).
-  assert.match(DRAFT_SYSTEM_PROMPT, /\[경험 구성 필수 계약\]/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /경험 archetype과 표현 방향을 임의로 다른 유형으로 바꾸지 마세요/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /소제목\(`##`\) 4~7개/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*3~5개 섹션을 골라/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /마무리" \*\*직전 섹션\*\*은 체크리스트/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /비마무리 H2별 이미지는 발행 단계에서 자동으로 붙으므로/);
+  // **1인칭 금지가 이 프롬프트의 첫 계약이다.** `content-quality.ts`의
+  // `FABRICATED_EXPERIENCE_RE`가 같은 기준으로 채점하고, 하나라도 걸리면 `서술 각도`가
+  // bad다. 프롬프트에서 이 조항이 빠지면 LLM은 체험담을 쓰고 채점기는 전부 폐기한다 —
+  // "생성은 되는데 전부 탈락"이라는 조용한 실패가 된다(anthropic.ts 상단 주석의 경고).
+  assert.match(DRAFT_SYSTEM_PROMPT, /## 1인칭 경험을 쓰지 않는다/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /겪은 척하면 금융에서는 과장이 아니라 \*\*허위 정보\*\*가 됩니다/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /견해는 마지막 "한줄 코멘트\."에서 유보 어법으로만 냅니다/);
 
-  // 경험 동사가 금융 행동이어야 한다. 건강 어휘(`먹어보고`)가 남으면 프롬프트는 음식 경험을
-  // 요구하는데 `EXPERIENCE_MARKER`는 금융 동사를 인정하는 상태가 되어 서로 어긋난다.
-  assert.match(DRAFT_SYSTEM_PROMPT, /직접 가입해보고·비교해보고·계산해본 경험/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /가입했다·해지했다·비교했다·계산했다/);
+  // 문체·분량·문단 계약. 세 값이 `content-quality.ts`의 밴드와 같아야 한다
+  // (2,400~3,200자 · 한 문단 한 문장 · 평어체).
+  assert.match(DRAFT_SYSTEM_PROMPT, /본문에 "~습니다\/~입니다"를 쓰지 않습니다/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /본문 \*\*2,400~3,200자\*\*/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*모든 문단은 한 문장입니다\.\*\*/);
+
+  // **소제목 절제.** 기본이 0개이고 예외에서만 2개까지다. `content-quality.ts`의
+  // `소제목 절제`(0 good / ≤2 warn / 그 이상 bad)와 같은 상한을 말해야 한다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*소제목으로 구조를 만들지 않습니다\.\*\*/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /기본은 \*\*쓰지 않습니다\.\*\*[^|]*최대 2개/);
+
+  // 이미지는 발행 단계에서 붙으므로 본문에 마크다운을 쓰지 않는다. 이 문장이 빠지면
+  // 초안에 `![](...)`가 들어가고 발행기가 이미지를 이중으로 넣는다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /이미지 마크다운\(`!\[\.\.\.\]\(\.\.\.\)`\)을 쓰지 않습니다/);
+
+  // 없는 이미지를 말로 가리키는 표현 금지 — `inspectNarrativeComposition()`의
+  // `imagePointingSentences`가 같은 표현을 잡아 bad를 준다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /### \d+\. 이미지를 말로 가리키지 않습니다/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /아래 표를 보자/);
+
+  // 한줄 코멘트는 정확히 한 곳이다(`한줄 코멘트` 검사가 1개를 요구한다).
+  assert.match(DRAFT_SYSTEM_PROMPT, /`한줄 코멘트\.` 로 시작\*\*/);
+
+  // 제목 규칙 — 궁금증을 여는 축 5개와 금지 표현. `content-studio.ts`의 제목 채점기가
+  // 같은 금지어를 감점하므로 한쪽만 풀면 지시대로 쓴 제목이 탈락한다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /제목은 \*\*답을 담지 않고 궁금증을 엽니다\.\*\*/);
+  for (const banned of ["총정리", "알아보기", "신청방법", "한눈에"]) {
+    assert.ok(DRAFT_SYSTEM_PROMPT.includes(banned), `제목 금지어 목록 누락: ${banned}`);
+  }
 
   // ⚠️ **금융 정보 안전 규칙.** 유사투자자문 소지를 피하는 조항이고 `OVERCLAIM_RE`가 같은
   // 기준으로 채점한다. 프롬프트에서 빠지면 LLM이 단정 표현을 쓰고 품질 게이트에서 -45를
@@ -3576,52 +3831,110 @@ function testDraftSystemPromptContract() {
   assert.ok(DRAFT_SYSTEM_PROMPT.includes(BLOG_NAME));
 }
 
+/**
+ * 서술 각도 채점.
+ *
+ * **판정이 뒤집혔다.** 이전 버전(`inspectExperienceComposition`)은 1인칭 경험이 **있으면**
+ * good이었다. 지금은 1인칭 경험이 **하나라도 있으면** bad다 — 금융에서 겪지 않은 일을
+ * 겪은 것처럼 쓰면 그건 곧 지어낸 수치이고 허위 정보다(docs/benchmark-finance-blog.md §4-1).
+ * 그래서 아래 세 픽스처는 이전 세 개를 그대로 뒤집은 것이다.
+ *
+ * 각 픽스처가 태우는 경로가 겹치지 않게 짠다 — 한 픽스처가 두 실패를 동시에 물면 어느
+ * 가드가 작동해서 bad가 됐는지 구별할 수 없다.
+ */
 function testExperienceCompositionInspection() {
-  const experienceProfile = EXPERIENCE_PROFILES.실패후조정;
-  const good = inspectExperienceComposition(`제가 처음 직접 시도했을 때는 기대와 달리 실패했습니다.
+  const narrativeProfile = NARRATIVE_PROFILES.제도비교;
+  // 3인칭 해설 + 근거 축 3개 이상 + 표지 2개 이상 → good.
+  // `제도 이름`·`시행 시점`·`적용 대상`이 실제 낱말로 들어 있고 표지 `대상`·`요건`·`차이`도 있다.
+  const good = inspectNarrativeComposition(`${GREETING}
 
-## 처음 실패한 장면
-당시 양을 잘못 잡았고, 저는 불편을 직접 확인했습니다.
+파킹통장과 정기예금은 제도 이름부터 다르다.
 
-## 조건을 바꾼 재시도
-원인을 기록한 뒤 한 조건을 바꿔 다시 시도했습니다.
+시행 시점이 서로 달라 적용되는 규정도 갈린다.
 
-## 전후 차이
-제가 같은 시간에 비교했더니 이전보다 나았지만 한계도 느꼈습니다.
+적용 대상이 신규 고객으로 한정되는 상품이 있다.
 
-## 최종 판단
-저는 직접 비교한 경험을 바탕으로 다음에는 같은 조건을 유지하되 불편하면 중단하겠습니다.`, experienceProfile);
+우대 요건을 채우는 기준일도 상품마다 다르다.
+
+두 제도의 차이는 한도 구간에서 가장 크게 벌어진다.
+
+한줄 코멘트. 표면 금리보다 기준일을 먼저 맞춰 보는 게 순서가 아닌가 싶다.
+
+금리와 요건은 시점별로 변동될 수 있으니 가입 전 확인하시는 것이 좋습니다.`, narrativeProfile);
   assert.equal(good.status, "good");
-  assert.equal(good.metrics.introExperience, true);
-  assert.ok(good.metrics.experiencedBodySections >= 2);
-  assert.equal(good.metrics.closingExperience, true);
-  assert.equal(good.metrics.closingJudgment, true);
-  assert.ok(good.metrics.signalMatches.length > 0);
+  assert.equal(good.metrics.firstPersonSentences, 0);
+  assert.equal(good.metrics.hasComment, true);
+  assert.ok(good.metrics.sourceAxisHits >= 3);
+  assert.ok(good.metrics.signalMatches.length >= 2);
+  assert.equal(good.metrics.imagePointingSentences, 0);
 
-  const warn = inspectExperienceComposition(`제가 직접 해봤습니다.
+  // 같은 골격에 1인칭 한 문장만 섞는다 → **그 하나로 bad.** 근거 축·표지는 그대로 통과하므로
+  // 이 픽스처가 bad가 되는 이유는 1인칭뿐이다.
+  const firstPerson = inspectNarrativeComposition(`${GREETING}
 
-## 첫 장면
-저는 같은 시간에 직접 확인했습니다.
+파킹통장과 정기예금은 제도 이름부터 다르다.
 
-## 두 번째 장면
-제가 다른 조건에서 직접 비교했습니다.
+저는 지난달에 직접 가입해봤습니다.
 
-## 마무리
-제 판단은 이 조건을 선택해 유지하는 것입니다.`, experienceProfile);
-  assert.equal(warn.status, "bad");
-  assert.equal(warn.metrics.introExperience, true);
-  assert.equal(warn.metrics.experiencedBodySections, 2);
-  assert.equal(warn.metrics.signalMatches.length, 0);
+적용 대상이 신규 고객으로 한정되는 상품이 있다.
 
-  const bad = inspectExperienceComposition(`일반적인 원리와 기준을 설명합니다.
+우대 요건을 채우는 기준일도 상품마다 다르다.
 
-## 사용법
-정해진 순서를 안내합니다.
+두 제도의 차이는 한도 구간에서 가장 크게 벌어진다.
 
-## 정리
-주의사항을 요약합니다.`, experienceProfile);
-  assert.equal(bad.status, "bad");
-  assert.equal(bad.metrics.experienceMarkerCount, 0);
+한줄 코멘트. 표면 금리보다 기준일을 먼저 맞춰 보는 게 순서가 아닌가 싶다.`, narrativeProfile);
+  assert.equal(firstPerson.status, "bad");
+  assert.ok(firstPerson.metrics.firstPersonSentences > 0);
+  assert.match(firstPerson.message, /1인칭 경험 서술/);
+
+  // 없는 이미지를 말로 가리키는 표현. AI 이미지에는 읽을 수 있는 숫자가 없으므로 §4-4가
+  // 금지한다. 1인칭은 0이어야 이 가드만 태운다.
+  const imagePointing = inspectNarrativeComposition(`${GREETING}
+
+파킹통장과 정기예금은 제도 이름부터 다르다.
+
+아래 표에서 적용 대상과 우대 요건의 차이를 확인할 수 있다.
+
+시행 시점이 서로 달라 적용되는 규정도 갈린다.
+
+한줄 코멘트. 표면 금리보다 기준일을 먼저 맞춰 보는 게 순서가 아닌가 싶다.`, narrativeProfile);
+  assert.equal(imagePointing.status, "bad");
+  assert.equal(imagePointing.metrics.firstPersonSentences, 0);
+  assert.ok(imagePointing.metrics.imagePointingSentences > 0);
+
+  // `한줄 코멘트.`가 없으면 견해를 놓을 자리가 사라진다(§4-4: 판단은 그 한 문장에만).
+  const noComment = inspectNarrativeComposition(`${GREETING}
+
+파킹통장과 정기예금은 제도 이름부터 다르다.
+
+시행 시점이 서로 달라 적용되는 규정도 갈린다.
+
+적용 대상이 신규 고객으로 한정되는 상품이 있다.`, narrativeProfile);
+  assert.equal(noComment.status, "bad");
+  assert.equal(noComment.metrics.hasComment, false);
+
+  // 근거 축도 표지도 못 채우면 warn이다 — 각도를 이행하지 않았을 뿐 폐기 사유는 아니다.
+  const warn = inspectNarrativeComposition(`${GREETING}
+
+무언가가 달라졌다는 이야기가 돌고 있다.
+
+정확히 무엇이 달라졌는지는 아직 정리되지 않았다.
+
+한줄 코멘트. 지금은 판단을 미루는 편이 낫지 않나 싶다.`, narrativeProfile);
+  assert.equal(warn.status, "warn");
+  assert.ok(warn.metrics.sourceAxisHits < 3 || warn.metrics.signalMatches.length < 2);
+
+  // 픽스처가 아니라 규칙 자체를 고정한다: 1인칭 정규식은 낱말 경계를 지켜야 한다.
+  // `경제가`·`실제가`·`나타나는`이 걸리면 이 검사가 **1인칭 없는 글까지 전부 bad로** 떨어뜨려
+  // 품질 게이트가 반대 방향으로 죽는다(narrative-archetypes.ts:231-238의 실측 근거).
+  for (const safe of ["경제가 움직였다.", "실제가 다르다.", "지표가 나타나는 시점이다.", "안내가 붙어 있다.", "어긋나는 부분이 있다."]) {
+    assert.doesNotMatch(safe, FABRICATED_EXPERIENCE_RE, `정상 문장이 1인칭으로 잡혔다: ${safe}`);
+  }
+  for (const fabricated of ["저는 가입했다.", "제가 확인했다.", "직접 가입해봤다.", "계산해보니 달랐다."]) {
+    assert.match(fabricated, FABRICATED_EXPERIENCE_RE, `1인칭 문장을 놓쳤다: ${fabricated}`);
+  }
+  // `겪었`·`겪어 온`은 잡지 않는다 — `과거사례` 각도의 권장 서술이다.
+  assert.doesNotMatch("2008년 위기를 겪었던 투자자들이 있다.", FABRICATED_EXPERIENCE_RE);
 }
 
 function testTopicUniverseStore() {
@@ -3660,16 +3973,13 @@ function testTopicUniverseStore() {
       intent: "eligibility",
       cluster: "청년도약계좌",
     });
-    const experienceProfile = getExperienceProfile(blueprint.experienceArchetype);
-    assert.ok(experienceProfile);
+    const narrativeProfile = getNarrativeProfile(blueprint.narrativeArchetype);
+    assert.ok(narrativeProfile, "생성기가 지원 목록에 없는 서술 각도를 만들었다");
     const sectionPlan = assembleSectionStructure({
       structure: blueprint.structureArchetype,
       subject: blueprint.entity.canonicalName,
       sourceKey: "청년도약계좌|금융·재테크::예적금·파킹통장",
-      experienceArchetype: blueprint.experienceArchetype,
-      experienceMoments: experienceProfile.bodyMoments,
-      closingDirection: experienceProfile.closingDirection,
-      imageRoles: blueprint.visualPlan.sceneRolePool.map((scene) => scene.role),
+      narrativeArchetype: blueprint.narrativeArchetype,
     });
     const plannedBlueprint = {
       ...blueprint,
@@ -3678,12 +3988,21 @@ function testTopicUniverseStore() {
     const insertTopic = conn.prepare("INSERT INTO topics (title, category) VALUES (?, '금융·재테크::예적금·파킹통장')");
     const topicOne = Number(insertTopic.run("shadow one").lastInsertRowid);
     const topicTwo = Number(insertTopic.run("shadow two").lastInsertRowid);
+    // 분량 계약. 2,400~3,200자 밴드 밖은 벤치마크 실측(중앙값 2,747자, §4-2)에서 벗어난다.
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
         ...blueprint,
-        structureArchetype: { ...blueprint.structureArchetype, h2Count: 3 },
+        structureArchetype: { ...blueprint.structureArchetype, targetChars: 1800 },
       }),
-      /H2·인용구·체크리스트/
+      /전개 단계·분량·인용 예산/
+    );
+    // 인용 예산 상한. `quoteBudget`이 커지면 편당 인용구가 여러 개가 된다(§3-1: 실측 0건).
+    assert.throws(
+      () => insertTopicBlueprint(conn, topicOne, {
+        ...blueprint,
+        structureArchetype: { ...blueprint.structureArchetype, quoteBudget: 5 },
+      }),
+      /전개 단계·분량·인용 예산/
     );
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
@@ -3705,20 +4024,22 @@ function testTopicUniverseStore() {
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
         ...blueprint,
-        experienceArchetype: "지원하지않는경험",
+        narrativeArchetype: "지원하지않는각도",
       }),
       /archetype/
     );
+    // 계획의 각도와 블루프린트의 각도가 어긋나면 프롬프트와 채점기가 다른 프로필을 본다.
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
         ...plannedBlueprint,
         structureArchetype: {
           ...plannedBlueprint.structureArchetype,
-          sectionPlan: { ...sectionPlan, experienceArchetype: "다른경험" },
+          sectionPlan: { ...sectionPlan, narrativeArchetype: "숫자검증" },
         },
       }),
-      /H2 섹션 계획/
+      /전개 단계 계획/
     );
+    // 인용 예산 총합이 골격 예산과 어긋나면 계획대로 쓴 초안이 예산을 넘긴다.
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
         ...plannedBlueprint,
@@ -3726,11 +4047,25 @@ function testTopicUniverseStore() {
           ...plannedBlueprint.structureArchetype,
           sectionPlan: {
             ...sectionPlan,
-            sections: sectionPlan.sections.map((section) => section.heading === "마무리" ? { ...section, quoteCount: 1 } : section),
+            sections: sectionPlan.sections.map((section, index) => index === 0 ? { ...section, quoteBudget: section.quoteBudget + 1 } : section),
           },
         },
       }),
-      /H2 섹션 계획/
+      /전개 단계 계획/
+    );
+    // 문단 0개 단계. 크래시가 아니라 그 단계가 프롬프트에서 조용히 사라지는 실패다.
+    assert.throws(
+      () => insertTopicBlueprint(conn, topicOne, {
+        ...plannedBlueprint,
+        structureArchetype: {
+          ...plannedBlueprint.structureArchetype,
+          sectionPlan: {
+            ...sectionPlan,
+            sections: sectionPlan.sections.map((section, index) => index === 0 ? { ...section, paragraphCount: 0 } : section),
+          },
+        },
+      }),
+      /전개 단계 계획/
     );
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
@@ -3765,8 +4100,8 @@ function testTopicUniverseStore() {
       `UPDATE topic_blueprints
        SET experience_archetype = ?, title_archetype = ?, intro_archetype = ?, structure_archetype = ?
        WHERE topic_id = ?`
-    ).run("최근 경험", "최근 제목", "최근 도입", JSON.stringify({ ...blueprint.structureArchetype, id: "recent-structure" }), topicTwo);
-    assert.deepEqual(loadRecentArchetypes(conn, 1), ["최근 경험", "최근 제목", "최근 도입", "recent-structure"]);
+    ).run("최근 각도", "최근 제목", "최근 도입", JSON.stringify({ ...blueprint.structureArchetype, id: "recent-structure" }), topicTwo);
+    assert.deepEqual(loadRecentArchetypes(conn, 1), ["최근 각도", "최근 제목", "최근 도입", "recent-structure"]);
     assert.equal(loadRecentArchetypes(conn, 0).length, 0);
     conn.prepare("DELETE FROM topics WHERE id = ?").run(topicOne);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM topic_blueprints WHERE topic_id = ?").get(topicOne) as { count: number }).count, 0);
@@ -3784,16 +4119,18 @@ function testTopicUniverseReadHelpers() {
     const oldTopic = Number(insertTopic.run("오래된 draft", SAMPLE_CATEGORY).lastInsertRowid);
     const newTopic = Number(insertTopic.run("최신 draft", SAMPLE_CATEGORY).lastInsertRowid);
     const queuedTopic = Number(insertTopic.run("draft 없는 queued blueprint", SAMPLE_CATEGORY).lastInsertRowid);
-    const oldBlueprint = buildTopicBlueprint({ title: "일주일 동안 직접 기록", category: SAMPLE_CATEGORY, intent: "review" });
-    const newBlueprint = buildTopicBlueprint({ title: "중단한 직접 경험", category: SAMPLE_CATEGORY, intent: "review" });
-    const queuedBlueprint = buildTopicBlueprint({ title: "아직 생성하지 않은 경험", category: SAMPLE_CATEGORY, intent: "review" });
-    insertTopicBlueprint(conn, oldTopic, { ...oldBlueprint, experienceArchetype: "일주일기록" });
-    insertTopicBlueprint(conn, newTopic, { ...newBlueprint, experienceArchetype: "중단" });
-    insertTopicBlueprint(conn, queuedTopic, { ...queuedBlueprint, experienceArchetype: "첫시도" });
+    const oldBlueprint = buildTopicBlueprint({ title: "기준금리 인하 배경 정리", category: SAMPLE_CATEGORY, intent: "cause" });
+    const newBlueprint = buildTopicBlueprint({ title: "환율 급등 파급 범위", category: SAMPLE_CATEGORY, intent: "impact" });
+    const queuedBlueprint = buildTopicBlueprint({ title: "아직 초안이 없는 주제", category: SAMPLE_CATEGORY, intent: "outlook" });
+    // 아키타입 이름은 **실제 `NARRATIVE_ARCHETYPES` 멤버**여야 한다 — `assertTopicBlueprint`가
+    // 지원 목록을 검사하므로 옛 이름(`일주일기록`·`중단`)을 넣으면 insert 자체가 던진다.
+    insertTopicBlueprint(conn, oldTopic, { ...oldBlueprint, narrativeArchetype: "배경추적" });
+    insertTopicBlueprint(conn, newTopic, { ...newBlueprint, narrativeArchetype: "파급예측" });
+    insertTopicBlueprint(conn, queuedTopic, { ...queuedBlueprint, narrativeArchetype: "시나리오분기" });
 
     const loaded = loadTopicBlueprint(conn, oldTopic);
     assert.ok(loaded);
-    assert.deepEqual(loaded, { ...oldBlueprint, experienceArchetype: "일주일기록" });
+    assert.deepEqual(loaded, { ...oldBlueprint, narrativeArchetype: "배경추적" });
     assert.equal(loadTopicBlueprint(conn, 999_999), null);
 
     const insertDraft = conn.prepare(
@@ -3801,10 +4138,12 @@ function testTopicUniverseReadHelpers() {
     );
     insertDraft.run(oldTopic, "old", "2026-07-10 10:00:00");
     insertDraft.run(newTopic, "new", "2026-07-11 10:00:00");
-    assert.deepEqual(loadRecentDraftExperienceArchetypes(conn), ["중단", "일주일기록"]);
-    assert.deepEqual(loadRecentDraftExperienceArchetypes(conn, 30, newTopic), ["일주일기록"]);
-    assert.deepEqual(loadRecentDraftExperienceArchetypes(conn, 1), ["중단"]);
-    assert.deepEqual(loadRecentDraftExperienceArchetypes(conn, 0), []);
+    // 초안이 있는 토픽만 센다 — `queuedTopic`은 blueprint만 있고 초안이 없어 빠진다.
+    // 로테이션이 "쓴 각도"가 아니라 "예약된 각도"를 피하면 각도가 조용히 고갈된다.
+    assert.deepEqual(loadRecentDraftNarrativeArchetypes(conn), ["파급예측", "배경추적"]);
+    assert.deepEqual(loadRecentDraftNarrativeArchetypes(conn, 30, newTopic), ["배경추적"]);
+    assert.deepEqual(loadRecentDraftNarrativeArchetypes(conn, 1), ["파급예측"]);
+    assert.deepEqual(loadRecentDraftNarrativeArchetypes(conn, 0), []);
 
     conn.prepare("UPDATE topic_blueprints SET situation = '{\"audience\":42}' WHERE topic_id = ?").run(oldTopic);
     assert.equal(loadTopicBlueprint(conn, oldTopic), null);
@@ -3816,72 +4155,84 @@ function testTopicUniverseReadHelpers() {
   }
 }
 
+/**
+ * 초안 라우트가 서술 각도 metadata를 붙여 주는지.
+ *
+ * **metadata는 서버가 blueprint에서 파생한다 — 요청 본문에서 받지 않는다.** 그래서 클라이언트가
+ * `narrative_metadata`를 보내도 무시돼야 한다. 이 계약이 깨지면 편집 화면이 각도를 임의로
+ * 바꿔 프롬프트·채점기가 서로 다른 프로필을 보게 된다.
+ */
 async function testDraftRouteExperienceMetadata() {
   const conn = db();
   const topic = conn.prepare(
     `INSERT INTO topics (title, keyword, category, difficulty, status)
      VALUES (?, ?, ?, 1, 'review')`
-  ).run("실패 뒤 조건을 바꾼 기록", "조건 조정", SAMPLE_CATEGORY);
+  ).run("파킹통장과 정기예금 제도 차이", SAMPLE_KEYWORD, SAMPLE_CATEGORY);
   const topicId = Number(topic.lastInsertRowid);
   try {
-    const generatedBlueprint = Array.from({ length: 50 }, (_, index) => buildTopicBlueprint({
-      title: `실패 뒤 조건을 바꾼 기록 ${index}`,
-      keyword: `조건 조정 ${index}`,
+    // 픽스처 본문(`SAMPLE_BODY_MD`)이 `제도비교` 각도의 근거 축·표지를 담고 있으므로
+    // 골격도 그 짝(`SAMPLE_ARCHETYPES.structure`)으로 고른다. 어긋나면 `서술 각도`가
+    // warn으로 떨어져 이 테스트가 보려는 것을 가린다.
+    const structure = STRUCTURE_ARCHETYPES.find((candidate) => candidate.label === SAMPLE_ARCHETYPES.structure);
+    assert.ok(structure);
+    const generatedBlueprint = buildTopicBlueprint({
+      title: "파킹통장과 정기예금 제도 차이",
+      keyword: SAMPLE_KEYWORD,
       category: SAMPLE_CATEGORY,
-      intent: "how_to",
-    })).find((candidate) => candidate.structureArchetype.h2Count === 5 && candidate.structureArchetype.quoteCount === 4);
-    assert.ok(generatedBlueprint);
+      intent: SAMPLE_INTENT,
+    });
     const sectionPlan = assembleSectionStructure({
-      structure: generatedBlueprint.structureArchetype,
+      structure,
       subject: generatedBlueprint.entity.canonicalName,
       sourceKey: `${SAMPLE_KEYWORD}|${SAMPLE_CATEGORY}`,
-      experienceArchetype: "실패후조정",
-      experienceMoments: EXPERIENCE_PROFILES.실패후조정.bodyMoments,
-      closingDirection: EXPERIENCE_PROFILES.실패후조정.closingDirection,
-      imageRoles: generatedBlueprint.visualPlan.sceneRolePool.map((scene) => scene.role),
+      narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
     });
     const blueprint = {
       ...generatedBlueprint,
-      experienceArchetype: "실패후조정",
-      structureArchetype: { ...generatedBlueprint.structureArchetype, sectionPlan },
+      narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
+      structureArchetype: { ...structure, sectionPlan },
     };
     insertTopicBlueprint(conn, topicId, blueprint);
     const draft = conn.prepare(
       `INSERT INTO drafts (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at)
        VALUES (?, ?, ?, '', '', ?, datetime('now'))`
-    ).run(topicId, "조건 조정 초안", blueprintQualityBody(), SAMPLE_CATEGORY);
+    ).run(topicId, SAMPLE_TITLE, blueprintQualityBody(), SAMPLE_CATEGORY);
     const draftId = Number(draft.lastInsertRowid);
 
     const getResponse = await getDraft(new Request(`http://localhost/api/drafts/${draftId}`), {
       params: Promise.resolve({ id: String(draftId) }),
     });
-    const getPayload = await getResponse.json() as { experience_metadata: ReturnType<typeof buildExperienceMetadata> | null };
+    const getPayload = await getResponse.json() as { narrative_metadata: ReturnType<typeof buildNarrativeMetadata> | null };
     assert.equal(getResponse.status, 200);
-    assert.equal(getPayload.experience_metadata?.archetype, "실패후조정");
-    assert.equal(getPayload.experience_metadata?.structure.id, STRUCTURE_ARCHETYPES[1].id);
-    assert.deepEqual(getPayload.experience_metadata?.structure.sectionPlan, sectionPlan);
+    assert.equal(getPayload.narrative_metadata?.archetype, SAMPLE_ARCHETYPES.narrative);
+    assert.equal(getPayload.narrative_metadata?.stance, NARRATIVE_PROFILES[SAMPLE_ARCHETYPES.narrative].stance);
+    assert.equal(getPayload.narrative_metadata?.structure.id, structure.id);
+    assert.deepEqual(getPayload.narrative_metadata?.structure.sectionPlan, sectionPlan);
 
+    // PATCH가 보내온 각도를 **무시하고** blueprint 값을 돌려준다.
     const patchResponse = await patchDraft(new Request(`http://localhost/api/drafts/${draftId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ body_md: blueprintQualityBody(), experience_metadata: { archetype: "중단" } }),
+      body: JSON.stringify({ body_md: blueprintQualityBody(), narrative_metadata: { archetype: "숫자검증" } }),
     }), { params: Promise.resolve({ id: String(draftId) }) });
     const patchPayload = await patchResponse.json() as {
       quality_report: string;
-      experience_metadata: ReturnType<typeof buildExperienceMetadata> | null;
+      narrative_metadata: ReturnType<typeof buildNarrativeMetadata> | null;
     };
-    assert.equal(patchPayload.experience_metadata?.archetype, "실패후조정");
+    assert.equal(patchPayload.narrative_metadata?.archetype, SAMPLE_ARCHETYPES.narrative);
     const quality = JSON.parse(patchPayload.quality_report) as ReturnType<typeof analyzeDraftQuality>;
-    assert.equal(quality.checks.find((check) => check.label === "소제목 구조")?.message, "소제목 5개 / 계약 5개");
-    assert.equal(quality.checks.find((check) => check.label === "경험 구성")?.status, "good");
+    // 새 골격의 정상값 — 소제목 0개, 인용 예산 안, 각도 이행 확인.
+    assert.equal(quality.checks.find((check) => check.label === "소제목 절제")?.message, "소제목 없음(기본 골격)");
+    assert.equal(quality.checks.find((check) => check.label === "서술 각도")?.status, "good");
 
+    // 본문 없이 metadata만 보내는 요청은 DB를 건드리지 않고 metadata만 돌려준다.
     const metadataOnlyResponse = await patchDraft(new Request(`http://localhost/api/drafts/${draftId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ experience_metadata: { archetype: "중단" } }),
+      body: JSON.stringify({ narrative_metadata: { archetype: "숫자검증" } }),
     }), { params: Promise.resolve({ id: String(draftId) }) });
-    const metadataOnly = await metadataOnlyResponse.json() as { experience_metadata: ReturnType<typeof buildExperienceMetadata> | null };
-    assert.equal(metadataOnly.experience_metadata?.archetype, "실패후조정");
+    const metadataOnly = await metadataOnlyResponse.json() as { narrative_metadata: ReturnType<typeof buildNarrativeMetadata> | null };
+    assert.equal(metadataOnly.narrative_metadata?.archetype, SAMPLE_ARCHETYPES.narrative);
   } finally {
     conn.prepare("DELETE FROM topics WHERE id = ?").run(topicId);
   }
@@ -3911,12 +4262,25 @@ function testTopicUniverseBackfill() {
       "eligibility",
       "청년도약계좌"
     );
-    assert.deepEqual(backfillTopicUniverse(conn), { candidates: 2, inserted: 2, failed: 0, upgradedVisualPlans: 0 });
-    assert.deepEqual(backfillTopicUniverse(conn), { candidates: 0, inserted: 0, failed: 0, upgradedVisualPlans: 0 });
+    assert.deepEqual(backfillTopicUniverse(conn), { candidates: 2, inserted: 2, failed: 0, droppedStalePlans: 0 });
+    assert.deepEqual(backfillTopicUniverse(conn), { candidates: 0, inserted: 0, failed: 0, droppedStalePlans: 0 });
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM topic_blueprints").get() as { count: number }).count, 2);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM content_entities").get() as { count: number }).count, 2);
     const sources = conn.prepare("SELECT source FROM content_entities ORDER BY id").all() as { source: string }[];
     assert.ok(sources.every((row) => (JSON.parse(row.source).sources as string[]).includes("topic-backfill")));
+
+    // **낡은 골격의 Blueprint는 덧칠하지 않고 지우고 다시 만든다.** 이전 버전은 `json_set`으로
+    // 빠진 필드만 채웠는데, 이번 리셋은 계약 자체를 바꿨다(`h2Count`·`quoteCount` →
+    // `stageCount`·`targetChars`·`quoteBudget`). 덧칠하면 `assertTopicBlueprint()`가 계속
+    // 거부하는 행이 남고, **행이 있다는 이유로** 백필 루프가 그 주제를 건너뛴다 —
+    // 그 주제만 영구히 Blueprint 없이 초안을 만들게 된다.
+    conn.prepare(
+      `UPDATE topic_blueprints
+       SET structure_archetype = json_remove(structure_archetype, '$.targetChars')
+       WHERE topic_id = (SELECT MIN(id) FROM topics)`
+    ).run();
+    assert.deepEqual(backfillTopicUniverse(conn), { candidates: 1, inserted: 1, failed: 0, droppedStalePlans: 1 });
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM topic_blueprints").get() as { count: number }).count, 2);
   } finally {
     conn.close();
   }
@@ -3948,17 +4312,21 @@ async function testTopicSuggestionShadowContract() {
   assert.match(source, /categoryWeeklyCap\(cat\)/);
 }
 
+// 다양성 채점은 **값을 비교만 한다** — 같으면 감점, 다르면 가점이다. 그래서 이 픽스처의
+// 문자열은 도메인 어휘일 필요가 없고, 오히려 아키타입 실명을 쓰면 "이 조합이 유효한가"를
+// 검사하는 테스트로 오해된다. 다만 `category`/`entity`는 복제 원본이 `health`/`magnesium`을
+// 쓰고 있어서 금융 저장소에 건강 어휘가 남았다 — 도메인 중립 자리표시자로 바꿨다.
 function diversityBlueprint(overrides: Partial<DiversityBlueprintSnapshot> = {}): DiversityBlueprintSnapshot {
   return {
-    category: "health",
-    entity: "magnesium",
+    category: "category-a",
+    entity: "entity-a",
     intent: "how_to",
     angle: "timing",
     situationKey: "{}",
-    fingerprint: "magnesium|how_to|timing",
-    experienceArchetype: "first",
-    titleArchetype: "question",
-    introArchetype: "scene",
+    fingerprint: "entity-a|how_to|timing",
+    narrativeArchetype: "narrative-1",
+    titleArchetype: "title-1",
+    introArchetype: "intro-1",
     structureArchetype: "structure-1",
     ...overrides,
   };
@@ -3972,7 +4340,7 @@ function diversityCandidate<T>(
 ): DiversityCandidate<T> {
   return {
     item,
-    category: "health",
+    category: "category-a",
     strategy: "evergreen",
     baselineScore,
     blueprint: diversityBlueprint(),
@@ -3996,22 +4364,22 @@ function testTopicDiversityScoring() {
   const same = diversityCandidate("same", 80, 0);
   const differentAngle = diversityCandidate("different-angle", 80, 1, {
     blueprint: diversityBlueprint({
-      angle: "dosage",
-      fingerprint: "magnesium|how_to|dosage",
-      experienceArchetype: "adjustment",
-      titleArchetype: "comparison",
-      introArchetype: "question",
+      angle: "cost",
+      fingerprint: "entity-a|how_to|cost",
+      narrativeArchetype: "narrative-2",
+      titleArchetype: "title-2",
+      introArchetype: "intro-2",
       structureArchetype: "structure-2",
     }),
   });
   const unseen = diversityCandidate("unseen", 80, 2, {
     blueprint: diversityBlueprint({
-      entity: "vitamin-d",
-      angle: "sunlight",
-      fingerprint: "vitamin-d|how_to|sunlight",
-      experienceArchetype: "observation",
-      titleArchetype: "guide",
-      introArchetype: "change",
+      entity: "entity-b",
+      angle: "schedule",
+      fingerprint: "entity-b|how_to|schedule",
+      narrativeArchetype: "narrative-3",
+      titleArchetype: "title-3",
+      introArchetype: "intro-3",
       structureArchetype: "structure-3",
     }),
   });
@@ -4033,7 +4401,7 @@ function testTopicDiversityPortfolio() {
   const candidates: DiversityCandidate<string>[] = [];
   const strategies = ["trend", "evergreen", "longtail", "performance", "experiment"] as const;
   let index = 0;
-  for (const category of ["health", "living"]) {
+  for (const category of ["category-a", "category-b"]) {
     for (const strategy of strategies) {
       for (let n = 0; n < 4; n++) {
         candidates.push(diversityCandidate(`${category}-${strategy}-${n}`, 100 - n, index++, {
@@ -4051,7 +4419,7 @@ function testTopicDiversityPortfolio() {
   }
   const result = selectDiverseTopicPortfolio(candidates, 10, buildRecentDiversityProfile([], 4));
   assert.equal(result.selected.length, 20);
-  assert.deepEqual(result.summary.categories, { health: 10, living: 10 });
+  assert.deepEqual(result.summary.categories, { "category-a": 10, "category-b": 10 });
   assert.equal(new Set(result.selected).size, result.selected.length);
   assert.ok((result.summary.strategies.trend ?? 0) >= 2);
   assert.ok((result.summary.strategies.evergreen ?? 0) >= 6);
@@ -4101,7 +4469,7 @@ function testTopicDiversitySyntheticPool() {
         entity: `entity-${index % 14}`,
         angle: `angle-${index % 9}`,
         fingerprint: `fingerprint-${index}`,
-        experienceArchetype: `experience-${index % 8}`,
+        narrativeArchetype: `narrative-${index % 8}`,
         titleArchetype: `title-${index % 7}`,
         introArchetype: `intro-${index % 6}`,
         structureArchetype: `structure-${index % 5}`,
@@ -4128,11 +4496,15 @@ function testTopicDiversityStore() {
         title_archetype TEXT NOT NULL, intro_archetype TEXT NOT NULL, structure_archetype TEXT NOT NULL,
         created_at TEXT NOT NULL
       );
-      INSERT INTO topics VALUES (1, 'health', 'published'), (2, 'living', 'queued');
+      INSERT INTO topics VALUES (1, '${SAMPLE_CATEGORY}', 'published'), (2, '${SAMPLE_CATEGORY_ALT}', 'queued');
       INSERT INTO content_entities VALUES (1, 'older-entity'), (2, 'newer-entity');
+      -- intent는 실재하는 TopicIntent 멤버여야 한다. 복제 원본은 사라진 'review'를 넣고
+      -- 있었는데 두 컬럼 다 무제약 TEXT라 DB가 걸러주지 않아 통과했다.
+      -- 7번째 컬럼(experience_archetype)은 이름만 남은 컬럼이고 담기는 값은 서술 각도다
+      -- (topic-diversity-store.ts가 narrativeArchetype으로 별칭한다).
       INSERT INTO topic_blueprints VALUES
-        (1, 1, 'how_to', 'timing', '{"timing":"morning","audience":"adult"}', 'older', 'exp-1', 'title-1', 'intro-1', '{"id":"structure-1"}', '2026-01-02'),
-        (2, 2, 'review', 'cost', 'malformed', 'newer', 'exp-2', 'title-2', 'intro-2', 'malformed', '2026-01-01');
+        (1, 1, 'how_to', 'timing', '{"timing":"morning","audience":"adult"}', 'older', '제도비교', '질문형', '사건제시', '{"id":"structure-1"}', '2026-01-02'),
+        (2, 2, 'impact', 'cost', 'malformed', 'newer', '파급예측', '대조형', '수치제시', 'malformed', '2026-01-01');
     `);
     const profile = loadRecentDiversityProfile(conn, 4);
     assert.deepEqual(profile.long.records.map((record) => record.entity), ["older-entity", "newer-entity"]);
@@ -4140,6 +4512,12 @@ function testTopicDiversityStore() {
     assert.equal(profile.long.records[0].situationKey, '{"audience":"adult","timing":"morning"}');
     assert.equal(profile.long.records[1].situationKey, "");
     assert.equal(profile.long.records[1].structureArchetype, "");
+    // `experience_archetype AS narrativeArchetype` 별칭이 살아 있는지 본다. 별칭이 빠지면
+    // 필드가 `undefined`가 되고 다양성 감점이 조용히 0으로 수렴한다(예외는 안 난다).
+    assert.deepEqual(
+      profile.long.records.map((record) => record.narrativeArchetype),
+      ["제도비교", "파급예측"]
+    );
   } finally {
     conn.close();
   }
@@ -4148,35 +4526,69 @@ function testTopicDiversityStore() {
 // 콘텐츠 스튜디오 픽스처는 **의도적으로 여기 지역 상수로 둔다**(test-fixtures.ts로 빼지 않는다).
 // 이 문자열들은 "그냥 유효한 값"이 아니라 채점 로직과 맞물려 있다 — `formulaSignature`가
 // 같아야 하고(`recent`/`formula` 쌍), `textSimilarity > 0.5`여야 하고, 길이가 선호 구간
-// 18~30자에 들어가야 한다. 픽스처로 빼면 어느 단정이 어느 문자열에 의존하는지 읽을 수 없다.
+// 25~32자에 들어가야 한다. 픽스처로 빼면 어느 단정이 어느 문자열에 의존하는지 읽을 수 없다.
+//
+// 어투도 계약의 일부다. 이전 픽스처는 `직접 가입해본`·`살펴봤어요`처럼 전부 1인칭 체험담
+// 어투였는데, 그건 생활건강 리뷰 블로그의 골격이고 금융에서는 겪지 않은 일을 겪은 것처럼
+// 쓰는 글이 된다(docs/benchmark-finance-blog.md §4-1). 픽스처를 해설자 시점 평어체로
+// 바꿔 두지 않으면, 1인칭을 막는 규칙이 추가돼도 테스트가 통과해버린다.
 function contentStudioContext(overrides: Partial<ContentStudioContext> = {}): ContentStudioContext {
   return {
-    primaryQuery: "파킹통장 후기",
+    primaryQuery: "파킹통장 금리 비교",
     entity: "파킹통장",
     // TopicIntent 멤버가 아닌 값을 의도적으로 넣는다 — `INTENT_TERMS[intent] ?? [intent]`
-    // 폴백 경로를 태우려는 것이다. 등록된 키(`review`)는 아래 englishIntent 케이스가 검사한다.
-    intent: "후기",
-    angle: "직접 가입해본 조건과 아쉬운 점",
-    assignedTitleArchetype: "경험고백형",
-    assignedIntroArchetype: "구체적장면",
-    experienceProfile: {
-      id: "일주일기록",
-      outcomeTone: "mixed",
-      signals: ["기록", "며칠"],
-      detailAxes: ["가입 시점", "우대 조건"],
+    // 폴백 경로를 태우려는 것이다. 등록된 키(`impact`)는 아래 registeredIntent 케이스가 검사한다.
+    intent: "금리비교",
+    angle: "제도별 조건과 한도 대조",
+    assignedTitleArchetype: "질문형",
+    assignedIntroArchetype: "사건제시",
+    // `narrative-archetypes.ts`의 `제도비교` 프로필 값을 **손으로 다시 적는다.** 그쪽에서
+    // import해 채우면 프로필이 망가져도 픽스처가 함께 망가져 테스트가 자기 자신과 비교한다.
+    // `제도비교`를 고른 이유는 `SAMPLE_INTENT`(`comparison`)와 호환되는 각도라서다.
+    narrativeProfile: {
+      id: "제도비교",
+      stance: "대조",
+      signals: ["대상", "요건", "차이"],
+      sourceAxes: ["제도 이름", "시행 시점", "적용 대상", "한도·요건"],
+      introDirection: "비교할 두 제도를 이름과 시행 시점으로 확정하며 연다.",
+      avoidPhrases: ["무조건 이쪽이 유리하다", "따질 필요가 없다"],
     },
-    experienceDetailAxes: ["이자 지급일", "한도 구간"],
+    narrativeArchetype: "제도비교",
     recentSnapshots: [],
     ...overrides,
   };
 }
 
+// 도입 후보의 여는 구절. **후보마다 앞 세 낱말이 달라야 한다** — `scoreIntroCandidates`가
+// 앞 세 낱말로 스크롤 미리보기를 판정해서, 같으면 `repeated scroll preview -7`이 붙는다.
+// 6개인 이유: 상한 초과(`introCount = 6`)를 단정하는 케이스가 있어서다. 5개만 두면 그
+// 케이스가 `undefined`를 본문에 끼워 넣고, 개수 검사가 마지막에 도는 덕에 **엉뚱한 이유로**
+// 통과한다(끼워 넣은 `undefined`가 아니라 개수 때문에 던진 것처럼 보인다).
+const CONTENT_STUDIO_INTRO_OPENERS = [
+  "같은 날짜 기준으로",
+  "은행별 공시 기준으로",
+  "제도 이름부터 보면",
+  "적용 대상 기준으로",
+  "한도 구간 기준으로",
+  "우대 요건 기준으로",
+];
+
+// 도입 lead 픽스처. `제도비교` 각도의 근거 축(`제도 이름`·`시행 시점`·`적용 대상`·
+// `한도·요건`)과 표지(`대상`·`요건`·`차이`)를 의도적으로 담는다 — `narrative signal` 가점이
+// 실제로 붙는 후보여야 `testContentStudioSelection`의 55점 문턱을 넘는다.
+const CONTENT_STUDIO_LEAD = [
+  "제도 이름과 시행 시점을 먼저 확정한다.",
+  "적용 대상과 한도 요건을 같은 기준으로 대조한다.",
+  "한쪽에만 있는 조항이 차이를 만든다.",
+  "확정된 범위까지만 짚고 나머지는 조건을 붙여 둔다.",
+].join("\n");
+
 function contentStudioXml(titleCount = 8, introCount = 3): string {
   const titles = Array.from({ length: titleCount }, (_, index) =>
-    `<title id="t${index + 1}" archetype="${index === 0 ? "경험고백형" : "질문해결형"}">파킹통장 후기 후보 ${index + 1} 직접 살펴본 이야기</title>`
+    `<title id="t${index + 1}" archetype="${index === 0 ? "질문형" : "대조형"}">파킹통장 금리 비교 후보 ${index + 1}, 조건과 한도는 어디까지</title>`
   ).join("\n");
   const intros = Array.from({ length: introCount }, (_, index) =>
-    `<intro id="i${index + 1}" archetype="${index === 0 ? "구체적장면" : "독자질문"}"><hook>파킹통장 후기를 확인한 장면 ${index + 1}입니다.</hook><lead>처음 기준을 기록했어요.\n가입 시점에 직접 조건을 비교했습니다.\n며칠 동안 이자 지급일을 살펴봤어요.\n아쉬운 점도 함께 남겨볼게요.</lead></intro>`
+    `<intro id="i${index + 1}" archetype="${index === 0 ? "사건제시" : "수치제시"}"><hook>${CONTENT_STUDIO_INTRO_OPENERS[index]} 파킹통장 금리 조건이 갈린다.</hook><lead>${CONTENT_STUDIO_LEAD}</lead></intro>`
   ).join("\n");
   return `<candidates version="1">\n${titles}\n${intros}\n</candidates>`;
 }
@@ -4198,57 +4610,89 @@ function testContentStudioParser() {
   assert.throws(() => parseContentStudioXml(contentStudioXml(8, 2)), /3~5/);
   assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), 'id="t2"', 'id="t1"')), /중복 candidate id/);
   assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "후보 2", "후보 1")), /중복된 title/);
-  assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), 'archetype="경험고백형"', 'archetype="없는유형"')), /지원하지 않는 title archetype/);
+  assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), 'archetype="질문형"', 'archetype="없는유형"')), /지원하지 않는 title archetype/);
   assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "<title ", "<unknown ")), /잘못된 tag|허용되지 않는 tag/);
   assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "\n<title", "외부문자\n<title")), /외부 text/);
   assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "\n<title", "\n<!-- no -->\n<title")), /주석/);
-  assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "파킹통장 후기 후보", "<![CDATA[파킹통장]]> 후기 후보")), /CDATA/);
-  assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "파킹통장 후기 후보", "## 파킹통장 후기 후보")), /markdown\/html/);
+  assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "파킹통장 금리 비교 후보", "<![CDATA[파킹통장]]> 금리 비교 후보")), /CDATA/);
+  assert.throws(() => parseContentStudioXml(replaceOnce(contentStudioXml(), "파킹통장 금리 비교 후보", "## 파킹통장 금리 비교 후보")), /markdown\/html/);
   assert.throws(() => parseContentStudioXml(`${contentStudioXml()}${" ".repeat(31 * 1024)}`), /30KB/);
 
-  const entities = parseContentStudioXml(contentStudioXml().replace("파킹통장 후기 후보 1", "파킹통장 &amp; 후기 후보 1"));
-  assert.match(entities.titles[0].text, /파킹통장 & 후기/);
+  const entities = parseContentStudioXml(contentStudioXml().replace("파킹통장 금리 비교 후보 1", "파킹통장 &amp; 금리 비교 후보 1"));
+  assert.match(entities.titles[0].text, /파킹통장 & 금리/);
   assert.equal(parseContentStudioXml(`\`\`\`xml\n${contentStudioXml()}\n\`\`\``).titles.length, 8);
   assert.equal(parseContentStudioXml(contentStudioXml().replace('version="1"', "version='1'")).titles.length, 8);
-  assert.match(parseContentStudioXml(contentStudioXml().replace("파킹통장 후기 후보 1", "파킹통장 &#38; 후기 후보 1")).titles[0].text, /&/);
-  assert.throws(() => parseContentStudioXml(contentStudioXml().replace("파킹통장 후기 후보 1", "파킹통장 후기\n후보 1")), /한 줄/);
-  assert.throws(() => parseContentStudioXml(contentStudioXml().replace("파킹통장 후기를 확인한 장면 1입니다.", "파킹통장 후기\nhook 1")), /한 줄/);
+  assert.match(parseContentStudioXml(contentStudioXml().replace("파킹통장 금리 비교 후보 1", "파킹통장 &#38; 금리 비교 후보 1")).titles[0].text, /&/);
+  assert.throws(() => parseContentStudioXml(contentStudioXml().replace("파킹통장 금리 비교 후보 1", "파킹통장 금리\n비교 후보 1")), /한 줄/);
+  assert.throws(() => parseContentStudioXml(contentStudioXml().replace("같은 날짜 기준으로 파킹통장 금리 조건이 갈린다.", "같은 날짜 기준으로 파킹통장 금리\n조건이 갈린다.")), /한 줄/);
 }
 
 function testContentStudioIntroReplacement() {
-  const hook = "파킹통장을 가입 시점에 처음 비교한 날이었어요.";
-  const lead = "기준을 먼저 적었습니다.\n직접 조건을 확인했어요.\n며칠 동안 살펴봤습니다.\n아쉬운 점도 기록했어요.";
-  const intro = assembleCanonicalIntro(hook, lead);
-  assert.equal(intro, `${hook}\n\n${GREETING}\n\n${lead}`);
-  const body = "기존 인트로\r\n### H3는 본문 시작이 아님\r\n:::quote\r\n## 가짜 H2\r\n:::\r\n## 실제 H2\r\n본문";
+  const hook = "같은 날짜 기준으로 파킹통장 금리 조건이 갈린다.";
+  const intro = assembleCanonicalIntro(hook, CONTENT_STUDIO_LEAD);
+  // **인사말이 글 맨 앞이다.** 이전 조립기는 hook을 인사말 앞에 놓았고, 그건
+  // DRAFT_SYSTEM_PROMPT §4-1("인사말 앞에 아무것도 붙이지 않습니다")과 정면으로 어긋났다.
+  // 발행문에서만 보이는 어긋남이라 이 단정이 유일한 감시 장치다.
+  assert.equal(intro, `${GREETING}\n\n${hook}\n\n${CONTENT_STUDIO_LEAD}`);
+  assert.equal(intro.match(/안녕하세요\./g)?.length, 1);
+
+  // 도입 경계는 소제목이 아니라 **빈 줄로 갈린 문단 덩이 3개**다(새 골격에 소제목이 없어서
+  // H2 기준으로는 모든 초안에서 경계를 못 찾았다). 인사말이 없으면 앞에서 세 덩이를 본다.
+  const body = "기존 인트로\r\n\r\n기존 후킹 문장\r\n\r\n기존 도입 문단\r\n\r\n남는 본문 첫 문단\r\n\r\n남는 본문 둘째 문단";
   const replaced = replaceBodyIntro(body, intro);
-  assert.equal(replaced, `${intro}\n\n## 실제 H2\n본문`);
+  assert.equal(replaced, `${intro}\n\n남는 본문 첫 문단\n\n남는 본문 둘째 문단`);
   assert.equal(replaced.match(/안녕하세요\./g)?.length, 1);
-  assert.throws(() => replaceBodyIntro("### H3만 있음\n본문", intro), /H2가 없습니다/);
-  assert.throws(() => replaceBodyIntro(":::quote\n## 닫히지 않은 가짜 H2", intro), /닫히지 않았습니다/);
-  const codeFence = "기존 도입\n\n```md\n## 코드 안 가짜 H2\n```\n\n## 실제 H2\n본문";
-  assert.equal(replaceBodyIntro(codeFence, intro), `${intro}\n\n## 실제 H2\n본문`);
-  const longFence = "기존 도입\n\n````md\n```\n## 네 개 fence 안 가짜 H2\n```\n````\n\n## 실제 H2\n본문";
-  assert.equal(replaceBodyIntro(longFence, intro), `${intro}\n\n## 실제 H2\n본문`);
+
+  // 인사말이 있으면 그 덩이가 기점이다. 인사말을 두 번 쌓지 않는지 함께 본다.
+  const withGreeting = `${GREETING}\n\n예전 후킹\n\n예전 도입\n\n남는 본문`;
+  assert.equal(replaceBodyIntro(withGreeting, intro), `${intro}\n\n남는 본문`);
+  assert.equal(replaceBodyIntro(withGreeting, intro).match(/안녕하세요\./g)?.length, 1);
+
+  // 모델이 인사말 앞에 뭔가를 붙인 경우 — 앞머리까지 도입으로 흡수되고 인사말 기점으로 센다.
+  const shifted = `엉뚱한 앞머리\n\n${GREETING}\n\n예전 후킹\n\n예전 도입\n\n남는 본문`;
+  assert.equal(replaceBodyIntro(shifted, intro), `${intro}\n\n남는 본문`);
+
+  // fence는 빈 줄이 없으므로 **한 덩이**로 센다. 안쪽 `##`을 소제목으로 오인하지 않는다.
+  const codeFence = "기존 도입\n\n```md\n## 코드 안 가짜 소제목\n```\n\n예전 도입 문단\n\n남는 본문";
+  assert.equal(replaceBodyIntro(codeFence, intro), `${intro}\n\n남는 본문`);
+  const longFence = "기존 도입\n\n````md\n```\n## 네 개 fence 안 가짜 소제목\n```\n````\n\n예전 도입 문단\n\n남는 본문";
+  assert.equal(replaceBodyIntro(longFence, intro), `${intro}\n\n남는 본문`);
+
+  // **던지지 않는다.** 이전 구현은 H2를 못 찾으면 던졌고, 소제목 없는 새 골격에서는 그게
+  // 곧 모든 초안 폐기였다. 도입만 남기고 조용히 통과하는 편이 낫다.
+  assert.equal(replaceBodyIntro("한 덩이뿐인 본문", intro), intro);
+  assert.equal(replaceBodyIntro("", intro), intro);
 }
+
+// 최근에 쓴 도입 픽스처. `recent` 후보가 이것과 **글자 그대로 같아야** 유사도 1.0이 나와
+// 감점 분기가 확실히 태워진다. 그래서 아래 lead와 따로 둔다 — 같은 lead를 쓰면 `assigned`와
+// `other`까지 유사도 밴드에 걸려, 무엇 때문에 점수가 갈렸는지 읽을 수 없다.
+const CONTENT_STUDIO_RECENT_HOOK = "제도 이름부터 보면 파킹통장 금리 조건이 갈린다.";
+const CONTENT_STUDIO_RECENT_LEAD = [
+  "직전 글에서는 같은 제도를 다른 기준으로 갈랐다.",
+  "적용 대상과 시행 시점을 나란히 놓았다.",
+  "한쪽에만 있는 조항을 항목별로 대조했다.",
+].join("\n");
 
 function testContentStudioScoring() {
   const context = contentStudioContext({
-    primaryQuery: "파킹통장 직접 후기",
     recentSnapshots: [{
-      title: "파킹통장 직접 후기, 며칠 기록하며 살펴본 차이",
-      intro: assembleCanonicalIntro("파킹통장을 가입 시점에 비교한 날이었어요.", "처음 기준을 기록했어요.\n가입 시점에 확인했습니다.\n며칠 동안 살펴봤어요.\n우대 조건도 남겼습니다."),
-      titleArchetype: "경험고백형",
-      introArchetype: "구체적장면",
+      title: "파킹통장 금리 비교, 같은 날짜 기준으로 갈린 조건",
+      intro: assembleCanonicalIntro(CONTENT_STUDIO_RECENT_HOOK, CONTENT_STUDIO_RECENT_LEAD),
+      titleArchetype: "대조형",
+      introArchetype: "수치제시",
     }],
   });
+  // `gap`과 `other`는 **길이만 다르다**(28자 대 41자). archetype·키워드·각도 가점이 같으므로
+  // 점수 차이가 선호 구간 가점(+6) 하나로 좁혀진다 — 무엇을 재는 단정인지 읽히게 하려는 것이다.
   const titleInputs = [
-    { id: "gap", text: "파킹통장을 며칠 기록하며 남긴 직접 경험 후기", archetype: "경험고백형" },
-    { id: "other", text: "파킹통장을 며칠 기록하며 남긴 직접 경험 후기와 메모", archetype: "질문해결형" },
-    { id: "recent", text: "파킹통장 직접 후기, 며칠 기록하며 살펴본 차이", archetype: "경험고백형" },
-    { id: "formula", text: "파킹통장 직접 후기, 며칠 기록하며 확인한 차이", archetype: "경험고백형" },
+    { id: "gap", text: "파킹통장 금리, 적용 대상과 한도 요건은 어디까지", archetype: "질문형" },
+    { id: "other", text: "파킹통장 금리, 적용 대상과 한도 요건은 어디까지 갈리는지 항목별로 대조", archetype: "질문형" },
+    { id: "recent", text: "파킹통장 금리 비교, 같은 날짜 기준으로 갈린 조건", archetype: "질문형" },
+    // 낱말 하나만 바꿔 `formulaSignature`는 같고 유사도도 0.5를 넘게 둔다.
+    { id: "formula", text: "파킹통장 금리 비교, 같은 날짜 기준으로 갈린 차이", archetype: "질문형" },
     // `무조건`은 HYPE_WORDS에 걸린다 — 금융에서는 유사투자자문 소지가 있는 단정 표현이다.
-    { id: "claim", text: "파킹통장으로 이자를 무조건 늘린 직접 후기", archetype: "경험고백형" },
+    { id: "claim", text: "파킹통장 금리는 무조건 높은 쪽이 유리한가", archetype: "질문형" },
   ];
   const scoredTitles = scoreTitleCandidates(titleInputs, context);
   assert.ok(scoredTitles.find((item) => item.id === "gap")!.reasons.some((reason) => reason.includes("keyword token")));
@@ -4258,22 +4702,28 @@ function testContentStudioScoring() {
   assert.equal(scoredTitles.find((item) => item.id === "claim")!.rejected, true);
   assert.equal(formulaSignature(titleInputs[2].text), formulaSignature(titleInputs[3].text));
   assert.ok(textSimilarity(titleInputs[2].text, titleInputs[3].text) > 0.5);
-  const englishIntent = scoreTitleCandidates([
-    { id: "review", text: "파킹통장을 직접 가입해본 후기와 아쉬웠던 점", archetype: "경험고백형" },
-  ], { ...context, intent: "review" });
-  assert.ok(englishIntent[0].reasons.some((reason) => reason.includes("intent")));
+  // 등록된 intent는 `INTENT_TERMS`의 어휘로 가점을 받는다(픽스처 기본값 `금리비교`는
+  // 미등록이라 `[intent]` 폴백을 태운다). `impact`의 어휘는 `파급`·`영향`·`여파`·`부담`·`가계`다.
+  const registeredIntent = scoreTitleCandidates([
+    { id: "impact", text: "파킹통장 금리 인하가 가계 부담에 닿는 경로", archetype: "질문형" },
+  ], { ...context, intent: "impact" });
+  assert.ok(registeredIntent[0].reasons.some((reason) => reason.includes("intent")));
 
+  // `assigned`와 `other`는 **archetype만 다르다.** 본문이 같으니 스크롤 미리보기 판정과
+  // 유사도가 양쪽에 똑같이 걸리고, 점수 차이가 배정 archetype 가점(+10) 하나로 남는다.
   const introBase = {
-    hook: "파킹통장 직접 후기를 남기려고 가입 시점을 기록했어요.",
-    lead: "처음 기준을 기록했어요.\n가입 시점에 직접 비교했습니다.\n며칠 동안 이자 지급일을 살펴봤어요.\n우대 조건과 아쉬운 점도 남겼습니다.",
+    hook: `${CONTENT_STUDIO_INTRO_OPENERS[0]} 파킹통장 금리 조건이 갈린다.`,
+    lead: CONTENT_STUDIO_LEAD,
   };
   const intros = scoreIntroCandidates([
-    { id: "assigned", ...introBase, archetype: "구체적장면" },
-    { id: "other", hook: `${introBase.hook} 다른 날`, lead: introBase.lead, archetype: "독자질문" },
-    { id: "recent", hook: "파킹통장을 가입 시점에 비교한 날이었어요.", lead: "처음 기준을 기록했어요.\n가입 시점에 확인했습니다.\n며칠 동안 살펴봤어요.\n우대 조건도 남겼습니다.", archetype: "구체적장면" },
+    { id: "assigned", ...introBase, archetype: "사건제시" },
+    { id: "other", ...introBase, archetype: "수치제시" },
+    { id: "recent", hook: CONTENT_STUDIO_RECENT_HOOK, lead: CONTENT_STUDIO_RECENT_LEAD, archetype: "사건제시" },
   ], context);
   assert.ok(intros.find((item) => item.id === "assigned")!.score > intros.find((item) => item.id === "other")!.score);
-  assert.ok(intros.find((item) => item.id === "assigned")!.reasons.some((reason) => reason.includes("experience detail")));
+  // 이전 이름은 `experience detail`이었다 — 1인칭 경험 장면이 있는지를 재는 가점이었다.
+  // 지금은 서술 각도의 표지·근거 축이 도입에 나타났는지를 본다(narrative-archetypes.ts).
+  assert.ok(intros.find((item) => item.id === "assigned")!.reasons.some((reason) => reason.includes("narrative signal")));
   assert.ok(intros.find((item) => item.id === "recent")!.reasons.some((reason) => reason.includes("recent similarity")));
 }
 
@@ -4344,32 +4794,34 @@ function testContentStudioFallbackDiagnostics() {
 
   // ① 규칙 위반으로 전부 탈락 — 위반 사유가 그대로 실려야 한다.
   const violated = createContentStudioSelection({
-    titles: [{ id: "t1", text: "실체가 빠진 채 길이만 채워 넣은 제목 문장입니다", archetype: "질문해결형" }],
-    intros: [{ id: "i1", hook: "관련 없는 훅입니다.", lead: "한 줄만 적었습니다.", archetype: "독자질문" }],
+    titles: [{ id: "t1", text: "실체가 빠진 채 길이만 채워 넣은 제목 문장이다", archetype: "미완서술형" }],
+    intros: [{ id: "i1", hook: "관련 없는 훅이다.", lead: "한 줄만 적었다.", archetype: "질문던지기" }],
   }, context, "model-under-test");
   assert.equal(violated.fallback, true);
   assert.ok(violated.fallbackReason?.startsWith("candidate score threshold not met"));
   assert.match(violated.fallbackReason!, /title 1개 최고 \d+점/);
   assert.match(violated.fallbackReason!, /intro 1개 최고 \d+점/);
   assert.match(violated.fallbackReason!, /entity is required/);
-  assert.match(violated.fallbackReason!, /lead must have 4~7 nonempty lines/);
+  assert.match(violated.fallbackReason!, /lead must have 3~5 nonempty lines/);
   // 선택된 후보는 폴백 쪽이다 — 진단은 덮어쓰기 **전에** 떠 있어야 남는다.
   assert.ok(violated.selectedTitleId.startsWith("fallback-title-"));
   assert.ok(violated.selectedIntroId.startsWith("fallback-intro-"));
 
   // ② 위반 없이 점수만 미달 — 최근 스냅샷과 같은 제목·인트로를 넣어 유사도 감점을 태운다.
-  const title = "파킹통장 이야기를 조금 길게 적어본 개인적인 짧은 메모";
-  const hook = "파킹통장 장면입니다.";
-  const lead = "가나다라.\n마바사아.\n자차카타.\n파하가나.";
+  // 규칙은 하나도 어기지 않는다(실체 포함·길이 25~32자·lead 3줄·과장 없음). 감점만으로
+  // 55점을 못 넘어야 두 경로가 구분된다.
+  const title = "파킹통장 조항을 조금 길게 늘여 적어 둔 메모";
+  const hook = "파킹통장 조항을 항목별로 늘여 둔 기록이다.";
+  const lead = "첫 줄에는 조항 번호만 적었다.\n둘째 줄에는 문장을 짧게 끊었다.\n셋째 줄에는 남은 항목을 표시했다.";
   const shortfall = createContentStudioSelection({
-    titles: [{ id: "t1", text: title, archetype: "질문해결형" }],
-    intros: [{ id: "i1", hook, lead, archetype: "독자질문" }],
+    titles: [{ id: "t1", text: title, archetype: "미완서술형" }],
+    intros: [{ id: "i1", hook, lead, archetype: "질문던지기" }],
   }, contentStudioContext({
     recentSnapshots: [{
       title,
       intro: assembleCanonicalIntro(hook, lead),
-      titleArchetype: "질문해결형",
-      introArchetype: "독자질문",
+      titleArchetype: "미완서술형",
+      introArchetype: "질문던지기",
     }],
   }), "model-under-test");
   assert.equal(shortfall.fallback, true);
@@ -4384,27 +4836,49 @@ function testContentStudioFallbackDiagnostics() {
 
 function testContentStudioGenericTitleRegression() {
   const context = contentStudioContext();
+  // 두 후보는 archetype과 실체·키워드 가점이 같다(둘 다 배정 archetype `질문형`, 실체 포함,
+  // 키워드 2/3). 차이는 `bad`가 `generic formula -14`를 맞고 `natural`이 angle 가점(`한도`)을
+  // 받는 것뿐이라, 이 단정이 무엇을 재는지 읽힌다.
   const scored = scoreTitleCandidates([
-    { id: "bad", text: "파킹통장 후기 왜 좋을까, 40대 50대가 찾는 이유", archetype: "질문해결형" },
-    { id: "natural", text: "파킹통장을 직접 가입해본 뒤 달라진 점과 아쉬웠던 점", archetype: "경험고백형" },
+    { id: "bad", text: "파킹통장 금리 왜 좋을까, 40대 50대가 찾는 이유", archetype: "질문형" },
+    { id: "natural", text: "파킹통장 금리, 적용 대상과 한도 요건은 어디까지", archetype: "질문형" },
   ], context);
+  assert.ok(scored.find((item) => item.id === "bad")!.reasons.some((reason) => reason.includes("generic formula")));
   assert.ok(scored.find((item) => item.id === "bad")!.score < scored.find((item) => item.id === "natural")!.score);
 }
 
 function testContentStudioIntroExtraction() {
   const greeting = GREETING;
-  const body = `후킹 문장\r\n\r\n${greeting.replace(/\n/g, "\r\n")}\r\n\r\n도입 문장\r\n\r\n\`\`\`md\r\n## fence 내부\r\n\`\`\`\r\n## 실제 본문\r\n내용`;
+  // 도입 = **인사말 덩이부터 세 덩이**(인사말 · hook · lead). 소제목이 없는 골격이라
+  // H2로는 경계를 못 잡는다 — 빈 줄로 갈린 문단 덩이가 유일한 기준이다.
+  const body = `${greeting.replace(/\n/g, "\r\n")}\r\n\r\n후킹 문장\r\n\r\n도입 문단\r\n\r\n본문 첫 문단\r\n\r\n본문 둘째 문단`;
   const intro = extractBodyIntro(body);
-  assert.equal(intro, `후킹 문장\n\n${greeting}\n\n도입 문장\n\n\`\`\`md\n## fence 내부\n\`\`\``);
-  assert.equal(stripCanonicalGreeting(intro!), "후킹 문장\n\n도입 문장\n\n```md\n## fence 내부\n```");
+  assert.equal(intro, `${greeting}\n\n후킹 문장\n\n도입 문단`);
+  assert.equal(stripCanonicalGreeting(intro!), "후킹 문장\n\n도입 문단");
   assert.equal(stripCanonicalGreeting(`${greeting}\n\n${greeting}`), greeting);
-  assert.equal(extractBodyIntro("도입만 있고 H2 없음"), null);
-  assert.equal(extractBodyIntro(":::quote\n## fence 내부"), null);
+
+  // 모델이 인사말 앞에 뭔가를 붙여도 **인사말이 기점**이다. 앞머리는 도입에 함께 실린다.
+  const shifted = `엉뚱한 앞머리\n\n${greeting}\n\n후킹 문장\n\n도입 문단\n\n본문`;
+  assert.equal(extractBodyIntro(shifted), `엉뚱한 앞머리\n\n${greeting}\n\n후킹 문장\n\n도입 문단`);
+
+  // fence 안쪽에는 빈 줄이 없으니 **한 덩이**로 센다. `##`을 소제목으로 오인하지 않는다.
+  const fenced = `${greeting}\n\n후킹 문장\n\n\`\`\`md\n## fence 내부\n\`\`\`\n\n본문`;
+  assert.equal(extractBodyIntro(fenced), `${greeting}\n\n후킹 문장\n\n\`\`\`md\n## fence 내부\n\`\`\``);
+
+  // **본문이 비었을 때만 null이다.** 이전 구현은 "fence 밖 H2가 없으면 null"이었고, 소제목을
+  // 쓰지 않는 새 골격에서는 그게 곧 모든 행 폐기였다(topic-universe-store.ts의 flatMap).
+  assert.equal(extractBodyIntro("도입만 있고 소제목 없음"), "도입만 있고 소제목 없음");
+  assert.equal(extractBodyIntro(""), null);
+  assert.equal(extractBodyIntro("   \n\n  \n"), null);
 }
 
 function testRecentTitleIntroSnapshots() {
   const conn = new Database(":memory:");
   try {
+    // 3번 행의 본문이 **공백뿐**인 것이 의도다. `extractBodyIntro()`가 null을 돌려주는 경로가
+    // 이제 그것 하나뿐이라서다(문단 덩이로 경계를 잡으므로 소제목 없는 본문도 도입을
+    // 돌려준다). 그리고 이 행이 가장 최신이어야 "버려진 행 자리를 다음 행이 메우는지"를
+    // 마지막 케이스가 실제로 태운다.
     conn.exec(`
       CREATE TABLE drafts (
         id INTEGER PRIMARY KEY, topic_id INTEGER NOT NULL, title TEXT, body_md TEXT,
@@ -4413,15 +4887,16 @@ function testRecentTitleIntroSnapshots() {
       CREATE TABLE topic_blueprints (
         topic_id INTEGER PRIMARY KEY, title_archetype TEXT, intro_archetype TEXT
       );
-      INSERT INTO topic_blueprints VALUES (1, '질문해결형', '독자질문');
+      INSERT INTO topic_blueprints VALUES (1, '질문형', '사건제시');
       INSERT INTO drafts VALUES
-        (1, 1, '  오래된 제목  ', '오래된 hook\n\n${GREETING}\n\n오래된 lead\n\n## 본문', '2026-07-10', '2026-07-10'),
-        (2, 2, ' 최신 제목 ', '최신 hook\n\n${GREETING}\n\n최신 lead\n\n## 본문', '2026-07-11', '2026-07-11'),
-        (3, 3, '잘못된 본문', ':::quote\n## 닫히지 않음', '2026-07-12', '2026-07-12'),
-        (4, 4, 'placeholder', '도입\n\n## 본문', NULL, '2026-07-13');
+        (1, 1, '  오래된 제목  ', '${GREETING}\n\n오래된 hook\n\n오래된 lead\n\n본문 문단', '2026-07-10', '2026-07-10'),
+        (2, 2, ' 최신 제목 ', '${GREETING}\n\n최신 hook\n\n최신 lead\n\n본문 문단', '2026-07-11', '2026-07-11'),
+        (3, 3, '본문이 빈 행', '   ', '2026-07-12', '2026-07-12'),
+        (4, 4, 'placeholder', '${GREETING}\n\n도입\n\n본문 문단', NULL, '2026-07-13');
     `);
     const snapshots = loadRecentDraftTitleIntroSnapshots(conn);
     assert.deepEqual(snapshots.map((snapshot) => snapshot.title), ["최신 제목", "오래된 제목"]);
+    // 도입은 인사말 덩이부터 세 덩이이고, 스냅샷에는 인사말을 벗겨 담는다.
     assert.equal(snapshots[0].intro, "최신 hook\n\n최신 lead");
     assert.deepEqual(
       { title: snapshots[0].titleArchetype, intro: snapshots[0].introArchetype },
@@ -4431,7 +4906,7 @@ function testRecentTitleIntroSnapshots() {
     assert.deepEqual(
       loadRecentDraftTitleIntroSnapshots(conn, 1).map((snapshot) => snapshot.title),
       ["최신 제목"],
-      "malformed newest row is skipped and the next valid snapshot fills the limit"
+      "empty-body newest row is skipped and the next valid snapshot fills the limit"
     );
   } finally {
     conn.close();
@@ -4448,12 +4923,16 @@ function testContentStudioGenerationPrompt() {
     })),
   });
   const prompt = buildContentStudioCandidatePrompt(context);
-  assert.match(prompt, /assigned title archetype: 경험고백형/);
-  assert.match(prompt, /assigned intro archetype: 구체적장면/);
-  assert.match(prompt, /id: 일주일기록/);
-  assert.match(prompt, /outcome: mixed/);
-  assert.match(prompt, /signals: 기록, 며칠/);
-  assert.match(prompt, /detailAxes: 가입 시점, 우대 조건, 이자 지급일, 한도 구간/);
+  assert.match(prompt, /assigned title archetype: 질문형/);
+  assert.match(prompt, /assigned intro archetype: 사건제시/);
+  // 서술 각도 블록. 이전 버전은 경험 프로필의 필드(`outcome`·`detailAxes`)를 찍었는데,
+  // 그 축은 "무엇을 겪었나"였고 지금은 "무엇을 근거로 무엇을 설명하나"다.
+  assert.match(prompt, /id: 제도비교/);
+  assert.match(prompt, /태도: 대조/);
+  assert.match(prompt, /표지: 대상, 요건, 차이/);
+  assert.match(prompt, /근거 축: 제도 이름, 시행 시점, 적용 대상, 한도·요건/);
+  assert.match(prompt, /도입 방향: 비교할 두 제도를/);
+  assert.match(prompt, /쓰지 않을 표현: 무조건 이쪽이 유리하다, 따질 필요가 없다/);
   assert.match(prompt, /formula=/);
   assert.match(prompt, /introStart=최근 도입 1/);
   assert.doesNotMatch(prompt, /최근 제목 13/);
@@ -4461,7 +4940,13 @@ function testContentStudioGenerationPrompt() {
   assert.match(prompt, /3~5개/);
   assert.match(prompt, /<candidates version="1">/);
   assert.match(prompt, /<hook>한 줄 hook<\/hook><lead>첫 문장\./);
-  assert.match(prompt, /lead는 정확히 4~6개의 문장을 각각 별도의 줄로 씁니다/);
+  // 줄 수는 `LEAD_LINE_MIN`/`MAX`에서 보간된다. 이전에는 프롬프트가 "정확히 4~6개"라고
+  // 말하고 채점기는 4~7을 봐서, 프롬프트를 지킨 후보가 감점되는 자리가 있었다.
+  assert.match(prompt, /lead는 3~5개의 문장을 각각 별도의 줄로 씁니다/);
+  // 1인칭 금지와 평어체 지시가 프롬프트에 실제로 실려 있어야 한다 — 이번 리셋의 핵심이고,
+  // 빠지면 채점기만 막고 생성기는 계속 1인칭을 만들어 후보가 전부 탈락한다.
+  assert.match(prompt, /1인칭 경험 서술을 쓰지 마세요/);
+  assert.match(prompt, /어미는 `~다\.`로 씁니다/);
 }
 
 async function testContentStudioGenerationAdapter() {
@@ -4967,13 +5452,21 @@ function testTopicIntentKeySets() {
   // 아무 패턴에도 안 걸리면 폴백.
   assert.equal(inferTopicIntent("파킹통장", null), "general");
 
-  // 경험 아키타입 호환 목록의 값은 전부 유효한 의도여야 한다(부분 맵이므로 키는 검사하지 않는다).
-  for (const [archetype, compatible] of Object.entries(EXPERIENCE_INTENT_COMPATIBILITY)) {
-    assert.ok(EXPERIENCE_PROFILES[archetype as keyof typeof EXPERIENCE_PROFILES], `없는 아키타입: ${archetype}`);
+  // 서술 각도 호환 목록의 값은 전부 유효한 의도여야 한다(부분 맵이므로 키 완전성은 요구하지
+  // 않는다 — 목록에 없는 각도는 `isNarrativeArchetypeCompatible()`이 모든 의도에 허용한다).
+  for (const [archetype, compatible] of Object.entries(NARRATIVE_INTENT_COMPATIBILITY)) {
+    assert.ok(NARRATIVE_PROFILES[archetype as keyof typeof NARRATIVE_PROFILES], `없는 아키타입: ${archetype}`);
     assert.ok(compatible && compatible.length > 0, `${archetype}의 호환 의도가 비었다`);
     for (const intent of compatible!) {
       assert.ok(intents.includes(intent), `${archetype}가 없는 의도를 참조한다: ${intent}`);
     }
+  }
+  // **모든 의도에 최소 한 각도가 붙어 있어야 한다.** 하나라도 비면
+  // `resolveNarrativePlan()`의 `compatible`이 빈 배열이 되어 `pool[hash % 0]`이
+  // `undefined`를 돌려주고, 그 뒤 `NARRATIVE_PROFILES[undefined]`에서 터진다.
+  for (const intent of intents) {
+    const covering = Object.entries(NARRATIVE_INTENT_COMPATIBILITY).filter(([, list]) => list?.includes(intent));
+    assert.ok(covering.length > 0, `어떤 서술 각도도 ${intent} 의도를 받지 않는다 — resolveNarrativePlan이 던진다`);
   }
 
   // DB에서 온 무제약 문자열은 라벨 조회에서 원문으로 돌아온다(빈 배지보다 낫다).
@@ -4982,53 +5475,71 @@ function testTopicIntentKeySets() {
 }
 
 /**
- * `PHASE_HEADINGS` 완전성.
+ * `STAGE_FOCUS` 완전성.
  *
- * 키가 빠지면 크래시가 아니라 `${slot.phase}에서 확인한 핵심` 류 일반 문구로 폴백하고,
- * **그 이상한 소제목이 그대로 발행된다.** 반대로 쓰이지 않는 키는 구조 이름을 바꿨을 때
- * 남은 잔해라 함께 잡는다.
+ * 키가 빠지면 크래시가 아니라 `${stage} 단계의 핵심을 공식 자료 기준으로 정리한다.` 류
+ * 일반 문구로 폴백한다. 이전 골격에서는 그 폴백이 **소제목으로 발행**됐지만 지금은 소제목을
+ * 쓰지 않으므로(§3-1) 프롬프트에만 남는다 — 대신 그 단계의 지시가 통째로 비어 LLM이 아무
+ * 내용이나 채운다. 발행문에 안 보이는 만큼 더 조용하다.
+ *
+ * 반대로 쓰이지 않는 키는 골격 라벨을 바꿨을 때 남은 잔해라 함께 잡는다.
  */
 function testPhaseHeadingCoverage() {
-  // 조립부는 라벨을 "-"로 쪼개 앞 3조각만 쓴다(4번째는 마무리 섹션이라 조회되지 않는다).
-  const phases = new Set(STRUCTURE_NAMES.flatMap((label) => label.split("-").map((p) => p.trim()).slice(0, 3)));
-  const headingKeys = Object.keys(PHASE_HEADINGS);
+  // **모든 조각을 검사한다.** 이전 골격은 4번째를 "마무리" 섹션으로 따로 처리해서 앞
+  // 3조각만 조회됐지만, 지금 `assembleSectionStructure()`는 라벨 전체를 단계로 펼친다.
+  // 앞 3개만 보면 `파급`·`전망`·`한계`·`주의`처럼 **마지막 자리에만 오는 단계**가
+  // 검사에서 통째로 빠진다.
+  const stages = new Set(STRUCTURE_NAMES.flatMap((label) => label.split("-").map((token) => token.trim())));
   assert.deepEqual(
-    [...phases].filter((phase) => !PHASE_HEADINGS[phase]),
+    [...stages].filter((stage) => !STAGE_FOCUS[stage]),
     [],
-    "PHASE_HEADINGS에 없는 phase가 있다 — 일반 문구 소제목이 발행된다"
+    "STAGE_FOCUS에 없는 단계가 있다 — 그 단계의 지시가 일반 문구로 비어버린다"
   );
   assert.deepEqual(
-    headingKeys.filter((key) => !phases.has(key)),
+    Object.keys(STAGE_FOCUS).filter((key) => !stages.has(key)),
     [],
-    "STRUCTURE_NAMES가 쓰지 않는 PHASE_HEADINGS 키가 남아 있다"
+    "STRUCTURE_NAMES가 쓰지 않는 STAGE_FOCUS 키가 남아 있다"
   );
 
-  // 생성기는 실제로 문구를 만들어야 한다(빈 문자열이면 `## `만 남는다).
-  for (const [phase, make] of Object.entries(PHASE_HEADINGS)) {
-    const heading = make("파킹통장");
-    assert.ok(heading.trim().length > 0, `${phase}의 소제목이 비었다`);
-    assert.ok(!heading.includes("에서 확인한 핵심"), `${phase}가 폴백 문구를 그대로 쓴다`);
+  // 생성기는 실제로 문구를 만들어야 한다(빈 문자열이면 지시가 사라진다).
+  for (const [stage, make] of Object.entries(STAGE_FOCUS)) {
+    const focus = make("파킹통장");
+    assert.ok(focus.trim().length > 0, `${stage}의 지시문이 비었다`);
+    assert.ok(!focus.includes("단계의 핵심을"), `${stage}가 폴백 문구를 그대로 쓴다`);
+    // 1인칭 지시가 하나라도 남으면 그것만으로 초안이 지어낸 경험을 만든다(§4-1).
+    assert.doesNotMatch(focus, /직접 (?:해보|가입|신청)|제 (?:상황|경우)|저는/, `${stage}에 1인칭 지시가 남아 있다`);
   }
 
-  // 조립 결과에도 폴백 문구가 새지 않는다. 4번째 조각은 마무리 phase로만 기록된다.
+  // 조립 결과에도 폴백 문구가 새지 않고, 단계 수가 라벨과 일치한다.
   for (const structure of STRUCTURE_ARCHETYPES) {
     const plan = assembleSectionStructure({
       structure,
       subject: SAMPLE_CLUSTER,
       sourceKey: `${SAMPLE_KEYWORD}|${SAMPLE_CATEGORY}`,
-      experienceArchetype: SAMPLE_ARCHETYPES.experience,
-      experienceMoments: EXPERIENCE_PROFILES[SAMPLE_ARCHETYPES.experience].bodyMoments,
-      closingDirection: EXPERIENCE_PROFILES[SAMPLE_ARCHETYPES.experience].closingDirection,
-      imageRoles: ["context", "detail", "process", "comparison"],
+      narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
     });
+    assert.equal(plan.sections.length, structure.stageCount);
+    assert.deepEqual(
+      plan.sections.map((section) => section.stage),
+      structure.label.split("-").map((token) => token.trim())
+    );
     for (const section of plan.sections) {
       assert.ok(
-        !section.heading.includes("에서 확인한 핵심"),
-        `${structure.label}의 ${section.phase} 섹션이 폴백 소제목을 받았다: ${section.heading}`
+        !section.focus.includes("단계의 핵심을"),
+        `${structure.label}의 ${section.stage} 단계가 폴백 지시문을 받았다: ${section.focus}`
       );
+      assert.ok(section.paragraphCount > 0, `${structure.label}의 ${section.stage} 단계에 문단이 배정되지 않았다`);
     }
-    assert.equal(plan.sections.at(-1)?.heading, "마무리");
-    assert.equal(plan.sections.at(-1)?.phase, structure.label.split("-")[3]);
+    // 인용 예산은 **한 단계에만** 몰린다(§3-1: 벤치마크 20편 인용구 0건, 있어도 원문 한 곳).
+    assert.equal(
+      plan.sections.reduce((sum, section) => sum + section.quoteBudget, 0),
+      structure.quoteBudget,
+      `${structure.label}의 인용 예산 합이 골격 예산과 다르다`
+    );
+    assert.ok(
+      plan.sections.filter((section) => section.quoteBudget > 0).length <= 1,
+      `${structure.label}의 인용이 여러 단계로 흩어졌다`
+    );
   }
 }
 
@@ -5061,11 +5572,16 @@ function findJosaMismatches(text: string, words: readonly (string | undefined)[]
 /**
  * 조사 자동 선택.
  *
- * 폴백 문구와 소제목 생성기가 `${값}를`처럼 **조사를 고정 문자로** 붙이고 있었다. 값이
- * 상수라면 사람이 맞춰 쓸 수 있지만 여기 들어오는 값은 22개 경험 프로필의 `detailAxes`와
- * 주제 문자열이라 받침이 섞인다. 실측해 보니 31곳이 어긋났고 `실행 시점과 당시 조건를
- * 차례로 확인했어요.`가 실제 초안에 들어갔다. `PHASE_HEADINGS`는 **발행되는 H2**를
- * 만들므로 그대로 네이버에 올라간다.
+ * 폴백 문구가 `${값}를`처럼 **조사를 고정 문자로** 붙이고 있었다. 값이 상수라면 사람이
+ * 맞춰 쓸 수 있지만 여기 들어오는 값은 22개 서술 각도 프로필의 `sourceAxes`와 검색어라
+ * 받침이 섞인다. 실측해 보니 31곳이 어긋났고 `실행 시점과 당시 조건를 차례로 확인했어요.`가
+ * 실제 초안에 들어갔다.
+ *
+ * **검사 범위가 리셋으로 좁아졌다.** 이전에는 `PHASE_HEADINGS`가 발행되는 H2 문자열을
+ * 만들었으므로 조사 오류가 그대로 네이버에 올라갔다. 지금은 소제목을 쓰지 않고
+ * (`section-structure.ts:11-13`) 단계 지시문은 프롬프트에만 들어가므로, **발행문에 남는
+ * 경로는 폴백 제목·인트로뿐이다.** 그쪽은 `buildFallbackStudioCandidates()`가 만들어
+ * `drafts.title`·본문 도입으로 곧장 들어가므로 여전히 전수로 막는다.
  *
  * 컴파일도 테스트도 통과하고 문장만 어색해지는 실패라 사람 눈에 안 걸린다. 프로필을
  * 추가할 때마다 다시 깨지므로 전수 검사로 고정한다.
@@ -5086,70 +5602,73 @@ function testJosaSelection() {
   // 받침이 섞인 주제어. `ISA`처럼 한글이 아닌 것도 넣어 예외 경로를 태운다.
   const subjects = ["파킹통장", "기준금리", "코픽스", "청약", "서울 아파트", "ISA", "연말정산", "종부세"];
 
-  for (const [phase, make] of Object.entries(PHASE_HEADINGS)) {
+  // 단계 지시문은 프롬프트로만 나가지만, 조사가 어긋난 지시문은 LLM이 그 어색한 표현을
+  // 그대로 본문에 옮기는 경로가 있다(프롬프트 문구는 초안 어휘에 강하게 작용한다).
+  // 발행문 직결은 아니므로 실패 메시지에서 그 차이를 밝힌다.
+  for (const [stage, make] of Object.entries(STAGE_FOCUS)) {
     for (const subject of subjects) {
       assert.deepEqual(
         findJosaMismatches(make(subject), [subject]),
         [],
-        `PHASE_HEADINGS.${phase}("${subject}")의 조사가 어긋났다 — 이 문자열이 H2로 발행된다`
+        `STAGE_FOCUS.${stage}("${subject}")의 조사가 어긋났다 — 프롬프트로 나가는 문자열이다`
       );
     }
   }
 
-  // 조립 결과에도 새지 않는다. purpose는 프롬프트로 나가고 heading은 본문에 남는다.
-  const profile = EXPERIENCE_PROFILES[SAMPLE_ARCHETYPES.experience];
+  // 조립 결과에도 새지 않는다. `focus`는 프롬프트로 나가는 유일한 텍스트 필드다.
   for (const structure of STRUCTURE_ARCHETYPES) {
-    const phases = structure.label.split("-").map((token) => token.trim());
+    const stages = structure.label.split("-").map((token) => token.trim());
     for (const subject of subjects) {
       const plan = assembleSectionStructure({
         structure,
         subject,
         sourceKey: `${SAMPLE_KEYWORD}|${SAMPLE_CATEGORY}`,
-        experienceArchetype: SAMPLE_ARCHETYPES.experience,
-        experienceMoments: profile.bodyMoments,
-        closingDirection: profile.closingDirection,
-        imageRoles: ["context", "detail", "process", "comparison"],
+        narrativeArchetype: SAMPLE_ARCHETYPES.narrative,
       });
       for (const section of plan.sections) {
-        const words = [subject, ...phases];
-        assert.deepEqual(findJosaMismatches(section.heading, words), [], `${structure.label} heading: ${section.heading}`);
-        assert.deepEqual(findJosaMismatches(section.purpose, words), [], `${structure.label} purpose: ${section.purpose}`);
+        assert.deepEqual(
+          findJosaMismatches(section.focus, [subject, ...stages]),
+          [],
+          `${structure.label} focus: ${section.focus}`
+        );
       }
     }
   }
 
   // 22개 프로필 × 받침이 갈리는 검색어. 폴백 후보와 최종 선택 결과를 모두 본다 —
-  // 선택 결과가 실제로 초안 인트로가 되는 문자열이다.
+  // **선택 결과가 실제로 `drafts.title`과 초안 도입이 되는 문자열이다.**
   const pairs = [
-    ["파킹통장 후기", "파킹통장"],
+    ["파킹통장 금리", "파킹통장"],
     ["기준금리 전망", "기준금리"],
     ["청약 조건", "청약"],
     ["ISA 계좌 정리", "ISA"],
   ] as const;
-  for (const experienceProfile of Object.values(EXPERIENCE_PROFILES)) {
+  for (const narrativeProfile of Object.values(NARRATIVE_PROFILES)) {
     for (const [primaryQuery, entity] of pairs) {
       const context = contentStudioContext({
         primaryQuery,
         entity,
-        experienceProfile: {
-          id: experienceProfile.id,
-          outcomeTone: experienceProfile.outcomeTone,
-          signals: experienceProfile.signals,
-          detailAxes: experienceProfile.detailAxes,
+        narrativeArchetype: narrativeProfile.id,
+        narrativeProfile: {
+          id: narrativeProfile.id,
+          stance: narrativeProfile.stance,
+          signals: narrativeProfile.signals,
+          sourceAxes: narrativeProfile.sourceAxes,
+          introDirection: narrativeProfile.introDirection,
+          avoidPhrases: narrativeProfile.avoidPhrases,
         },
-        experienceDetailAxes: [],
       });
-      const words = [...experienceProfile.detailAxes, ...experienceProfile.signals, primaryQuery, entity];
+      const words = [...narrativeProfile.sourceAxes, ...narrativeProfile.signals, primaryQuery, entity];
       const built = buildFallbackStudioCandidates(context);
       for (const candidate of built.titles) {
-        assert.deepEqual(findJosaMismatches(candidate.text, words), [], `${experienceProfile.id} 제목: ${candidate.text}`);
+        assert.deepEqual(findJosaMismatches(candidate.text, words), [], `${narrativeProfile.id} 제목: ${candidate.text}`);
       }
       for (const candidate of built.intros) {
-        assert.deepEqual(findJosaMismatches(candidate.assembled, words), [], `${experienceProfile.id} 인트로: ${candidate.assembled}`);
+        assert.deepEqual(findJosaMismatches(candidate.assembled, words), [], `${narrativeProfile.id} 인트로: ${candidate.assembled}`);
       }
       const choices = createContentStudioSelection(null, context, "fallback", "josa sweep");
-      assert.deepEqual(findJosaMismatches(choices.selectedTitle, words), [], `${experienceProfile.id} 선택 제목`);
-      assert.deepEqual(findJosaMismatches(choices.selectedIntro, words), [], `${experienceProfile.id} 선택 인트로`);
+      assert.deepEqual(findJosaMismatches(choices.selectedTitle, words), [], `${narrativeProfile.id} 선택 제목`);
+      assert.deepEqual(findJosaMismatches(choices.selectedIntro, words), [], `${narrativeProfile.id} 선택 인트로`);
     }
   }
 }
@@ -5174,8 +5693,14 @@ async function testGreetingSingleSource() {
   assert.ok(DRAFT_SYSTEM_PROMPT.includes(GREETING), "프롬프트의 인사말이 brand.ts와 다르다");
 
   // 소비처 2 — 콘텐츠 스튜디오의 조립·제거가 왕복한다.
+  //
+  // **인사말이 맨 앞이다.** 이전 골격은 후킹 문장을 인사말 위에 올렸는데, 새 골격은
+  // 인사말 3줄로 시작한다(`DRAFT_SYSTEM_PROMPT` §4-1: "글 맨 앞입니다. 앞에 아무것도
+  // 붙이지 않습니다"). 순서가 기능에 하중을 준다 — `naver-worker`의
+  // `splitIntroAfterGreeting()`이 인사말 덩이 뒤를 대표 이미지 자리로 쓰므로, 앞에
+  // 한 줄이라도 끼면 이미지가 글 첫머리로 밀려 올라간다.
   const assembled = assembleCanonicalIntro("훅 문장입니다.", "리드1\n리드2");
-  assert.equal(assembled, `훅 문장입니다.\n\n${GREETING}\n\n리드1\n리드2`);
+  assert.equal(assembled, `${GREETING}\n\n훅 문장입니다.\n\n리드1\n리드2`);
   assert.equal(stripCanonicalGreeting(assembled), "훅 문장입니다.\n\n리드1\n리드2");
   assert.equal(extractBodyIntro(`${assembled}\n\n## 소제목\n본문입니다.`), assembled);
   // 후보에 인사말이 들어오면 거부한다(조립 단계에서 붙이므로 중복이 된다).
@@ -5196,10 +5721,15 @@ async function testGreetingSingleSource() {
 
   // 소비처 3 — 품질검사가 세 줄을 전부 도입부에서 걷어낸다. 한 줄이라도 남으면
   // "첫 5줄"에 인사말이 차지해 실제 도입부가 짧은 걸 못 잡는다.
+  //
+  // 픽스처에 소제목을 두지 않는다. 도입 경계가 H2에서 **빈 줄로 갈린 앞 네 덩이**로
+  // 바뀌었으므로(`content-quality.ts`의 `intro`) 소제목 뒤 문장까지 도입에 들어와
+  // 줄 수가 3이 되고, 인사말을 걷어내지 않아도 통과해 버린다 — 이 단정이 보려는 것을 가린다.
+  // 지금 픽스처는 인사말 3줄 + 내용 2줄이라, 걷어내지 않으면 5줄로 세어 good이 된다.
   const shortIntro = analyzeDraftQuality({
     title: SAMPLE_TITLE,
     keyword: SAMPLE_KEYWORD,
-    bodyMd: [...GREETING_LINES, "", "파킹통장 금리를 확인했습니다.", "조건을 비교했습니다.", "", "## 소제목", "본문입니다."].join("\n"),
+    bodyMd: [...GREETING_LINES, "", "파킹통장 금리를 확인했습니다.", "조건을 비교했습니다."].join("\n"),
   });
   assert.equal(shortIntro.checks.find((c) => c.label === "첫 5줄 후킹")?.status, "warn");
   assert.equal(shortIntro.checks.find((c) => c.label === "첫 5줄 후킹")?.message, "도입부가 짧음");
@@ -5405,6 +5935,91 @@ async function testNeighborNumbersComeFromSettings() {
   assert.match(pace, /intSetting\(/);
   assert.doesNotMatch(pace, /\?\?\s*\d+/);
 }
+
+/**
+ * 제목 길이 밴드가 두 채점기에서 같은지.
+ *
+ * `content-studio.ts`가 후보를 고를 때 쓰는 `TITLE_PREFERRED_MIN/MAX`와
+ * `content-quality.ts`가 초안을 채점할 때 쓰는 `TITLE_GOOD_MIN/MAX`는 **같은 값이어야
+ * 한다.** 어긋나면 스튜디오가 최고점으로 고른 제목이 품질 화면에서는 감점된 채 보이고,
+ * 사람이 그걸 고치면 스튜디오 쪽 점수가 떨어진다 — 어느 쪽도 이길 수 없는 상태가 된다.
+ *
+ * 상수를 import해서 비교할 수 없다. `content-studio.ts`가 `content-quality.ts`의
+ * `OVERCLAIM_RE`를 가져오므로 반대 방향 import는 순환이 된다(`content-quality.ts:61-67`이
+ * 그 이유로 값을 다시 적고 이 테스트를 지목한다). 그래서 **소스 텍스트에서 읽어** 비교한다.
+ */
+async function testTitleLengthBandsAgree() {
+  const source = stripComments(
+    await fs.readFile(path.join(process.cwd(), "src/lib/content-quality.ts"), "utf8")
+  );
+  const read = (name: string) => {
+    const matched = source.match(new RegExp(`const\\s+${name}\\s*=\\s*(\\d+)`));
+    assert.ok(matched, `content-quality.ts에 ${name}이 없다 — 이름이 바뀌었으면 이 테스트도 따라가야 한다`);
+    return Number(matched![1]);
+  };
+  assert.equal(read("TITLE_GOOD_MIN"), TITLE_PREFERRED_MIN, "제목 가점 하한이 스튜디오와 다르다");
+  assert.equal(read("TITLE_GOOD_MAX"), TITLE_PREFERRED_MAX, "제목 가점 상한이 스튜디오와 다르다");
+
+  // 넓은 밴드도 같이 본다. 스튜디오는 이 구간을 벗어난 후보를 **탈락**시키므로
+  // (`title length must be …`), 채점기의 부분 점수 구간이 더 좁으면 스튜디오가 통과시킨
+  // 제목이 채점기에서 최저점을 받는다.
+  const wide = source.match(/len\s*>=\s*(\d+)\s*&&\s*len\s*<=\s*(\d+)/g) ?? [];
+  assert.ok(
+    wide.some((clause) => clause.includes(`>= ${TITLE_HARD_MIN}`) && clause.includes(`<= ${TITLE_HARD_MAX}`)),
+    `content-quality.ts의 넓은 제목 밴드가 ${TITLE_HARD_MIN}~${TITLE_HARD_MAX}와 다르다: ${wide.join(" / ")}`
+  );
+
+  // 밴드 자체가 뒤집혀 있지 않은지(가점 구간이 탈락 구간 밖으로 나가면 도달 불가능해진다).
+  assert.ok(TITLE_PREFERRED_MIN < TITLE_PREFERRED_MAX);
+  assert.ok(TITLE_HARD_MIN <= TITLE_PREFERRED_MIN && TITLE_PREFERRED_MAX <= TITLE_HARD_MAX);
+}
+
+/**
+ * 픽스처 아키타입이 실제 배열의 멤버인지.
+ *
+ * `SAMPLE_ARCHETYPES`의 네 값은 DB에 그대로 들어가 조회하는 쪽이 프로필을 찾는 키가 된다.
+ * **컴파일로는 잡히지 않는다** — `topic_blueprints`의 해당 컬럼이 무제약 TEXT라 아무
+ * 문자열이나 저장되고, 조회부는 `undefined`를 만나 조용히 폴백한다. 실제로 리셋 이후
+ * 네 값 전부(`첫시도`·`질문해결형`·`구체적장면`·`구조-질문-기준-비교-선택`)가 사라진
+ * 이름이었는데 테스트는 초록이었다.
+ */
+function testSampleArchetypeMembership() {
+  assert.ok(
+    (NARRATIVE_ARCHETYPES as readonly string[]).includes(SAMPLE_ARCHETYPES.narrative),
+    `SAMPLE_ARCHETYPES.narrative가 NARRATIVE_ARCHETYPES에 없다: ${SAMPLE_ARCHETYPES.narrative}`
+  );
+  assert.ok(
+    (TITLE_ARCHETYPES as readonly string[]).includes(SAMPLE_ARCHETYPES.title),
+    `SAMPLE_ARCHETYPES.title이 TITLE_ARCHETYPES에 없다: ${SAMPLE_ARCHETYPES.title}`
+  );
+  assert.ok(
+    (INTRO_ARCHETYPES as readonly string[]).includes(SAMPLE_ARCHETYPES.intro),
+    `SAMPLE_ARCHETYPES.intro가 INTRO_ARCHETYPES에 없다: ${SAMPLE_ARCHETYPES.intro}`
+  );
+  assert.ok(
+    STRUCTURE_NAMES.includes(SAMPLE_STRUCTURE_LABEL),
+    `SAMPLE_ARCHETYPES.structure가 STRUCTURE_NAMES에 없다: ${SAMPLE_STRUCTURE_LABEL}`
+  );
+
+  // 골격 이름은 `STRUCTURE_ARCHETYPES`에서도 찾을 수 있어야 한다 — 초안 라우트 테스트가
+  // 라벨로 골격을 집어 오므로(`find((c) => c.label === …)`) 여기가 어긋나면 그쪽이
+  // `undefined`를 받아 다른 실패로 나타난다.
+  assert.ok(
+    STRUCTURE_ARCHETYPES.some((structure) => structure.label === SAMPLE_STRUCTURE_LABEL),
+    "SAMPLE_ARCHETYPES.structure에 해당하는 StructureArchetype이 없다"
+  );
+
+  // 서술 각도와 의도의 호환도 함께 본다. 짝이 깨지면 `resolveNarrativePlan()`이 다른
+  // 각도로 갈아치워서, 픽스처 본문의 어휘와 프로필이 어긋난 채 채점된다.
+  assert.ok(
+    isNarrativeArchetypeCompatible(SAMPLE_ARCHETYPES.narrative, SAMPLE_INTENT),
+    `${SAMPLE_ARCHETYPES.narrative}가 SAMPLE_INTENT(${SAMPLE_INTENT})와 호환되지 않는다`
+  );
+}
+
+// 골격 라벨은 여러 번 쓰이므로 한 번만 좁힌다(`STRUCTURE_NAMES`가 `readonly string[]`이라
+// as const 튜플 타입과 직접 비교되지 않는다).
+const SAMPLE_STRUCTURE_LABEL: string = SAMPLE_ARCHETYPES.structure;
 
 /** 난이도 배지는 이모지가 아니라 텍스트다(이모지를 아이콘으로 쓰지 않는다 — lucide만). */
 function testDifficultyLabelsWithoutEmoji() {

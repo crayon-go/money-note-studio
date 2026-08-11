@@ -1,16 +1,16 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { analyzeDraftQuality } from "@/lib/content-quality";
-import { buildExperienceMetadata, getExperienceProfile, type ExperienceMetadata } from "@/lib/experience-archetypes";
+import { buildNarrativeMetadata, getNarrativeProfile, type NarrativeMetadata } from "@/lib/narrative-archetypes";
 import type { TopicBlueprintShadow } from "@/lib/topic-universe";
 import { loadTopicBlueprint } from "@/lib/topic-universe-store";
 
-function metadataForBlueprint(blueprint: TopicBlueprintShadow | null): ExperienceMetadata | null {
+function metadataForBlueprint(blueprint: TopicBlueprintShadow | null): NarrativeMetadata | null {
   if (!blueprint) return null;
-  const profile = getExperienceProfile(blueprint.experienceArchetype);
+  const profile = getNarrativeProfile(blueprint.narrativeArchetype);
   if (!profile) return null;
-  return buildExperienceMetadata(
-    { archetype: profile.id, profile, outcomeTone: profile.outcomeTone },
+  return buildNarrativeMetadata(
+    { archetype: profile.id, profile, stance: profile.stance },
     blueprint.structureArchetype
   );
 }
@@ -29,8 +29,8 @@ export async function GET(
     )
     .get(Number(id)) as ({ topic_id: number } & Record<string, unknown>) | undefined;
   if (!draft) return NextResponse.json({ error: "not found" }, { status: 404 });
-  const experienceMetadata = metadataForBlueprint(loadTopicBlueprint(conn, draft.topic_id));
-  return NextResponse.json({ ...draft, experience_metadata: experienceMetadata });
+  const narrativeMetadata = metadataForBlueprint(loadTopicBlueprint(conn, draft.topic_id));
+  return NextResponse.json({ ...draft, narrative_metadata: narrativeMetadata });
 }
 
 export async function PATCH(
@@ -60,8 +60,8 @@ export async function PATCH(
     | undefined;
   if (!current) return NextResponse.json({ error: "not found" }, { status: 404 });
   const blueprint = current ? loadTopicBlueprint(conn, current.topic_id) : null;
-  const experienceMetadata = metadataForBlueprint(blueprint);
-  if (fields.length === 0) return NextResponse.json({ ok: true, experience_metadata: experienceMetadata });
+  const narrativeMetadata = metadataForBlueprint(blueprint);
+  if (fields.length === 0) return NextResponse.json({ ok: true, narrative_metadata: narrativeMetadata });
   if (current && (current.topic_status === "scheduled" || current.topic_status === "published")) {
     return NextResponse.json(
       { error: "예약 또는 발행 상태의 초안은 수정할 수 없습니다. 예약을 검토 완료 상태로 되돌린 뒤 수정해주세요." },
@@ -95,5 +95,5 @@ export async function PATCH(
       conn.prepare("UPDATE topics SET status = 'review' WHERE id = ? AND status = 'review_done'").run(current.topic_id);
     }
   })();
-  return NextResponse.json({ ok: true, ...qualityPayload, experience_metadata: experienceMetadata });
+  return NextResponse.json({ ok: true, ...qualityPayload, narrative_metadata: narrativeMetadata });
 }

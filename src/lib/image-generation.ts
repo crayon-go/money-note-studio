@@ -18,7 +18,7 @@ import {
   type Job,
 } from "./job-registry";
 import { loadSceneRoleResolver, type SceneRoleResolver } from "./image-scene-roles";
-import { extractBodyHeadings, splitBodyByHeadings } from "./markdown";
+import { splitBodyForImages } from "./markdown";
 import { logOperation } from "./operation-log";
 import { generateImagesStreaming, type ImageContext, type ImageSection } from "./thumbnails";
 
@@ -166,19 +166,18 @@ function targetSections(
   bodyMd: string,
   resolveSceneRole?: SceneRoleResolver
 ): ImageSection[] {
-  const blocks = splitBodyByHeadings(bodyMd ?? "");
-  const summaryByIndex = new Map<number, string>();
-  for (const block of blocks) {
-    if (block.sectionIndex >= 0) summaryByIndex.set(block.sectionIndex, summarizeMarkdownForImage(block.md, 320));
-  }
-  const headings = extractBodyHeadings(bodyMd ?? "").filter((heading) => !heading.isClosing);
+  const segments = splitBodyForImages(bodyMd ?? "").filter(
+    (segment) => !segment.isClosing && segment.sectionIndex >= 0
+  );
   return [
     { sectionIndex: -1, heading: "" },
-    ...headings.map((heading) => ({
-      sectionIndex: heading.sectionIndex,
-      heading: heading.heading,
-      sectionSummary: summaryByIndex.get(heading.sectionIndex),
-      sceneRole: resolveSceneRole?.(heading.sectionIndex, heading.heading),
+    ...segments.map((segment) => ({
+      sectionIndex: segment.sectionIndex,
+      // 예전에는 소제목 문자열이 들어갔다. 소제목이 없어진 뒤로는 그 조각의 첫 문장을 쓴다 —
+      // 이미지 프롬프트가 "이 부분이 무슨 이야기인지"를 알아야 장면이 본문과 붙는다.
+      heading: segment.label,
+      sectionSummary: summarizeMarkdownForImage(segment.md, 320),
+      sceneRole: resolveSceneRole?.(segment.sectionIndex, segment.label),
     })),
   ];
 }

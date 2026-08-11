@@ -21,13 +21,13 @@ import {
 import { normalizeGeneratedMarkdown } from "./markdown";
 import { logOperation } from "./operation-log";
 import { normalizeNaverTags } from "./tags";
-import { buildExperiencePrompt, getExperienceProfile, resolveExperiencePlan } from "./experience-archetypes";
+import { buildNarrativePrompt, getNarrativeProfile, resolveNarrativePlan } from "./narrative-archetypes";
 import { assembleSectionStructure, buildSectionStructurePrompt } from "./section-structure";
 import { inferTopicIntent } from "./topic-strategy";
 import { buildTopicBlueprint, type TopicBlueprintShadow } from "./topic-universe";
 import {
   insertTopicBlueprint,
-  loadRecentDraftExperienceArchetypes,
+  loadRecentDraftNarrativeArchetypes,
   loadRecentDraftTitleIntroSnapshots,
   loadTopicBlueprint,
 } from "./topic-universe-store";
@@ -121,7 +121,7 @@ export function cancelDraftGeneration(topicId: number): boolean {
 
 async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["status"]): Promise<void> {
   const conn = db();
-  const recentArchetypes = loadRecentDraftExperienceArchetypes(conn, 30, topic.id);
+  const recentArchetypes = loadRecentDraftNarrativeArchetypes(conn, 30, topic.id);
   const currentPrimaryQuery = topic.keyword?.trim() || topic.title.trim();
   const sectionSourceKey = JSON.stringify([
     topic.title.trim(), topic.keyword?.trim() ?? "", topic.category, topic.topic_intent ?? "",
@@ -145,28 +145,25 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       recentArchetypes,
     });
   }
-  const experiencePlan = resolveExperiencePlan({
-    requestedArchetype: blueprint.experienceArchetype,
+  const narrativePlan = resolveNarrativePlan({
+    requestedArchetype: blueprint.narrativeArchetype,
     title: topic.title,
     keyword: topic.keyword,
     recentArchetypes,
     intent: blueprint.intent,
   });
-  if (experiencePlan.archetype !== blueprint.experienceArchetype) {
-    blueprint = { ...blueprint, experienceArchetype: experiencePlan.archetype };
+  if (narrativePlan.archetype !== blueprint.narrativeArchetype) {
+    blueprint = { ...blueprint, narrativeArchetype: narrativePlan.archetype };
   }
   if (
-    blueprint.structureArchetype.sectionPlan?.experienceArchetype !== experiencePlan.archetype ||
+    blueprint.structureArchetype.sectionPlan?.narrativeArchetype !== narrativePlan.archetype ||
     blueprint.structureArchetype.sectionPlan.sourceKey !== sectionSourceKey
   ) {
     const sectionPlan = assembleSectionStructure({
       structure: blueprint.structureArchetype,
       subject: currentPrimaryQuery || blueprint.entity.canonicalName,
       sourceKey: sectionSourceKey,
-      experienceArchetype: experiencePlan.archetype,
-      experienceMoments: experiencePlan.profile.bodyMoments,
-      closingDirection: experiencePlan.profile.closingDirection,
-      imageRoles: blueprint.visualPlan.sceneRolePool.map((scene) => scene.role),
+      narrativeArchetype: narrativePlan.archetype,
     });
     blueprint = {
       ...blueprint,
@@ -174,11 +171,11 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     };
   }
   insertTopicBlueprint(conn, topic.id, blueprint);
-  const experiencePrompt = buildExperiencePrompt(experiencePlan, {
-    h2Count: blueprint.structureArchetype.h2Count,
-    quoteCount: blueprint.structureArchetype.quoteCount,
+  const narrativePrompt = buildNarrativePrompt(narrativePlan, {
+    targetChars: blueprint.structureArchetype.targetChars,
+    totalImages: blueprint.visualPlan.expectedTotalImages,
   });
-  const experienceProfile = getExperienceProfile(experiencePlan.archetype);
+  const narrativeProfile = getNarrativeProfile(narrativePlan.archetype);
   const abortController = new AbortController();
   job.meta.abort = abortController;
 
@@ -190,19 +187,15 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       angle: blueprint.angle,
       assignedTitleArchetype: blueprint.titleArchetype,
       assignedIntroArchetype: blueprint.introArchetype,
-      experienceProfile: experienceProfile ? {
-        id: experienceProfile.id,
-        outcomeTone: experienceProfile.outcomeTone,
-        signals: experienceProfile.signals,
-        detailAxes: experienceProfile.detailAxes,
-        introDirection: experienceProfile.introDirection,
-        avoidPhrases: experienceProfile.avoidPhrases,
+      narrativeProfile: narrativeProfile ? {
+        id: narrativeProfile.id,
+        stance: narrativeProfile.stance,
+        signals: narrativeProfile.signals,
+        sourceAxes: narrativeProfile.sourceAxes,
+        introDirection: narrativeProfile.introDirection,
+        avoidPhrases: narrativeProfile.avoidPhrases,
       } : undefined,
-      experienceArchetype: experiencePlan.archetype,
-      experienceId: experienceProfile?.id,
-      experienceOutcome: experiencePlan.outcomeTone,
-      experienceOutcomeTone: experienceProfile?.outcomeTone,
-      experienceDetailAxes: experienceProfile?.detailAxes,
+      narrativeArchetype: narrativePlan.archetype,
       recentSnapshots: loadRecentDraftTitleIntroSnapshots(conn, 30, topic.id),
     };
     let studioSelection: ContentStudioSelection | null = null;
@@ -216,7 +209,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       studioSelection = null;
     }
 
-    const userPrompt = buildDraftUserPrompt(topic, blueprint, experiencePrompt, recentArchetypes, studioSelection);
+    const userPrompt = buildDraftUserPrompt(topic, blueprint, narrativePrompt, recentArchetypes, studioSelection);
     // Opus 5는 thinking이 기본 on이고 max_tokens는 thinking+본문 합계 상한이다.
     // 본문 JSON만 2만 토큰 가까이 쓰므로 thinking 몫을 더 얹어야 잘리지 않는다
     // (잘리면 아래에서 에러로 폐기 → 초안 1편이 통째로 버려진다).
@@ -291,7 +284,12 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
           JSON.stringify(quality.titleCandidates),
           studioSelection ? JSON.stringify(studioSelection) : null
         );
-      conn.prepare("UPDATE topics SET status = 'thumbnailing' WHERE id = ?").run(topic.id);
+      // 주제 제목을 확정 제목으로 맞춘다. **여기가 없으면 대시보드 카드(`topics.title`)와
+      // 편집·발행 화면(`drafts.title`)이 서로 다른 제목을 보여준다** — 스튜디오가 고른 제목이
+      // 초안에만 들어가고 주제 행은 추천 당시의 가제로 남기 때문이다. 실제로 카드는
+      // '8월 금통위 기준금리 동결 관건은 무엇인가', 초안은 '금통위 기준금리, 기대와 실제 차이'로
+      // 갈렸다. 발행되는 것은 `drafts.title`이므로 그쪽을 정본으로 삼아 주제를 따라가게 한다.
+      conn.prepare("UPDATE topics SET status = 'thumbnailing', title = ? WHERE id = ?").run(finalTitle, topic.id);
       return { draftId: Number(result.lastInsertRowid), oldDraftIds: oldDrafts.map((draft) => draft.id) };
     });
     const { draftId, oldDraftIds } = replaceDrafts.immediate();
@@ -310,7 +308,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
         outputTokens: message.usage.output_tokens,
         cacheReadTokens: message.usage.cache_read_input_tokens,
         cacheCreateTokens: message.usage.cache_creation_input_tokens,
-        experienceArchetype: experiencePlan.archetype,
+        narrativeArchetype: narrativePlan.archetype,
         structureId: blueprint.structureArchetype.id,
         studioModel: studioSelection?.model ?? null,
         studioFallback: studioSelection?.fallback ?? null,
@@ -353,7 +351,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
 export function buildDraftUserPrompt(
   topic: TopicRow,
   blueprint: TopicBlueprintShadow,
-  experiencePrompt: string,
+  narrativePrompt: string,
   recentArchetypes: readonly string[],
   studioSelection?: ContentStudioSelection | null
 ): string {
@@ -380,13 +378,16 @@ export function buildDraftUserPrompt(
     `상황: ${situation}`,
     `계절·시기: ${season}`,
     `구조 유형: ${structure.label} (${structure.id})`,
-    `정확한 구조 수량: H2 ${structure.h2Count}개, :::quote ${structure.quoteCount}개, 마지막 H2 직전 체크리스트, 마지막 H2 마무리. 발행 단계에서 비마무리 H2마다 이미지 ${structure.h2Count - 1}개가 자동 배치되므로 본문에는 이미지 문법이나 설명을 쓰지 않는다.`,
+    // 구조 계약이 **소제목 수에서 분량·문단 수로 바뀌었다.** 이전 문구는 "H2 4개,
+    // :::quote 3개, 마지막 H2 직전 체크리스트"를 요구했고 그게 벤치마크와 정반대였다
+    // (docs/benchmark-finance-blog.md §3-1: 20편 중 소제목 0 · 인용구 0 · 체크리스트 0).
+    `정확한 구조 수량: 본문 공백 제외 ${structure.targetChars.toLocaleString()}자 내외, 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 ${structure.quoteBudget}회. 발행 단계에서 이미지 ${blueprint.visualPlan.expectedTotalImages}장이 분량에 맞춰 자동 배치되므로 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다.`,
     "Blueprint 구조 계약은 아래 일반 카테고리 가이드보다 우선합니다.",
     ...(structure.sectionPlan ? ["", buildSectionStructurePrompt(structure.sectionPlan)] : []),
     "",
-    experiencePrompt,
+    narrativePrompt,
     "",
-    "[최근 실제 초안 경험 유형]",
+    "[최근 실제 초안 서술 각도]",
     recentArchetypes.length > 0 ? recentArchetypes.join(", ") : "최근 이력 없음",
   ];
   if (studioSelection) {
@@ -399,13 +400,15 @@ export function buildDraftUserPrompt(
       "정확한 조립 도입:",
       studioSelection.selectedIntro,
       "<title>에는 위 정확한 제목을 글자 하나도 바꾸지 말고 출력하세요.",
-      "<body>는 위 정확한 조립 도입으로 시작하고, 도입을 다시 쓰거나 덧붙이지 마세요. 첫 H2부터 이어지는 본문만 작성하세요."
+      // 이전 문구는 "첫 H2부터 이어지는 본문만 작성하세요"였다. 소제목을 쓰지 않는 골격에서는
+      // 모델이 그 지시를 지키려고 없는 H2를 만들어 낸다. 도입 다음 문단부터로 바꿨다.
+      "<body>는 위 정확한 조립 도입으로 시작하고, 도입을 다시 쓰거나 덧붙이지 마세요. 도입 다음 문단부터 이어지는 본문만 작성하세요."
     );
   }
   if (guide) lines.push("", guide);
   lines.push(
     "",
-    "시스템 프롬프트의 모든 규칙을 지키되, Blueprint와 경험 구성 필수 계약을 일반 카테고리 가이드보다 우선 적용하고, 지정된 XML 태그(<title>/<meta>/<tags>/<body>) 형식으로만 응답하세요."
+    "시스템 프롬프트의 모든 규칙을 지키되, Blueprint와 서술 각도 필수 계약을 일반 카테고리 가이드보다 우선 적용하고, 지정된 XML 태그(<title>/<meta>/<tags>/<body>) 형식으로만 응답하세요."
   );
   return lines.join("\n");
 }

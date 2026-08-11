@@ -1,6 +1,11 @@
 import { GREETING_FIRST_LINE, GREETING_LAST_LINE, GREETING_MIDDLE_LINE } from "./brand";
 import { inferTopicIntent } from "./topic-strategy";
-import { getExperienceProfile, inspectExperienceComposition } from "./experience-archetypes";
+import {
+  FABRICATED_EXPERIENCE_RE,
+  getNarrativeProfile,
+  inspectNarrativeComposition,
+  IMAGE_POINTING_RE,
+} from "./narrative-archetypes";
 import type { TopicBlueprintShadow } from "./topic-universe";
 
 export interface TitleCandidate {
@@ -53,10 +58,18 @@ function cleanTitle(s: string): string {
   return s.replace(/[·]/g, " ").replace(/\s+/g, " ").trim();
 }
 
+// 제목 길이 가점 구간. **`content-studio.ts`의 `TITLE_PREFERRED_MIN/MAX`와 같은 값이어야
+// 한다** — 스튜디오가 25~32자로 고른 제목이 여기서 감점되면 두 채점기가 서로 다른 제목을
+// 요구하게 된다. 상수를 import하지 않는 이유는 `content-studio.ts`가 이 파일의
+// `OVERCLAIM_RE`를 import하고 있어서 순환 import가 되기 때문이다. 대신 `scripts/test.ts`가
+// 두 값의 일치를 단정한다.
+const TITLE_GOOD_MIN = 25;
+const TITLE_GOOD_MAX = 32;
+
 function titleLengthScore(title: string): number {
   const len = title.replace(/\s/g, "").length;
-  if (len >= 18 && len <= 32) return 28;
-  if (len >= 14 && len <= 38) return 20;
+  if (len >= TITLE_GOOD_MIN && len <= TITLE_GOOD_MAX) return 28;
+  if (len >= 16 && len <= 42) return 20;
   return 10;
 }
 
@@ -100,21 +113,26 @@ export function buildTitleCandidates(input: {
   const keyword = input.keyword?.trim() || cleanTitle(input.title).split(" ").slice(0, 2).join(" ");
   const intent = inferTopicIntent(input.title, input.keyword);
   const base = keyword.replace(/\s+/g, " ").trim();
-  const methodTitle = /(법|방법|요령|절차)$/.test(base)
-    ? `${base}, 놓치기 쉬운 체크포인트`
-    : `${base} 신청방법, 서류부터 순서까지`;
   // 템플릿에 특정 상품 권유나 수익 단정이 섞이면 OVERCLAIM_RE에 걸려 점수가 깎인다.
   // 후보 문구는 "확인·비교·정리" 방향으로만 만든다.
+  //
+  // 문구 축은 벤치마크 240편 제목 실측을 따른다(docs/benchmark-finance-blog.md §4-5):
+  // 물음표 32.1% · 숫자 25.8% · `이유/속사정` 18.3% · 후속 `A/S` 8.3%.
+  // **`총정리`·`알아보기`·`추천`은 240편에서 0.0%다** — 이전 버전이 무조건 끼워 넣던
+  // `${base} 총정리, 처음이면 여기부터`를 지웠다. 그 문구는 스튜디오 프롬프트가 명시적으로
+  // 금지한 어휘라, 채점기가 금지어 제목을 후보로 올려 두 곳이 어긋나 있었다.
   const candidates = unique([
     cleanTitle(input.title),
-    intent === "benefit" ? `${base} 조건과 금리, 신청 전 확인할 점` : "",
-    intent === "cause" ? `${base}, 왜 이렇게 움직였을까` : "",
-    intent === "how_to" ? methodTitle : "",
-    intent === "eligibility" ? `${base} 자격 조건, 나는 해당될까` : "",
-    intent === "risk" ? `${base}에서 놓치기 쉬운 주의점 정리` : "",
-    intent === "outlook" ? `${base} 전망, 지금 확인할 지표는` : "",
-    intent === "comparison" ? `${base} 비교, 내 조건에서는 어느 쪽일까` : "",
-    `${base} 총정리, 처음이면 여기부터`,
+    intent === "benefit" ? `${base}, 조건과 금리는 어디까지 확정됐나` : "",
+    intent === "cause" ? `${base}, 무엇이 이 방향을 만들었나` : "",
+    intent === "how_to" ? `${base}, 순서와 기한부터 정리하면` : "",
+    intent === "eligibility" ? `${base}, 적용 대상과 제외 대상의 경계` : "",
+    intent === "risk" ? `${base}, 놓치면 되돌릴 수 없는 지점` : "",
+    intent === "outlook" ? `${base}, 지금 확인할 지표는 무엇인가` : "",
+    intent === "comparison" ? `${base}, 같은 기준으로 놓고 보면` : "",
+    intent === "impact" ? `${base}, 가계에 닿는 경로는 어디까지` : "",
+    intent === "seasonal" ? `${base}, 확정 일정과 남은 기한` : "",
+    `${base}, 관건은 무엇인가`,
     input.topicTitle ? cleanTitle(input.topicTitle) : "",
   ].filter(Boolean).map(cleanTitle));
 
@@ -182,22 +200,20 @@ function firstContentLines(md: string, limit: number): string[] {
 function recommendationFor(check: QualityCheck): string | null {
   if (check.status === "good") return null;
   switch (check.label) {
-    case "소제목 구조":
-      return "소제목을 4~7개로 조정해 모바일에서 훑어보기 쉽게 만드세요.";
-    case "H2 청사진":
-      return "확정된 H2 제목·순서와 섹션별 인용구 수를 구조 계획에 맞추세요.";
-    case "시각적 호흡":
-      return "본문 중간의 :::quote 인용구를 계약 수량(기본 3~5개)에 맞추세요.";
-    case "경험 구성":
-      return "선택된 경험 유형에 맞게 도입 계기, 본문 경험 장면 2개, 마무리 판단을 연결하세요.";
-    case "체크리스트 계약":
-      return "마지막 H2 바로 앞 섹션에 3개 이상의 목록형 체크리스트를 넣으세요.";
-    case "마무리 계약":
-      return "마지막 H2 제목에 '마무리'를 넣고 경험에서 얻은 판단으로 끝내세요.";
+    case "소제목 절제":
+      return "소제목을 지우고 문단 흐름으로만 화제를 넘기세요. 꼭 필요하면 최대 2개까지입니다.";
+    case "인용 절제":
+      return "발표문·법 조항 원문이 아닌 :::quote 인용구를 본문 문단으로 풀어 쓰세요.";
+    case "서술 각도":
+      return "1인칭 경험 서술과 이미지를 가리키는 표현을 지우고, 근거 축을 자료 이름·기관·시점과 함께 밝히세요.";
+    case "한줄 코멘트":
+      return "마지막에 \"한줄 코멘트.\"으로 시작하는 한 문장을 하나만 두고 판단을 거기에만 담으세요.";
+    case "면책 문구":
+      return "금리·조건은 조회 시점을, 세금·법령은 시행 시점과 개정 가능성을 밝히세요.";
     case "마크다운 블록":
       return ":::quote/tip/warn/info 블록의 열기와 닫기를 맞추고 중첩하지 마세요.";
     case "본문 분량":
-      return "본문은 공백 제외 1,200~2,200자 안에서 핵심만 유지하세요.";
+      return "본문은 공백 제외 2,400~3,200자 안에서 근거를 붙여 채우세요.";
     case "첫 5줄 후킹":
       return "첫 5줄 안에 검색 키워드, 독자 상황, 이 글에서 얻을 답을 넣으세요.";
     case "근거/안전":
@@ -217,7 +233,7 @@ export function analyzeDraftQuality(input: {
   topicTitle?: string | null;
   bodyMd: string;
   metaDescription?: string | null;
-  blueprint?: Pick<TopicBlueprintShadow, "experienceArchetype" | "structureArchetype"> | null;
+  blueprint?: Pick<TopicBlueprintShadow, "narrativeArchetype" | "structureArchetype"> | null;
 }): DraftQualityReport {
   const body = input.bodyMd ?? "";
   const bodyNoSpace = body.replace(/\s+/g, "");
@@ -226,45 +242,25 @@ export function analyzeDraftQuality(input: {
   const checks: QualityCheck[] = [];
   const markdownContract = inspectMarkdownContract(body);
 
+  // 소제목은 **기본적으로 쓰지 않는다**(docs/benchmark-finance-blog.md §3-1: 벤치마크
+  // 20편의 소제목 0건). 프롬프트가 3,000자 초과 + 확실히 다른 두 덩어리일 때만 최대 2개를
+  // 허용하므로 채점도 0~2를 정상으로 본다. 이전 버전은 4~7개를 요구했다 — 프롬프트를
+  // 정확히 따른 초안이 그 때문에 bad를 받았다.
   const h2Count = markdownContract.h2.length;
-  const expectedH2 = input.blueprint?.structureArchetype.h2Count;
-  const h2Difference = expectedH2 == null ? null : Math.abs(h2Count - expectedH2);
   checks.push({
-    label: "소제목 구조",
-    status: h2Difference == null
-      ? h2Count >= 4 && h2Count <= 7 ? "good" : h2Count === 3 || h2Count === 8 ? "warn" : "bad"
-      : h2Difference === 0 ? "good" : "bad",
-    message: expectedH2 == null ? `소제목 ${h2Count}개` : `소제목 ${h2Count}개 / 계약 ${expectedH2}개`,
+    label: "소제목 절제",
+    status: h2Count === 0 ? "good" : h2Count <= 2 ? "warn" : "bad",
+    message: h2Count === 0 ? "소제목 없음(기본 골격)" : `소제목 ${h2Count}개(상한 2)`,
   });
 
-  const sectionPlan = input.blueprint?.structureArchetype.sectionPlan;
-  if (sectionPlan) {
-    const actualHeadings = markdownContract.h2.map((heading) => heading.title);
-    const expectedHeadings = sectionPlan.sections.map((section) => section.heading);
-    const headingsMatch = actualHeadings.length === expectedHeadings.length &&
-      actualHeadings.every((heading, index) => heading === expectedHeadings[index]);
-    const sectionQuotesMatch = headingsMatch && markdownContract.h2.every((heading, index) => {
-      const section = body.slice(heading.index, markdownContract.h2[index + 1]?.index ?? body.length);
-      return countMatches(section, /^:::quote$/m) === sectionPlan.sections[index].quoteCount;
-    });
-    checks.push({
-      label: "H2 청사진",
-      status: headingsMatch && sectionQuotesMatch ? "good" : "bad",
-      message: !headingsMatch
-        ? "확정된 H2 제목 또는 순서와 다름"
-        : sectionQuotesMatch ? `H2 ${expectedHeadings.length}개와 섹션별 인용구 배치 일치` : "섹션별 인용구 수와 다름",
-    });
-  }
-
+  // 인용구는 원문 인용에만 쓴다. 골격별 예산이 있으면 그걸 상한으로 본다 —
+  // **초과만 감점하고 미달은 감점하지 않는다.** 인용할 원문이 없는 주제가 정상이라서다.
   const quoteCount = markdownContract.quoteCount;
-  const expectedQuotes = input.blueprint?.structureArchetype.quoteCount;
-  const quoteDifference = expectedQuotes == null ? null : Math.abs(quoteCount - expectedQuotes);
+  const quoteBudget = input.blueprint?.structureArchetype.quoteBudget ?? 1;
   checks.push({
-    label: "시각적 호흡",
-    status: quoteDifference == null
-      ? quoteCount >= 3 && quoteCount <= 5 ? "good" : quoteCount === 2 || quoteCount === 6 ? "warn" : "bad"
-      : quoteDifference === 0 ? "good" : "bad",
-    message: expectedQuotes == null ? `인용구 ${quoteCount}개` : `인용구 ${quoteCount}개 / 계약 ${expectedQuotes}개`,
+    label: "인용 절제",
+    status: quoteCount <= quoteBudget ? "good" : quoteCount === quoteBudget + 1 ? "warn" : "bad",
+    message: `인용구 ${quoteCount}개 / 예산 ${quoteBudget}개`,
   });
   checks.push({
     label: "마크다운 블록",
@@ -272,46 +268,60 @@ export function analyzeDraftQuality(input: {
     message: markdownContract.validFences ? "강조 블록 열기·닫기 정상" : "중첩되거나 닫히지 않은 강조 블록이 있음",
   });
 
-  const experienceProfile = input.blueprint ? getExperienceProfile(input.blueprint.experienceArchetype) : null;
-  if (experienceProfile) {
-    const experience = inspectExperienceComposition(body, experienceProfile);
-    checks.push({ label: "경험 구성", status: experience.status, message: experience.message });
+  // 서술 각도 검사. 이전 `경험 구성`은 **1인칭 경험이 있는지**를 봤고 없으면 bad였다 —
+  // 그 검사가 초안을 지어낸 경험 쪽으로 밀었다. 지금은 정확히 뒤집혀서 1인칭이 없는지,
+  // 각도의 근거 축이 실제로 딛렸는지를 본다(narrative-archetypes.ts).
+  const narrativeProfile = input.blueprint ? getNarrativeProfile(input.blueprint.narrativeArchetype) : null;
+  if (narrativeProfile) {
+    const narrative = inspectNarrativeComposition(body, narrativeProfile);
+    checks.push({ label: "서술 각도", status: narrative.status, message: narrative.message });
   } else {
-    const broadExperience = /(나는|내가|저는|제가|직접|해봤|겪었|느꼈|기록했|비교했|계산했|가입했|신청했|조회했)/.test(body);
+    // Blueprint 없이 채점하는 경로(수동 초안·과거 데이터). 프로필을 모르면 각도 이행은
+    // 볼 수 없지만 **1인칭 금지와 이미지 지칭 금지는 각도와 무관한 전역 규칙**이라 여기서 본다.
+    //
+    // 정규식을 여기서 다시 적지 않고 import한다. 예전에는 축약본을 갖고 있었는데, 축약본에는
+    // 낱말 경계 가드가 없어서 `경제가`·`안내가`에 걸렸다 — 즉 **Blueprint 없는 초안만
+    // 1인칭 오탐으로 bad**가 되는, 경로에 따라 판정이 갈리는 상태였다.
+    const firstPerson = FABRICATED_EXPERIENCE_RE.test(body);
+    const pointing = IMAGE_POINTING_RE.test(body);
     checks.push({
-      label: "경험 구성",
-      status: broadExperience ? "warn" : "bad",
-      message: broadExperience ? "경험 표지는 있으나 선택된 경험 Profile이 없어 넓게 확인했습니다." : "직접 경험 표지가 없습니다.",
+      label: "서술 각도",
+      status: firstPerson || pointing ? "bad" : "warn",
+      message: firstPerson
+        ? "1인칭 경험 서술이 있습니다. 해설자 시점으로 다시 씁니다."
+        : pointing ? "없는 이미지를 가리키는 표현이 있습니다." : "서술 각도 Profile이 없어 전역 규칙만 확인했습니다.",
     });
   }
 
-  if (input.blueprint) {
-    const headings = markdownContract.h2;
-    const preClosing = headings.length >= 2
-      ? body.slice(headings.at(-2)!.index, headings.at(-1)!.index)
-      : "";
-    const checklistCount = countTrailingChecklistItems(preClosing);
-    checks.push({
-      label: "체크리스트 계약",
-      status: checklistCount >= 3 && checklistCount <= 5 ? "good" : "bad",
-      message: `마무리 직전 목록 ${checklistCount}개`,
-    });
-    const closingTitle = headings.at(-1)?.title ?? "";
-    checks.push({
-      label: "마무리 계약",
-      status: closingTitle === "마무리" ? "good" : "bad",
-      message: closingTitle === "마무리" ? `마지막 H2 '${closingTitle}'` : "마지막 H2 제목이 정확히 '마무리'가 아님",
-    });
-  }
+  // 한줄 코멘트 — 견해가 놓이는 유일한 자리다(§4-4). 없으면 사실 나열로 끝나고,
+  // 여러 개면 본문 곳곳에 견해가 흩어진 것이다.
+  const commentCount = countMatches(body, /^한\s?줄\s?코멘트\s*[.:·]/m);
+  checks.push({
+    label: "한줄 코멘트",
+    status: commentCount === 1 ? "good" : commentCount === 0 ? "bad" : "warn",
+    message: commentCount === 1 ? "한줄 코멘트 1개" : `한줄 코멘트 ${commentCount}개(1개여야 함)`,
+  });
 
+  // 면책 — 금리·세법은 조회·시행 시점이 지나면 틀린 글이 된다(§4-5).
+  const hasDisclaimer = /(기준\s*시점|조회\s*시점|변동될\s*수|달라질\s*수|개정될\s*수|확인이?\s*필요|상담)/.test(body);
+  checks.push({
+    label: "면책 문구",
+    status: hasDisclaimer ? "good" : "bad",
+    message: hasDisclaimer ? "기준 시점·변동 가능성 표기 있음" : "기준 시점과 변동 가능성 표기가 없음",
+  });
+
+  // 분량 — 벤치마크 실측 중앙값 2,747자를 §4-2의 2,400~3,200 구간으로 잡는다.
+  // 이전 밴드(1,200~2,200)는 건강 리뷰 블로그 기준이라 정상 분량 초안이 bad를 받았다.
   const length = bodyNoSpace.length;
   checks.push({
     label: "본문 분량",
-    status: length >= 1200 && length <= 2200 ? "good" : length >= 900 && length <= 2600 ? "warn" : "bad",
+    status: length >= 2400 && length <= 3200 ? "good" : length >= 2000 && length <= 3600 ? "warn" : "bad",
     message: `${length.toLocaleString()}자`,
   });
 
-  const intro = body.split(/^##\s+/m)[0] ?? "";
+  // 도입부. 소제목이 없으므로 H2로 자를 수 없다 — 빈 줄로 갈린 앞 네 덩이를 도입으로 본다
+  // (인사말 + 사건 제시 1~2문단 + 도입 문단).
+  const intro = body.split(/\n\s*\n/).slice(0, 4).join("\n\n");
   const firstLines = firstContentLines(intro, 5);
   const firstFiveText = firstLines.join(" ");
   const firstKeyword = input.keyword?.split(" ")[0] ?? "";
@@ -369,15 +379,4 @@ export function analyzeDraftQuality(input: {
     checks,
     recommendations,
   };
-}
-
-function countTrailingChecklistItems(section: string): number {
-  const lines = section.split("\n").map((line) => line.trim()).filter(Boolean);
-  if (lines[0]?.startsWith("## ")) lines.shift();
-  let count = 0;
-  for (let index = lines.length - 1; index >= 0; index--) {
-    if (!/^(?:[-*+]\s+|\d+\.\s+)/.test(lines[index])) break;
-    count++;
-  }
-  return count;
 }

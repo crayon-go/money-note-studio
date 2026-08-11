@@ -59,19 +59,20 @@ export interface ContentStudioContext {
   angle: string;
   assignedTitleArchetype: string;
   assignedIntroArchetype: string;
-  experienceProfile?: {
+  /**
+   * 서술 각도 프로필(narrative-archetypes.ts). 이전 버전은 여기에 `experienceProfile`과
+   * 그것을 납작하게 펼친 필드 5개(`experienceId`·`experienceOutcome`…)를 함께 받았는데,
+   * 같은 값을 두 경로로 받으면서 한쪽만 채워지는 사고가 있었다. 프로필 하나로 줄였다.
+   */
+  narrativeProfile?: {
     id?: string;
-    outcomeTone?: string;
+    stance?: string;
     signals?: readonly string[];
-    detailAxes?: readonly string[];
+    sourceAxes?: readonly string[];
     introDirection?: string;
     avoidPhrases?: readonly string[];
   };
-  experienceArchetype?: string;
-  experienceId?: string;
-  experienceOutcome?: string;
-  experienceOutcomeTone?: string;
-  experienceDetailAxes?: readonly string[];
+  narrativeArchetype?: string;
   recentSnapshots: readonly RecentTitleIntroSnapshot[];
 }
 
@@ -119,7 +120,11 @@ function isOverclaim(text: string): boolean {
   return OVERCLAIM_RE.test(text) || HYPE_WORDS.test(text);
 }
 // 낚시성 제목. `모르면 손해`·`지금 당장`은 금융 광고 블로그의 상투구라 특히 피한다.
-const CLICKBAIT = /(?:충격|소름|절대\s*(?:보지|하지|가입하지|사지)|모르면\s*손해|지금\s*당장|서두르세요|비밀|경악|난리)/i;
+//
+// **`비밀`을 목록에서 뺐다.** 벤치마크 240편의 제목 축 하나가 "이유·비밀·속사정"이고
+// 실측 18.3%다(docs/benchmark-finance-blog.md §4-5). `제도 설계의 비밀`처럼 속사정을
+// 가리키는 정상 용법이라 여기 남겨두면 그 축의 후보가 전부 탈락한다.
+const CLICKBAIT = /(?:충격|소름|절대\s*(?:보지|하지|가입하지|사지)|모르면\s*손해|지금\s*당장|서두르세요|경악|난리)/i;
 const MARKUP = /(?:^|\n)\s{0,3}(?:#{1,6}\s|```|~~~|:::)|!\[[^\]]*\]\(|\[[^\]]+\]\([^)]*\)|<\/?[a-z][^>]*>|\*\*|__/i;
 // 인사말은 buildIntroMarkdown이 조립할 때 붙인다 — LLM이 후보에 미리 넣으면 중복된다.
 // 세 줄을 brand.ts에서 그대로 가져와 정규식으로 조립하므로 문구가 바뀌어도 같이 따라간다.
@@ -162,11 +167,32 @@ function normalizedDuplicateKey(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase("ko-KR").replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
+// 도입 lead의 줄 수 계약. 벤치마크는 문단당 문장 1.0개(docs/benchmark-finance-blog.md §3-3)
+// 이므로 한 줄 = 한 문장 = 한 문단이다. §4-2의 "사건 제시 1~2문단"에 hook 1줄이 포함되므로
+// lead는 3~5줄이다.
+//
+// **이 상수가 유일한 출처다.** 이전 버전은 생성 프롬프트가 "정확히 4~6개"라고 말하고
+// 채점기는 4~7을 봤다 — 계약이 어긋난 채로 컴파일과 테스트가 통과했다.
+export const LEAD_LINE_MIN = 3;
+export const LEAD_LINE_MAX = 5;
+
+// 제목 길이 계약. 벤치마크 240편의 제목 중앙값이 29자다
+// (docs/benchmark-finance-blog.md §2). 가점 구간을 그 중앙값을 감싸는 25~32로 잡고,
+// 탈락 하한·상한은 그보다 넉넉히 둔다(짧은 고유명사형·긴 `(feat …)`형이 둘 다 유효하다).
+//
+// **anthropic.ts:219의 `<title>궁금증을 여는 제목 (25~32자)`와 같은 숫자여야 한다.**
+// 이전에는 프롬프트가 25~32를 요구하고 채점기는 18~30에 가점을 줘서, 프롬프트를 잘 따른
+// 31~32자 제목이 오히려 6점을 못 받았다.
+export const TITLE_PREFERRED_MIN = 25;
+export const TITLE_PREFERRED_MAX = 32;
+export const TITLE_HARD_MIN = 16;
+export const TITLE_HARD_MAX = 42;
+
 // 모델이 lead를 개행 없는 한 문단으로 내보내는 경우가 잦다. 줄 수가 부족하면 문장 단위로
-// 나눠 4~7줄 계약을 충족시킨다(이미 개행된 lead는 문장당 한 줄이라 그대로 유지된다).
+// 나눠 줄 수 계약을 충족시킨다(이미 개행된 lead는 문장당 한 줄이라 그대로 유지된다).
 function normalizeLeadLines(lead: string): string {
   const existing = lead.split("\n").map((line) => line.trim()).filter(Boolean);
-  if (existing.length >= 4) return existing.join("\n");
+  if (existing.length >= LEAD_LINE_MIN) return existing.join("\n");
   const sentences = existing
     .flatMap((line) => line.split(/(?<=[.!?。])\s+/))
     .map((sentence) => sentence.trim())
@@ -239,45 +265,66 @@ export function parseContentStudioXml(raw: string): RawContentStudioCandidates {
   return { titles, intros };
 }
 
+// 도입 = 인사말 3줄 + 사건 제시(hook) + 도입 문단(lead). **인사말이 글 맨 앞이다.**
+//
+// 이전 버전은 `${hook}\n\n${GREETING}\n\n${lead}`로 후킹 문장을 인사말 앞에 놓았다.
+// DRAFT_SYSTEM_PROMPT §4-1이 "인사말 3줄 — 글 맨 앞입니다. 앞에 아무것도 붙이지
+// 않습니다(후킹 문장·요약 박스 ❌)"로 못박고 있어 프롬프트와 조립기가 서로 다른 글을
+// 요구하고 있었다. 컴파일·테스트로는 드러나지 않고 발행문에서만 보이는 어긋남이다.
 export function assembleCanonicalIntro(hook: string, lead: string): string {
-  return `${hook}\n\n${GREETING}\n\n${lead}`;
+  return `${GREETING}\n\n${hook}\n\n${lead}`;
 }
 
-/** Returns null when the body has no H2 outside fences or contains an unclosed fence. */
+// 도입이 차지하는 문단 덩이 수. 인사말 · hook · lead 세 덩이다(assembleCanonicalIntro).
+const INTRO_BLOCK_COUNT = 3;
+
+// 빈 줄로 갈린 문단 덩이의 줄 범위.
+//
+// **도입 경계를 H2가 아니라 문단으로 잡는다.** 이전 구현(`findFirstH2OutsideFences`)은
+// 첫 H2를 못 찾으면 null을 반환했는데, 새 골격에는 소제목이 아예 없어서
+// (docs/benchmark-finance-blog.md §3-1: 벤치마크 20편의 소제목 0건) **모든 초안에서**
+// null이 됐다 — `replaceBodyIntro()`가 매번 던져 초안이 통째로 폐기되는 자리였다.
+function blockRanges(lines: readonly string[]): { start: number; end: number }[] {
+  const ranges: { start: number; end: number }[] = [];
+  let start = -1;
+  for (let index = 0; index < lines.length; index++) {
+    const filled = lines[index].trim().length > 0;
+    if (filled && start < 0) start = index;
+    if (!filled && start >= 0) {
+      ranges.push({ start, end: index - 1 });
+      start = -1;
+    }
+  }
+  if (start >= 0) ranges.push({ start, end: lines.length - 1 });
+  return ranges;
+}
+
+function isGreetingBlock(lines: readonly string[], range: { start: number; end: number }): boolean {
+  if (range.end - range.start + 1 !== GREETING_LINES.length) return false;
+  return GREETING_LINES.every((line, offset) => lines[range.start + offset].trim() === line);
+}
+
+// 도입부가 끝나는 줄 번호. **인사말 덩이를 기점으로 세 덩이까지**가 도입이다.
+//
+// 인사말을 못 찾으면 앞에서 세 덩이로 본다 — 모델이 골격을 어긴 경우인데, 그때도 도입부를
+// 돌려주는 편이 null보다 낫다. null은 호출부에서 행을 통째로 버리거나(topic-universe-store)
+// 예외가 되어(replaceBodyIntro) **초안 전체가 폐기**되는 쪽으로 번졌다.
+function introEndLine(lines: readonly string[]): number | null {
+  const ranges = blockRanges(lines);
+  if (ranges.length === 0) return null;
+  const greetingIndex = ranges.findIndex((range) => isGreetingBlock(lines, range));
+  const start = Math.max(0, greetingIndex);
+  return ranges[Math.min(start + INTRO_BLOCK_COUNT, ranges.length) - 1].end;
+}
+
+/**
+ * 본문 앞머리의 도입부. 인사말이 글 맨 앞이라는 계약(§4-1)에 따라 **인사말부터 세 덩이**를
+ * 돌려준다. 본문이 비었을 때만 null이다 — 이전처럼 "H2가 없으면 null"이 아니다.
+ */
 export function extractBodyIntro(bodyMd: string): string | null {
   const lines = bodyMd.replace(/\r\n?/g, "\n").split("\n");
-  const firstH2 = findFirstH2OutsideFences(lines);
-  if (firstH2 == null || firstH2 < 0) return null;
-  return lines.slice(0, firstH2).join("\n").trim();
-}
-
-function findFirstH2OutsideFences(lines: readonly string[]): number | null {
-  let fence: { marker: "`" | "~" | ":"; length: number } | null = null;
-  let firstH2 = -1;
-  for (let index = 0; index < lines.length; index++) {
-    const trimmed = lines[index].trim();
-    if (fence?.marker === ":") {
-      if (trimmed === ":::") fence = null;
-      continue;
-    }
-    if (fence && (fence.marker === "`" || fence.marker === "~")) {
-      const closing = trimmed.match(/^(`+|~+)\s*$/)?.[1];
-      if (closing?.[0] === fence.marker && closing.length >= fence.length) fence = null;
-      continue;
-    }
-    const callout = trimmed.match(/^:::(quote|tip|warn|info)$/);
-    if (callout) {
-      fence = { marker: ":", length: 3 };
-      continue;
-    }
-    const code = trimmed.match(/^(`{3,}|~{3,})/g)?.[0];
-    if (code) {
-      fence = { marker: code[0] as "`" | "~", length: code.length };
-      continue;
-    }
-    if (fence == null && firstH2 < 0 && /^##(?!#)(?:\s+|$)/.test(lines[index])) firstH2 = index;
-  }
-  return fence == null ? firstH2 : null;
+  const end = introEndLine(lines);
+  return end == null ? null : lines.slice(0, end + 1).join("\n").trim();
 }
 
 export function stripCanonicalGreeting(intro: string): string {
@@ -330,7 +377,10 @@ export function formulaSignature(value: string): string {
   const markers = [
     /\d+(?:일|주|개월|년|월)/.test(text) ? "PERIOD" : "",
     /\d+가지|\d+단계/.test(text) ? "COUNT" : "",
-    /후기|해보니|가입해|신청해|받아보니/.test(text) ? "REVIEW" : "",
+    // 후속 점검 각도. 이전 버전은 여기가 `후기|해보니|가입해|받아보니`(REVIEW)였는데
+    // 1인칭 경험을 금지한 뒤로는 그 제목이 애초에 나오지 않아 마커가 죽은 코드가 됐다.
+    // 벤치마크의 `A/S` 축(docs/benchmark-finance-blog.md §4-5, 실측 8.3%)으로 교체했다.
+    /그 뒤|이후|후속|근황|다시 보|재점검/.test(text) ? "FOLLOWUP" : "",
     // 혜택·수익 각도. 금융에서는 금리·수익률·공제액이 "효능"의 자리를 차지한다.
     /금리|이자|수익률|혜택|공제|환급|절세|우대/.test(text) ? "BENEFIT" : "",
     // 위험·주의 각도. 손실·불이익·가산세가 "부작용"의 자리다.
@@ -408,7 +458,9 @@ export const INTENT_TERMS: Record<string, string[]> = {
   cause: ["원인", "이유", "배경", "영향", "뜻"],
   how_to: ["방법", "신청", "절차", "서류", "계산"],
   eligibility: ["자격", "조건", "대상", "한도", "요건"],
-  review: ["후기", "리뷰", "해보니", "직접", "비교해보니"],
+  // `review`("후기·리뷰·해보니")를 `impact`로 교체했다. 1인칭 경험을 금지한 뒤로는
+  // 그 의도 자체가 지어낸 경험을 요구하게 됐다(topic-universe.ts의 ANGLES와 같은 이유).
+  impact: ["파급", "영향", "여파", "부담", "가계"],
   comparison: ["비교", "차이", "선택", "어디가"],
   seasonal: ["연말정산", "만기", "납부", "일정", "분기"],
   outlook: ["전망", "추이", "시나리오", "앞으로", "흐름"],
@@ -437,7 +489,7 @@ export function scoreTitleCandidates(
     score += addReason(reasons, candidate.archetype === context.assignedTitleArchetype, 10, "assigned archetype");
     score += addReason(reasons, containsAny(candidate.text, INTENT_TERMS[context.intent] ?? [context.intent]), 5, "intent");
     score += addReason(reasons, containsAny(candidate.text, tokens(context.angle)), 5, "angle");
-    score += addReason(reasons, length >= 18 && length <= 30, 6, "preferred length");
+    score += addReason(reasons, length >= TITLE_PREFERRED_MIN && length <= TITLE_PREFERRED_MAX, 6, "preferred length");
     if (similarity >= 0.72) { score -= 26; reasons.push("recent similarity -26"); }
     else if (similarity >= 0.5) { score -= 14; reasons.push("recent similarity -14"); }
     const signature = formulaSignature(candidate.text);
@@ -447,7 +499,9 @@ export function scoreTitleCandidates(
       score -= 14;
       reasons.push("generic formula -14");
     }
-    if (length < 14 || length > 38) rejectionReasons.push("title length must be 14~38 characters");
+    if (length < TITLE_HARD_MIN || length > TITLE_HARD_MAX) {
+      rejectionReasons.push(`title length must be ${TITLE_HARD_MIN}~${TITLE_HARD_MAX} characters`);
+    }
     if (!entityPresent) rejectionReasons.push("entity is required");
     if (isOverclaim(candidate.text)) rejectionReasons.push("overclaim");
     if (CLICKBAIT.test(candidate.text)) rejectionReasons.push("clickbait");
@@ -461,17 +515,18 @@ export function scoreTitleCandidates(
   });
 }
 
-function experienceSignals(context: ContentStudioContext): string[] {
+// 서술 각도가 실제로 이행됐는지 볼 어휘. `signals`는 본문에 나타나야 하는 표지,
+// `sourceAxes`는 딛어야 하는 근거 축이다(narrative-archetypes.ts).
+//
+// 이전 버전은 같은 값을 `experienceProfile`과 납작하게 펼친 필드 5개로 이중 수신했고,
+// 한쪽만 채워지면 가점이 조용히 0이 됐다. 프로필 하나만 본다.
+function narrativeSignals(context: ContentStudioContext): string[] {
   return [
-    ...(context.experienceProfile?.signals ?? []),
-    ...(context.experienceProfile?.detailAxes ?? []),
-    ...(context.experienceDetailAxes ?? []),
-    context.experienceProfile?.id,
-    context.experienceArchetype,
-    context.experienceId,
-    context.experienceProfile?.outcomeTone,
-    context.experienceOutcome,
-    context.experienceOutcomeTone,
+    ...(context.narrativeProfile?.signals ?? []),
+    ...(context.narrativeProfile?.sourceAxes ?? []),
+    context.narrativeProfile?.id,
+    context.narrativeProfile?.stance,
+    context.narrativeArchetype,
   ].filter((value): value is string => Boolean(value));
 }
 
@@ -491,7 +546,7 @@ export function scoreIntroCandidates(
     const entityPresent = containsEntity(candidate.hook, context);
     const coverage = keywordCoverage(candidate.hook, context.primaryQuery);
     const leadLines = candidate.lead.split("\n").filter((line) => line.trim()).length;
-    const signalCount = experienceSignals(context).filter((signal) => containsAny(`${candidate.hook}\n${candidate.lead}`, [signal])).length;
+    const signalCount = narrativeSignals(context).filter((signal) => containsAny(`${candidate.hook}\n${candidate.lead}`, [signal])).length;
     const similarity = maxSimilarity(
       stripCanonicalGreeting(assembled),
       context.recentSnapshots.map((item) => stripCanonicalGreeting(item.intro))
@@ -505,23 +560,25 @@ export function scoreIntroCandidates(
       reasons.push(`hook keyword +${keywordScore}`);
     }
     score += addReason(reasons, candidate.archetype === context.assignedIntroArchetype, 10, "assigned archetype");
-    score += addReason(reasons, leadLines >= 4 && leadLines <= 7, 10, "lead lines");
+    score += addReason(reasons, leadLines >= LEAD_LINE_MIN && leadLines <= LEAD_LINE_MAX, 10, "lead lines");
     if (signalCount) {
       const signalScore = Math.min(10, signalCount * 3);
       score += signalScore;
-      reasons.push(`experience detail +${signalScore}`);
+      reasons.push(`narrative signal +${signalScore}`);
     }
     if ((previewCounts.get(preview) ?? 0) === 1) { score += 4; reasons.push("scroll preview variation +4"); }
     else { score -= 7; reasons.push("repeated scroll preview -7"); }
     if (similarity >= 0.72) { score -= 25; reasons.push("recent similarity -25"); }
     else if (similarity >= 0.5) { score -= 13; reasons.push("recent similarity -13"); }
     if (!entityPresent || coverage === 0) rejectionReasons.push("hook must contain the entity or keyword tokens");
-    if (leadLines < 4 || leadLines > 7) rejectionReasons.push("lead must have 4~7 nonempty lines");
+    if (leadLines < LEAD_LINE_MIN || leadLines > LEAD_LINE_MAX) {
+      rejectionReasons.push(`lead must have ${LEAD_LINE_MIN}~${LEAD_LINE_MAX} nonempty lines`);
+    }
     if (INTRO_FORBIDDEN.test(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("intro contains greeting, H2, fence, or image syntax");
     if (isOverclaim(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("overclaim");
     if (CLICKBAIT.test(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("clickbait");
-    const avoided = context.experienceProfile?.avoidPhrases?.filter((phrase) => phrase && `${candidate.hook}\n${candidate.lead}`.includes(phrase)) ?? [];
-    if (avoided.length > 0) rejectionReasons.push(`avoided experience phrase: ${avoided.join(", ")}`);
+    const avoided = context.narrativeProfile?.avoidPhrases?.filter((phrase) => phrase && `${candidate.hook}\n${candidate.lead}`.includes(phrase)) ?? [];
+    if (avoided.length > 0) rejectionReasons.push(`avoided narrative phrase: ${avoided.join(", ")}`);
     return {
       id: candidate.id, hook: candidate.hook, lead: candidate.lead, archetype: candidate.archetype,
       assembled, score: Math.max(0, Math.min(100, score)), reasons,
@@ -575,40 +632,80 @@ export function buildFallbackStudioCandidates(context: ContentStudioContext): {
     ? context.assignedTitleArchetype : TITLE_ARCHETYPES[0];
   const introArchetype = INTRO_ARCHETYPES.includes(context.assignedIntroArchetype as typeof INTRO_ARCHETYPES[number])
     ? context.assignedIntroArchetype : INTRO_ARCHETYPES[0];
-  const fitTitle = (suffix: string) => {
-    const text = `${base}, ${suffix}`;
-    return [...text].slice(0, 30).join("").replace(/[\s,]+$/g, "");
+  // ⚠️ **여기가 2026-08-12 예약 발행 초안의 실제 출처였다.** 이전 목록은
+  // `직접 확인한 선택 기준`·`경험에서 달랐던 점`·`기대와 실제 차이`처럼 전부 1인칭
+  // 체험담 제목이었고, lead도 `저는 ~부터 직접 확인했습니다`로 시작했다. 생활건강 리뷰
+  // 블로그에서 그대로 넘어온 문구다 — 금융에서는 **겪지 않은 일을 겪은 것처럼 쓰는 글**이
+  // 되고, 실제로 그렇게 발행됐다.
+  //
+  // 새 문구는 전부 해설자 시점이고, 벤치마크 240편의 제목 축을 따른다
+  // (docs/benchmark-finance-blog.md §4-5: 질문형 32.1% · 대조 · 관건 · 후속 `A/S` 8.3%).
+  //
+  // **꼬리를 짧은 것·긴 것 두 벌로 둔다.** `base`는 실체와 검색어에서 오므로 1자까지
+  // 짧아질 수 있고(`금`·`빚`·`달러`는 실제 금융 검색어다), 그때 짧은 꼬리만 있으면
+  // `금, 관건은 무엇인가`(12자)처럼 전부 `TITLE_HARD_MIN`(16자) 미달로 **탈락한다** —
+  // 즉 폴백이 폴백을 못 하고 `createContentStudioSelection()`이 던진다. 자리가 남으면
+  // 긴 꼬리를 써서 하한을 넘기고, `TITLE_PREFERRED_MAX`를 넘길 때만 짧은 쪽으로 내린다.
+  const titleTails: readonly [string, string][] = [
+    ["무엇이 달라지는가", "지금 무엇이 어떻게 달라지는가"],
+    ["확정된 것과 남은 것", "확정된 것과 아직 남은 것"],
+    ["쟁점은 어디에 있나", "쟁점은 정확히 어디에 있나"],
+    ["관건은 무엇인가", "지금 시점의 관건은 무엇인가"],
+    ["숫자로 다시 보기", "인용되는 숫자를 다시 보면"],
+    ["그 뒤 어떻게 됐나", "그 뒤 상황은 어떻게 됐나"],
+    ["배경부터 짚어보면", "여기까지 온 배경부터 짚어보면"],
+    ["왜 이렇게 설계됐나", "왜 이런 방식으로 설계됐나"],
+  ];
+  const fitTitle = ([short, long]: readonly [string, string]) => {
+    const compose = (tail: string) => `${base}, ${tail}`;
+    const fits = (tail: string) => [...compose(tail)].length <= TITLE_PREFERRED_MAX;
+    const text = compose(fits(long) ? long : short);
+    return [...text].slice(0, TITLE_PREFERRED_MAX).join("").replace(/[\s,]+$/g, "");
   };
-  const titleTexts = [
-    fitTitle("직접 확인한 선택 기준"),
-    fitTitle("경험에서 달랐던 점"),
-    fitTitle("시작 전에 확인할 기준"),
-    fitTitle("경험에서 놓치기 쉬운 부분"),
-    fitTitle("직접 겪은 과정과 결론"),
-    fitTitle("기대와 실제 차이"),
-    fitTitle("내 상황에 맞춘 판단 과정"),
-    fitTitle("선택 전 궁금했던 점과 답"),
-  ];
-  const profile = context.experienceProfile;
-  const detailOne = profile?.detailAxes?.[0] ?? "시작 조건";
-  const detailTwo = profile?.detailAxes?.[1] ?? "사용 과정";
+  const titleTexts = titleTails.map(fitTitle);
+  const profile = context.narrativeProfile;
+  // `sourceAxes`는 "무엇을 근거로 딛는가"다(발표 주체·기준 시점·집계 방식…).
+  // 이전 `detailAxes`("시작 조건"·"사용 과정")와 달리 겪은 일을 전제하지 않는다.
+  const axisOne = profile?.sourceAxes?.[0] ?? "공식 자료";
+  const axisTwo = profile?.sourceAxes?.[1] ?? "기준 시점";
   // profile.introDirection은 모델용 지시문이라 본문에 노출되면 안 되므로 fallback lead에는 쓰지 않는다.
-  // signal은 조사와 자연스럽게 이어지도록 "이야기" 명사구로만 붙인다(단순 나열·잘못된 조사 방지).
-  const signal = profile?.signals?.[0] || "실제 과정";
-  // 조사는 `withJosa()`로 고른다 — `detailAxes`는 22개 프로필에서 오고 받침이 섞여서
-  // 고정 조사를 붙이면 `당시 조건를`·`사전 기대과`가 그대로 초안에 들어간다(실측 31곳).
+  const signal = profile?.signals?.[0] || "확인된";
+  // 조사는 `withJosa()`로 고른다 — `sourceAxes`는 22개 프로필에서 오고 받침이 섞여서
+  // 고정 조사를 붙이면 `기준 시점를`·`발표 주체과`가 그대로 초안에 들어간다.
+  //
+  // 어미가 전부 `~다.`인 것도 의도다. 벤치마크에서 서술형(`~다.`) 11편의 공감 중앙값이
+  // 4,203, 번호형 9편이 3,176이었다(§3-5). 경어체는 인사말과 면책에만 쓴다(§4-5).
   const leadEnds = [
-    [`저는 ${detailOne}부터 직접 확인했습니다.`, `${detailTwo}에서 어떻게 달라지는지도 꼼꼼히 기록했어요.`, "생각보다 기대와 다른 부분도 있었습니다.", `${signal} 이야기를 중심으로 경험과 판단 기준을 정리해볼게요.`],
-    [`${withJosa(detailOne, "이")} 궁금해 제가 직접 기록했습니다.`, `${detailTwo}도 같은 조건에서 확인했어요.`, "좋았던 부분과 아쉬운 부분을 함께 남겼습니다.", `${signal} 이야기를 기준으로 제가 내린 판단을 이야기해볼게요.`],
-    ["저는 비슷한 정보가 많아 직접 비교했습니다.", `${withJosa(detailOne, "와")} ${withJosa(detailTwo, "를")} 차례로 확인했어요.`, "과정에서 예상과 다른 부분도 발견했습니다.", `${signal} 이야기를 놓치지 않도록 경험 순서대로 정리해볼게요.`],
+    [`${withJosa(axisOne, "은")} 자료마다 기준이 다르다.`, `${withJosa(axisTwo, "을")} 함께 봐야 같은 숫자가 같은 뜻이 된다.`, "확정된 부분과 아직 정해지지 않은 부분을 갈라 볼 필요가 있다.", `${signal} 범위까지만 짚고 나머지는 조건을 붙여 둔다.`],
+    [`먼저 ${withJosa(axisOne, "을")} 확정한다.`, `${withJosa(axisTwo, "이")} 달라지면 결론도 함께 달라진다.`, "널리 인용되는 설명과 원자료가 어긋나는 지점이 있다.", `${signal} 내용과 추정을 섞지 않고 나눠 적는다.`],
+    [`${withJosa(axisOne, "와")} ${withJosa(axisTwo, "을")} 같은 기준으로 놓는다.`, "그러면 어디까지가 사실이고 어디부터가 해석인지 드러난다.", `${signal} 자료를 우선하고 기사 인용은 뒤로 미룬다.`, "판단이 갈리는 지점은 조건과 함께 남긴다."],
   ];
-  const combined = normalizedDuplicateKey(query).includes(normalizedDuplicateKey(entity)) || normalizedDuplicateKey(entity).includes(normalizedDuplicateKey(query))
-    ? base
-    : `${withJosa(query, "와")} ${entity}`;
+  // hook에는 **실체 이름을 자르지 않고 통째로** 넣는다. 제목은 `TITLE_HARD_MAX` 때문에
+  // `base`를 잘라 쓰지만 hook에는 길이 상한이 없고, 잘린 실체에 조사를 붙이면
+  // (`초장문개인종합자산관리계좌중개형은`) 채점기의 `containsEntity()`도
+  // `keywordCoverage()`도 그것을 실체로 못 알아본다. 둘이 동시에 어긋나면 인트로 셋이
+  // 전부 `hook must contain the entity or keyword tokens`로 탈락하고, **폴백이 폴백을 못 해**
+  // `createContentStudioSelection()`이 던진다. 잘라도 안전한 것은 검색어 쪽뿐이고, 그것도
+  // 낱말 경계에서만 자른다(글자 단위로 자르면 조사가 반 토막 난다).
+  const entityFull = entityNames(context)[0].trim();
+  const entityKey = normalizedDuplicateKey(entityFull);
+  const queryKey = normalizedDuplicateKey(context.primaryQuery);
+  const hookSubject = queryKey.includes(entityKey)
+    ? context.primaryQuery.trim()
+    : entityKey.includes(queryKey)
+      ? entityFull
+      // 검색어와 실체가 겹치지 않는 드문 경우. 검색어를 **두 어절까지만** 빌린다 —
+      // 조사가 붙은 어절(`돈을`)이 실체 앞에 오면 `돈을 파킹통장 금리는`처럼 문장이
+      // 깨지고, 두 어절이면 대개 관형구(`월급날마다 남는`)로 읽혀 실체를 수식한다.
+      // 검색어 낱말이 하나라도 hook에 들어가야 `keywordCoverage() > 0`이 되어 탈락하지
+      // 않으므로, 아예 빼는 선택지는 없다.
+      : `${context.primaryQuery.trim().split(/\s+/).filter(Boolean).slice(0, 2).join(" ")} ${entityFull}`;
+  // hook은 §4-2의 "사건 제시"다. 다만 폴백은 날짜·주체를 알 수 없으므로 **일어나지 않은
+  // 사건을 꾸며내지 않는다** — 소재 자체에 대해 항상 참인 진술로만 연다.
   const hooks = [
-    `${combined}, 직접 확인하게 된 계기가 있었어요.`,
-    `${combined}, 어떤 기준이 맞을지 고민했어요.`,
-    `${combined}, 기대와 실제 경험은 조금 달랐어요.`,
+    `${withJosa(hookSubject, "은")} 조건과 기준이 자료마다 다르게 정리돼 있다.`,
+    `${withJosa(hookSubject, "을")} 정확히 읽으려면 기준 시점부터 확인해야 한다.`,
+    `${withJosa(hookSubject, "이")} 어디까지 확정됐는지 나눠 볼 필요가 있다.`,
   ];
   return {
     titles: titleTexts.map((text, index) => rawTitle(`fallback-title-${index + 1}`, text, titleArchetype)),
@@ -678,11 +775,18 @@ export function createContentStudioSelection(
   };
 }
 
+/**
+ * 초안의 도입부를 스튜디오가 고른 도입으로 교체한다.
+ *
+ * **던지지 않는다.** 이전 버전은 `fence가 닫히지 않았습니다`·`fence 밖 H2가 없습니다` 두
+ * 예외를 갖고 있었고, 소제목을 안 쓰는 새 골격에서는 후자가 **모든 초안에서** 터져
+ * draft-generation.ts:261이 초안을 통째로 버렸다. 도입 경계를 못 잡으면 앞에 붙이는 편이
+ * 안전하다 — 도입이 두 번 나오는 초안은 편집 화면에서 눈에 보이지만, 폐기된 초안은
+ * "생성 실패"로만 보인다.
+ */
 export function replaceBodyIntro(bodyMd: string, assembledIntro: string): string {
-  const normalized = bodyMd.replace(/\r\n?/g, "\n");
-  const lines = normalized.split("\n");
-  const firstH2 = findFirstH2OutsideFences(lines);
-  if (firstH2 == null) throw new Error("본문의 fence가 닫히지 않았습니다.");
-  if (firstH2 < 0) throw new Error("본문에 fence 밖 H2가 없습니다.");
-  return `${assembledIntro.replace(/\r\n?/g, "\n")}\n\n${lines.slice(firstH2).join("\n")}`;
+  const lines = bodyMd.replace(/\r\n?/g, "\n").split("\n");
+  const end = introEndLine(lines);
+  const rest = end == null ? lines : lines.slice(end + 1);
+  return `${assembledIntro.replace(/\r\n?/g, "\n")}\n\n${rest.join("\n").trimStart()}`.trimEnd();
 }

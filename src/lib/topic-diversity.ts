@@ -13,7 +13,7 @@ export interface DiversityBlueprintSnapshot {
   angle: string;
   situationKey: string;
   fingerprint: string;
-  experienceArchetype: string;
+  narrativeArchetype: string;
   titleArchetype: string;
   introArchetype: string;
   structureArchetype: string;
@@ -35,7 +35,7 @@ export interface DiversityCountMaps {
   angle: Record<string, number>;
   fingerprint: Record<string, number>;
   entityIntentAngle: Record<string, number>;
-  experienceArchetype: Record<string, number>;
+  narrativeArchetype: Record<string, number>;
   titleArchetype: Record<string, number>;
   introArchetype: Record<string, number>;
   structureArchetype: Record<string, number>;
@@ -72,7 +72,7 @@ export interface DiversityDistributionSummary {
   strategies: Record<string, number>;
   entities: Record<string, number>;
   angles: Record<string, number>;
-  experienceArchetypes: Record<string, number>;
+  narrativeArchetypes: Record<string, number>;
   titleArchetypes: Record<string, number>;
   introArchetypes: Record<string, number>;
   structureArchetypes: Record<string, number>;
@@ -110,7 +110,7 @@ export function blueprintToDiversitySnapshot(
     angle: blueprint.angle,
     situationKey,
     fingerprint: blueprint.fingerprint,
-    experienceArchetype: blueprint.experienceArchetype,
+    narrativeArchetype: blueprint.narrativeArchetype,
     titleArchetype: blueprint.titleArchetype,
     introArchetype: blueprint.introArchetype,
     structureArchetype: blueprint.structureArchetype.id,
@@ -124,7 +124,7 @@ function increment(counts: Record<string, number>, value: string): void {
 function countRecords(records: readonly DiversityBlueprintSnapshot[]): DiversityCountMaps {
   const counts: DiversityCountMaps = {
     category: {}, entity: {}, intent: {}, angle: {}, fingerprint: {}, entityIntentAngle: {},
-    experienceArchetype: {}, titleArchetype: {}, introArchetype: {}, structureArchetype: {},
+    narrativeArchetype: {}, titleArchetype: {}, introArchetype: {}, structureArchetype: {},
   };
   for (const record of records) {
     increment(counts.category, record.category);
@@ -133,7 +133,7 @@ function countRecords(records: readonly DiversityBlueprintSnapshot[]): Diversity
     increment(counts.angle, record.angle);
     increment(counts.fingerprint, record.fingerprint);
     increment(counts.entityIntentAngle, key(record.entity, record.intent, record.angle));
-    increment(counts.experienceArchetype, record.experienceArchetype);
+    increment(counts.narrativeArchetype, record.narrativeArchetype);
     increment(counts.titleArchetype, record.titleArchetype);
     increment(counts.introArchetype, record.introArchetype);
     increment(counts.structureArchetype, record.structureArchetype);
@@ -200,7 +200,7 @@ export function scoreCandidateDiversity<T>(
     4,
     "long underused angle"
   );
-  score += addPenalty(reasons, Boolean(short.experienceArchetype[blueprint.experienceArchetype]), -3, "short experience archetype");
+  score += addPenalty(reasons, Boolean(short.narrativeArchetype[blueprint.narrativeArchetype]), -3, "short narrative archetype");
   score += addPenalty(reasons, Boolean(short.titleArchetype[blueprint.titleArchetype]), -3, "short title archetype");
   score += addPenalty(reasons, Boolean(short.introArchetype[blueprint.introArchetype]), -3, "short intro archetype");
   score += addPenalty(reasons, Boolean(short.structureArchetype[blueprint.structureArchetype]), -3, "short structure archetype");
@@ -210,7 +210,7 @@ export function scoreCandidateDiversity<T>(
     if (!prior) continue;
     score += addPenalty(reasons, prior.entity === blueprint.entity, -7, "batch entity");
     score += addPenalty(reasons, prior.entity === blueprint.entity && prior.angle === blueprint.angle, -6, "batch entity+angle");
-    score += addPenalty(reasons, prior.experienceArchetype === blueprint.experienceArchetype, -4, "batch experience archetype");
+    score += addPenalty(reasons, prior.narrativeArchetype === blueprint.narrativeArchetype, -4, "batch narrative archetype");
     score += addPenalty(reasons, prior.structureArchetype === blueprint.structureArchetype, -4, "batch structure archetype");
     score += addPenalty(reasons, prior.titleArchetype === blueprint.titleArchetype, -3, "batch title archetype");
     score += addPenalty(reasons, prior.introArchetype === blueprint.introArchetype, -2, "batch intro archetype");
@@ -230,7 +230,7 @@ export function summarizeDiversityDistribution<T>(
 ): DiversityDistributionSummary {
   const blueprints = candidates.flatMap((candidate) => candidate.blueprint ? [candidate.blueprint] : []);
   const archetypes = blueprints.flatMap((blueprint) => [
-    blueprint.experienceArchetype,
+    blueprint.narrativeArchetype,
     blueprint.titleArchetype,
     blueprint.introArchetype,
     blueprint.structureArchetype,
@@ -244,7 +244,7 @@ export function summarizeDiversityDistribution<T>(
     strategies: countValues(candidates.map((candidate) => candidate.strategy)),
     entities: countValues(blueprints.map((blueprint) => blueprint.entity)),
     angles: countValues(blueprints.map((blueprint) => blueprint.angle)),
-    experienceArchetypes: countValues(blueprints.map((blueprint) => blueprint.experienceArchetype)),
+    narrativeArchetypes: countValues(blueprints.map((blueprint) => blueprint.narrativeArchetype)),
     titleArchetypes: countValues(blueprints.map((blueprint) => blueprint.titleArchetype)),
     introArchetypes: countValues(blueprints.map((blueprint) => blueprint.introArchetype)),
     structureArchetypes: countValues(blueprints.map((blueprint) => blueprint.structureArchetype)),

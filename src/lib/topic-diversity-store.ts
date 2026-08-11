@@ -13,7 +13,7 @@ interface DiversityBlueprintRow {
   angle: string;
   situation: string;
   fingerprint: string;
-  experienceArchetype: string;
+  narrativeArchetype: string;
   titleArchetype: string;
   introArchetype: string;
   structureArchetype: string;
@@ -52,7 +52,9 @@ export function loadRecentDiversitySnapshots(
             tb.angle,
             tb.situation,
             tb.fingerprint,
-            tb.experience_archetype AS experienceArchetype,
+            -- 컬럼 이름은 그대로 experience_archetype이고 담기는 값만 서술 각도로 바뀌었다
+            -- (개명에 v4 마이그레이션이 필요하다. topic-universe-store.ts 주석 참고).
+            tb.experience_archetype AS narrativeArchetype,
             tb.title_archetype AS titleArchetype,
             tb.intro_archetype AS introArchetype,
             tb.structure_archetype AS structureArchetype
@@ -71,7 +73,7 @@ export function loadRecentDiversitySnapshots(
     angle: row.angle,
     situationKey: situationKey(row.situation),
     fingerprint: row.fingerprint,
-    experienceArchetype: row.experienceArchetype,
+    narrativeArchetype: row.narrativeArchetype,
     titleArchetype: row.titleArchetype,
     introArchetype: row.introArchetype,
     structureArchetype: structureId(row.structureArchetype),

@@ -5,7 +5,7 @@ import {
   type RecentTitleIntroSnapshot,
 } from "./content-studio";
 import {
-  EXPERIENCE_ARCHETYPES,
+  NARRATIVE_ARCHETYPES,
   INTRO_ARCHETYPES,
   STRUCTURE_ARCHETYPES,
   TITLE_ARCHETYPES,
@@ -53,14 +53,17 @@ function parseStoredSource(value: string | null): StoredEntitySource {
 }
 
 export function loadRecentArchetypes(conn: Database.Database, limit = 30): string[] {
+  // DB 컬럼은 여전히 `experience_archetype`이다 — v2 마이그레이션이 NOT NULL + CHECK로
+  // 고정하고 세 validator가 이름으로 참조해 개명에 v4가 필요하다. 담기는 값의 의미만
+  // "겪은 경험 유형" → "서술 각도"로 바뀌었다(narrative-archetypes.ts).
   const rows = conn.prepare(
-    `SELECT experience_archetype AS experience, title_archetype AS title,
+    `SELECT experience_archetype AS narrative, title_archetype AS title,
             intro_archetype AS intro, structure_archetype AS structure
      FROM topic_blueprints
      ORDER BY topic_id DESC, created_at DESC
      LIMIT ?`
   ).all(Math.max(0, Math.floor(limit))) as {
-    experience: string | null;
+    narrative: string | null;
     title: string | null;
     intro: string | null;
     structure: string | null;
@@ -81,7 +84,7 @@ export function loadRecentArchetypes(conn: Database.Database, limit = 30): strin
         // Legacy rows may store the structure archetype directly as a string.
       }
     }
-    return [row.experience, row.title, row.intro, structure]
+    return [row.narrative, row.title, row.intro, structure]
       .map((value) => value?.trim() ?? "")
       .filter(Boolean);
   });
@@ -91,7 +94,7 @@ export function loadTopicBlueprint(conn: Database.Database, topicId: number): To
   const row = conn.prepare(
     `SELECT tb.schema_version AS schemaVersion, tb.primary_query AS primaryQuery,
             tb.intent, tb.angle, tb.situation, tb.seasonal_context AS seasonalContext,
-            tb.experience_archetype AS experienceArchetype, tb.title_archetype AS titleArchetype,
+            tb.experience_archetype AS narrativeArchetype, tb.title_archetype AS titleArchetype,
             tb.intro_archetype AS introArchetype, tb.structure_archetype AS structureArchetype,
             tb.fingerprint, tb.visual_plan AS visualPlan,
             ce.entity_type AS entityType, ce.canonical_name AS canonicalName,
@@ -135,7 +138,7 @@ export function loadTopicBlueprint(conn: Database.Database, topicId: number): To
       angle: row.angle,
       situation,
       seasonalContext,
-      experienceArchetype: row.experienceArchetype,
+      narrativeArchetype: row.narrativeArchetype,
       titleArchetype: row.titleArchetype,
       introArchetype: row.introArchetype,
       structureArchetype: parseJson(row.structureArchetype),
@@ -150,22 +153,22 @@ export function loadTopicBlueprint(conn: Database.Database, topicId: number): To
   }
 }
 
-export function loadRecentDraftExperienceArchetypes(
+export function loadRecentDraftNarrativeArchetypes(
   conn: Database.Database,
   limit = 30,
   excludeTopicId?: number
 ): string[] {
   const boundedLimit = Math.max(0, Math.floor(limit));
   const rows = conn.prepare(
-    `SELECT tb.experience_archetype AS experience
+    `SELECT tb.experience_archetype AS narrative
      FROM drafts d
      JOIN topic_blueprints tb ON tb.topic_id = d.topic_id
      WHERE (? IS NULL OR d.topic_id <> ?)
        AND trim(tb.experience_archetype) <> ''
      ORDER BY d.generated_at DESC, d.id DESC
      LIMIT ?`
-  ).all(excludeTopicId ?? null, excludeTopicId ?? null, boundedLimit) as { experience: string }[];
-  return rows.map((row) => row.experience.trim()).filter(Boolean);
+  ).all(excludeTopicId ?? null, excludeTopicId ?? null, boundedLimit) as { narrative: string }[];
+  return rows.map((row) => row.narrative.trim()).filter(Boolean);
 }
 
 export function loadRecentDraftTitleIntroSnapshots(
@@ -196,6 +199,8 @@ export function loadRecentDraftTitleIntroSnapshots(
   }[];
 
   return rows.flatMap((row) => {
+    // `extractBodyIntro()`는 본문이 빈 문자열일 때만 null을 돌려준다(문단 기준으로 잡으므로).
+    // 그때는 스냅샷으로 쓸 값이 없어 행을 버리는 게 맞다.
     const intro = extractBodyIntro(row.bodyMd);
     if (intro == null) return [];
     return [{
@@ -273,7 +278,9 @@ export function insertTopicBlueprint(
     blueprint.angle,
     JSON.stringify(blueprint.situation),
     JSON.stringify(blueprint.seasonalContext),
-    blueprint.experienceArchetype,
+    // `experience_archetype` 컬럼(9번째 파라미터)에 서술 각도가 들어간다. 컬럼 이름과 값의
+    // 의미가 다른 이유는 위 loadRecentArchetypes 주석 참고.
+    blueprint.narrativeArchetype,
     blueprint.titleArchetype,
     blueprint.introArchetype,
     JSON.stringify(blueprint.structureArchetype),
@@ -291,17 +298,23 @@ function assertEntityCandidate(candidate: EntityCandidate): void {
   }
 }
 
+// Blueprint 무결성 게이트. **여기서 던지면 초안 생성이 통째로 실패한다**(insertTopicBlueprint
+// 경로) 또는 blueprint가 null로 떨어진다(loadTopicBlueprint의 catch). 그래서 여기 조건은
+// 생성기(topic-universe.ts)가 실제로 만드는 값과 정확히 같아야 한다.
+//
+// 이전 버전은 H2 4~7개 · 인용구 3~5개 · 마무리 앞 체크리스트 · `## 마무리` · 비마무리 H2마다
+// 이미지를 강제했다. 새 골격은 소제목을 쓰지 않아 그 조건 전부가 영구히 거짓이 된다
+// (docs/benchmark-finance-blog.md §3-1). 분량·문단·인용 예산 계약으로 교체했다.
 function assertTopicBlueprint(blueprint: TopicBlueprintShadow): void {
   const requiredStrings = [
     blueprint.primaryQuery,
     blueprint.intent,
     blueprint.angle,
-    blueprint.experienceArchetype,
+    blueprint.narrativeArchetype,
     blueprint.titleArchetype,
     blueprint.introArchetype,
     blueprint.structureArchetype.id,
     blueprint.structureArchetype.label,
-    blueprint.structureArchetype.closing.contract,
     blueprint.fingerprint,
   ];
   if (blueprint.schemaVersion !== 1 || requiredStrings.some((value) => !value.trim())) {
@@ -309,53 +322,52 @@ function assertTopicBlueprint(blueprint: TopicBlueprintShadow): void {
   }
   const structure = blueprint.structureArchetype;
   if (
-    !Number.isInteger(structure.h2Count) ||
-    !Number.isInteger(structure.quoteCount) ||
-    structure.h2Count < 4 || structure.h2Count > 7 ||
-    structure.quoteCount < 3 || structure.quoteCount > 5 ||
-    structure.preClosingChecklist !== true ||
-    structure.closing.required !== true ||
-    structure.imageForEveryNonClosingH2 !== true
+    !Number.isInteger(structure.stageCount) ||
+    !Number.isInteger(structure.targetChars) ||
+    !Number.isInteger(structure.quoteBudget) ||
+    structure.stageCount < 3 || structure.stageCount > 6 ||
+    structure.targetChars < 2400 || structure.targetChars > 3200 ||
+    structure.quoteBudget < 0 || structure.quoteBudget > 2
   ) {
-    throw new Error("토픽 Blueprint가 H2·인용구·체크리스트·마무리·이미지 계약을 충족하지 않습니다.");
+    throw new Error("토픽 Blueprint가 전개 단계·분량·인용 예산 계약을 충족하지 않습니다.");
   }
   const sectionPlan = structure.sectionPlan;
   if (sectionPlan) {
     const sections = sectionPlan.sections;
-    const nonClosing = sections.slice(0, -1);
-    const closing = sections.at(-1);
-    const experienceMoments = nonClosing.filter((section) => typeof section.experienceMoment === "string" && section.experienceMoment.trim());
+    // 문단 총합이 목표 분량과 맞는지 본다. 계수는 section-structure.ts의 48자/문단이고,
+    // 반올림 오차와 단계 수 하한 보정이 있으므로 ±20% 폭을 준다.
+    const totalParagraphs = sections.reduce((sum, section) => sum + section.paragraphCount, 0);
+    const expectedParagraphs = Math.round(structure.targetChars / 48);
     if (
       sectionPlan.schemaVersion !== 1 ||
       sectionPlan.archetypeId !== structure.id ||
-      sectionPlan.experienceArchetype !== blueprint.experienceArchetype ||
+      sectionPlan.narrativeArchetype !== blueprint.narrativeArchetype ||
       !sectionPlan.subject.trim() ||
       !sectionPlan.sourceKey.trim() ||
-      sections.length !== structure.h2Count ||
-      sections.some((section, index) => section.index !== index || !section.heading.trim() || !section.purpose.trim() || !Number.isInteger(section.quoteCount) || section.quoteCount < 0) ||
-      closing?.heading !== "마무리" ||
-      closing.imageRole !== null ||
-      closing.quoteCount !== 0 ||
-      closing.checklist !== false ||
-      nonClosing.reduce((sum, section) => sum + section.quoteCount, 0) !== structure.quoteCount ||
-      nonClosing.filter((section) => section.checklist).length !== 1 ||
-      nonClosing.at(-1)?.checklist !== true ||
-      nonClosing.some((section) => !section.imageRole) ||
-      experienceMoments.length < 2
+      sections.length !== structure.stageCount ||
+      sections.some((section, index) =>
+        section.index !== index ||
+        !section.stage.trim() ||
+        !section.focus.trim() ||
+        !Number.isInteger(section.paragraphCount) || section.paragraphCount < 1 ||
+        !Number.isInteger(section.quoteBudget) || section.quoteBudget < 0) ||
+      sections.reduce((sum, section) => sum + section.quoteBudget, 0) !== structure.quoteBudget ||
+      totalParagraphs < Math.floor(expectedParagraphs * 0.8) ||
+      totalParagraphs > Math.ceil(expectedParagraphs * 1.2)
     ) {
-      throw new Error("토픽 Blueprint의 H2 섹션 계획이 구조 계약과 일치하지 않습니다.");
+      throw new Error("토픽 Blueprint의 전개 단계 계획이 구조 계약과 일치하지 않습니다.");
     }
   }
   const canonicalStructure = STRUCTURE_ARCHETYPES.find((candidate) => candidate.id === structure.id);
   if (
-    !EXPERIENCE_ARCHETYPES.includes(blueprint.experienceArchetype as typeof EXPERIENCE_ARCHETYPES[number]) ||
+    !NARRATIVE_ARCHETYPES.includes(blueprint.narrativeArchetype as typeof NARRATIVE_ARCHETYPES[number]) ||
     !TITLE_ARCHETYPES.includes(blueprint.titleArchetype as typeof TITLE_ARCHETYPES[number]) ||
     !INTRO_ARCHETYPES.includes(blueprint.introArchetype as typeof INTRO_ARCHETYPES[number]) ||
     !canonicalStructure ||
     canonicalStructure.label !== structure.label ||
-    canonicalStructure.h2Count !== structure.h2Count ||
-    canonicalStructure.quoteCount !== structure.quoteCount ||
-    canonicalStructure.closing.contract !== structure.closing.contract
+    canonicalStructure.stageCount !== structure.stageCount ||
+    canonicalStructure.targetChars !== structure.targetChars ||
+    canonicalStructure.quoteBudget !== structure.quoteBudget
   ) {
     throw new Error("토픽 Blueprint archetype이 지원 목록에 없습니다.");
   }
@@ -365,21 +377,20 @@ function assertTopicBlueprint(blueprint: TopicBlueprintShadow): void {
   const uniqueShotTypes = new Set(scenes.map((scene) => scene.shotType)).size;
   const uniqueSubjects = new Set(scenes.map((scene) => scene.subject)).size;
   const uniqueActions = new Set(scenes.map((scene) => scene.action)).size;
-  const expectedNonClosingImages = structure.h2Count - 1;
   if (
-    visual.imageForEveryNonClosingH2 !== true ||
-    visual.expectedNonClosingH2Images !== expectedNonClosingImages ||
-    visual.expectedTotalImages !== structure.h2Count ||
-    visual.sceneRolePool.length < expectedNonClosingImages ||
+    !Number.isInteger(visual.expectedBodyImages) ||
+    !Number.isInteger(visual.expectedTotalImages) ||
+    visual.expectedBodyImages < 3 ||
+    visual.expectedTotalImages !== visual.expectedBodyImages + 1 ||
+    visual.sceneRolePool.length < visual.expectedBodyImages ||
     !Number.isInteger(visual.diversity.minSceneRoles) ||
-    visual.diversity.minSceneRoles < visual.expectedTotalImages ||
     visual.diversity.variedShotTypes !== true ||
     visual.diversity.variedSubjects !== true ||
     visual.diversity.variedActions !== true ||
     uniqueRoles < visual.diversity.minSceneRoles ||
     uniqueShotTypes < Math.min(4, visual.expectedTotalImages) ||
-    uniqueSubjects < visual.expectedTotalImages ||
-    uniqueActions < visual.expectedTotalImages ||
+    uniqueSubjects < visual.diversity.minSceneRoles ||
+    uniqueActions < visual.diversity.minSceneRoles ||
     scenes.some((scene) => !scene.role.trim() || !scene.shotType.trim() || !scene.subject.trim() || !scene.action.trim())
   ) {
     throw new Error("토픽 Blueprint visual plan이 이미지 수·역할 다양성 계약을 충족하지 않습니다.");

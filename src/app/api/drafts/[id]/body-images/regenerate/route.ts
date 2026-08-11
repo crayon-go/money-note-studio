@@ -6,7 +6,7 @@ import { generateOneImage } from "@/lib/thumbnails";
 import { loadSceneRoleResolver } from "@/lib/image-scene-roles";
 import { summarizeMarkdownForImage } from "@/lib/image-generation";
 import type { VisualSceneRole } from "@/lib/topic-universe";
-import { extractBodyHeadings, splitBodyByHeadings } from "@/lib/markdown";
+import { splitBodyForImages } from "@/lib/markdown";
 import { logOperation } from "@/lib/operation-log";
 import { dataPath } from "@/lib/data-path";
 import {
@@ -65,28 +65,25 @@ export async function POST(
     );
   }
 
-  // 대표(-1)는 heading 없음, 그 외는 현재 body_md에서 소제목을 찾는다.
+  // 대표(-1)는 heading 없음, 그 외는 현재 body_md에서 그 이미지 슬롯을 찾는다.
   let heading = "";
   let sectionSummary: string | undefined;
   let sceneRole: VisualSceneRole | undefined;
   if (sectionIndex >= 0) {
-    const h = extractBodyHeadings(draft.body_md ?? "").find(
-      (x) => x.sectionIndex === sectionIndex
+    // 섹션 요약과 촬영 지시는 전체 생성(runImageJob)과 **같은 값**을 넘겨야 한다.
+    // 한쪽만 넘기면 재생성한 사진만 다른 결로 나오고, 그건 오류가 아니라 육안으로만
+    // 보이는 어긋남이다. 그래서 양쪽 모두 splitBodyForImages()를 쓴다.
+    const segment = splitBodyForImages(draft.body_md ?? "").find(
+      (s) => s.sectionIndex === sectionIndex && !s.isClosing
     );
-    if (!h) {
+    if (!segment) {
       return NextResponse.json(
-        { error: `sectionIndex=${sectionIndex}에 해당하는 소제목이 없습니다.` },
+        { error: `sectionIndex=${sectionIndex}에 해당하는 본문 조각이 없습니다.` },
         { status: 400 }
       );
     }
-    heading = h.heading;
-    // 섹션 요약과 촬영 지시는 전체 생성(runImageJob)과 **같은 값**을 넘겨야 한다.
-    // 한쪽만 넘기면 재생성한 사진만 다른 결로 나오고, 그건 오류가 아니라 육안으로만
-    // 보이는 어긋남이다.
-    const block = splitBodyByHeadings(draft.body_md ?? "").find(
-      (b) => b.sectionIndex === sectionIndex
-    );
-    sectionSummary = block ? summarizeMarkdownForImage(block.md, 320) : undefined;
+    heading = segment.label;
+    sectionSummary = summarizeMarkdownForImage(segment.md, 320);
     sceneRole = loadSceneRoleResolver(conn, draft.topic_id)(sectionIndex, heading);
   }
 

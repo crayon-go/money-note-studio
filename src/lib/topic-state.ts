@@ -1,5 +1,5 @@
 import { db, type BodyImagesPayload, type TopicStatus } from "./db";
-import { extractBodyHeadings } from "./markdown";
+import { imageSlotsForBody } from "./markdown";
 import { dataPath } from "./data-path";
 import fs from "node:fs";
 import path from "node:path";
@@ -69,14 +69,17 @@ export function reviewCompletionIssues(topicId: number): string[] {
   if (!representative || representative.status !== "done" || !representative.imageUrl || !imageFileExists(representative.imageUrl, row.draft_id)) {
     issues.push("대표 이미지가 없습니다.");
   }
-  const expectedBodyImages = extractBodyHeadings(row.body_md ?? "").filter((heading) => !heading.isClosing);
-  const missingBodyImages = expectedBodyImages.filter((heading) => {
-    const image = images.find((item) => item.sectionIndex === heading.sectionIndex);
+  // 이미지 슬롯은 분량(550자)이 정한다. 라벨 문자열은 대조하지 않는다 — 본문을 한 글자 고쳐
+  // 조각 첫 문장이 바뀌어도 이미지는 여전히 그 자리의 것이고, 슬롯 개수가 달라지는 경우는
+  // sectionIndex 누락으로 이미 잡힌다.
+  const expectedBodyImages = imageSlotsForBody(row.body_md ?? "").filter((slot) => slot.sectionIndex >= 0);
+  const missingBodyImages = expectedBodyImages.filter((slot) => {
+    const image = images.find((item) => item.sectionIndex === slot.sectionIndex);
     return !image || image.status !== "done" || !image.imageUrl ||
-      image.heading.trim() !== heading.heading.trim() || !imageFileExists(image.imageUrl, row.draft_id);
+      !imageFileExists(image.imageUrl, row.draft_id);
   });
   if (missingBodyImages.length > 0) {
-    issues.push(`본문 소제목 이미지 ${missingBodyImages.length}개가 없거나 현재 소제목과 맞지 않습니다.`);
+    issues.push(`본문 이미지 ${missingBodyImages.length}개가 없습니다.`);
   }
   return issues;
 }
