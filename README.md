@@ -1,0 +1,191 @@
+# 네이버 경제·금융 블로그 발행 자동화 스튜디오
+
+네이버 경제·금융 블로그(경제이슈·주식·투자·부동산·금융·재테크)의 주제 발굴 → 글 작성 → 이미지 생성 → 예약 발행 → 성과 수집 → 이웃 자동화를 한 화면에서 운영하는 Next.js 스튜디오.
+
+> 이 프로젝트는 같은 구조의 생활건강 블로그 스튜디오를 복제해 콘텐츠 도메인을 금융으로 치환하고 운영 수치를 대시보드로 외부화한 것이다. 네이버 자동화 내부 구현(SmartEditor 발행기·세션·이웃 러너)은 실전 검증된 코드를 그대로 승계했다.
+
+## 무엇을 하나
+
+1. **주제 발굴** — 카테고리별 테마 + 네이버 자동완성 + 데이터랩 검색어트렌드 + 검색광고 월간 조회량 + 네이버 뉴스 + 구글 연관어 + Creator Advisor 유입검색어 + 기존 성과를 종합해 추천 (`/api/topics/suggest`)
+2. **글 생성** — Claude(Bedrock)로 경제·금융 해설 글 작성. 고정 인사말, 짧은 줄바꿈, 인용박스 소제목, 카테고리별 톤 분기, 첫 5줄 후킹 기준 적용 (`/api/draft/[topicId]`)
+3. **품질 체크** — 제목 후보, 첫 5줄 후킹, 본문 분량, 인용구, **출처 표기**, 단정·과장 표현(원금보장·확실한 수익류)을 자동 점검해 편집 화면에 표시
+4. **이미지 생성** — 대표 이미지 1장(+제목 자막 오버레이) + 소제목마다 1장. gpt-image-2 우선, 실패 시 gpt-image-1.5 폴백
+5. **검토** — 편집 화면에서 SEO·품질·이미지·본문을 확인하고 개별 이미지 재생성 (`/edit/[id]`)
+6. **예약 등록/발행** — Playwright로 네이버 SE3 에디터 자동화: 본문 paste + 스티커 + 이미지 삽입 + AI 활용 설정 ON + 예약/즉시 발행. 글 끝 같은 카테고리 관련글 링크 자동 추가
+7. **성과 수집** — 공감·댓글, Creator Advisor 주요 현황, 일자별 조회수/방문/평균사용시간, 유입 도메인, 유입검색어를 수집해 주제 추천에 환류
+8. **이웃 자동화** — 서로이웃 신청, 하트, 댓글, 루틴을 탭으로 분리. 위험 문구/하트 이력/댓글 이력/최근 활동 요약 제공
+
+## 카테고리
+
+```
+📊 경제이슈          📈 주식·투자         🏠 부동산            💰 금융·재테크
+ ├ 경제뉴스 해설      ├ 국내주식           ├ 시장동향           ├ 예적금·파킹통장
+ ├ 금리·환율          ├ 해외주식·ETF       ├ 청약·분양          ├ 대출·신용관리
+ └ 정책·제도          └ 배당·연금          └ 부동산 세금·정책    └ 절세·연말정산
+```
+
+**네이버 블로그 관리 화면에서 위 12개 하위 카테고리를 정확히 이 이름으로 직접 만들어야 한다.** 자동화는 `npm run naver:categories`로 이를 스크래핑해 `data/naver-category-map.json`(카테고리명 ↔ `categoryNo`)을 만들고, 발행 시 이 맵으로 카테고리를 지정한다. **이름이 매칭되지 않으면 예외가 아니라 조용히 기본 카테고리로 폴백**한다.
+
+가운뎃점(`·`)은 `resolveNaverCategoryNo()`의 `normalize()`가 구분자로 정규화하므로 중점(U+00B7)/가운뎃점(U+318D)/불릿(U+2022) 중 무엇으로 입력해도 매칭된다.
+
+## 콘텐츠 방침 — 정보·해설형
+
+투자 권유가 아니라 정보 해설을 쓴다. 프롬프트와 품질 검사가 함께 강제한다.
+
+- 개별 종목 매수·매도 권유, 목표가·수익률 예측 **금지**
+- "원금 보장", "확실한 수익", "무조건" 류 단정 표현 금지
+- 세금·법령은 시행 시점과 개정 가능성을 명시, 개별 상황은 전문가 상담 권유
+- 금리·조건은 **조회 시점**을 밝히고 변동 가능성 명시
+- 출처는 한국은행·금융감독원·금융위원회·국세청·통계청·기획재정부·국토교통부 등 공식 자료 우선
+
+금융 글은 시간이 지나면 틀린 글이 된다(금통위 전에 쓴 기준금리 글). 그래서 최신성 소스(네이버 뉴스)를 트렌드에 넣고, 본문 기준일 표기를 품질 항목으로 요구하며, 검토 완료 상태로 오래 대기한 초안은 큐에서 경고로 표시한다.
+
+## 설정
+
+`.env.local`에 필요한 값 (구조는 `.env.local.example` 참고):
+
+```
+NAVER_BLOG_ID                          # 발행 대상 블로그 ID. 비우면 대시보드 설정 화면의 값(DB)을 사용
+NAVER_CLIENT_ID / NAVER_CLIENT_SECRET  # 데이터랩 검색어트렌드 + 뉴스 검색 (공용)
+NAVER_SEARCHAD_ACCESS_LICENSE / NAVER_SEARCHAD_SECRET_KEY / NAVER_SEARCHAD_CUSTOMER_ID
+                                       # 검색광고 키워드 도구(월간 조회량). 비우면 해당 소스만 비활성화
+AWS_REGION / AWS_BEARER_TOKEN_BEDROCK  # Bedrock(Claude) API key 인증
+BEDROCK_MODEL_ID                       # 예: global.anthropic.claude-opus-5
+BEDROCK_COMMENT_MODEL_ID               # 댓글 자동화용 (Sonnet 5)
+BEDROCK_CONTENT_STUDIO_MODEL_ID        # 선택: 제목·도입 후보용. 없으면 댓글 모델 사용
+AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_API_KEY  # 이미지 생성(gpt-image)
+AZURE_OPENAI_DEPLOYMENT_15 / AZURE_OPENAI_DEPLOYMENT_2
+```
+
+**운영 수치(발행량·이웃 신청수·간격·지터·상한)는 env가 아니라 대시보드 설정 화면에서 조절한다.** 값은 `settings` 테이블에 저장되고 수동 실행·루틴 티커·오토파일럿이 같은 값을 읽는다. 브라우저 localStorage에는 수치를 두지 않는다 — 더 안전해진 코드 기본값보다 오래 살아남아 사고를 낸 전례가 있다.
+
+제목 자막 오버레이용 폰트(`assets/fonts/Pretendard-Black.otf`)가 포함되어 있어야 한다(배포 시 함께 배포). UI 본문 폰트와는 별개로, sharp가 이미지 합성에 쓴다.
+
+## 실행
+
+```bash
+npm run dev                 # 발행 스튜디오 (http://localhost:3300)
+npm run naver:login         # 네이버 로그인 → .playwright-session/naver.json (세션 ~9일 만료)
+npm run naver:categories    # 네이버 카테고리 ↔ categoryNo 매핑 수집 → data/naver-category-map.json
+npm run naver:verify-categories  # 수집한 맵으로 CATEGORY_OPTIONS 12개가 전부 해석되는지 확인(읽기 전용)
+npm run naver:publish -- --draft N --mode draft --headed   # 단일 draft 수동 발행(테스트)
+npm run naver:publish -- --draft N --check-only             # 브라우저 실행 없이 발행 입력 점검
+npm run naver:publish -- --draft N --mode reserve --at "2026-09-01 08:30" --dry-run --headed
+npm run backup              # DB/이미지/네이버 세션/카테고리 매핑 백업
+npm run restore -- --list   # 백업 목록 확인
+```
+
+포트는 **3300**이다(같은 구조의 다른 블로그 스튜디오와 동시 실행할 수 있게 3200과 분리했다). 두 프로젝트가 각자 `npm run dev`를 써도 포트가 달라 충돌하지 않는다.
+
+**단, 네이버를 실제로 조작하는 작업은 한 프로젝트에서만 돌린다.** `naver-operation-lock.ts`의 단일 작업 mutex는 프로세스 범위(`globalThis`)라 다른 프로젝트의 실행을 모른다. 세션 파일은 `process.cwd()` 기준이라 프로젝트끼리 계정이 섞이지는 않지만, 두 계정이 같은 IP에서 동시에 이웃 자동화를 돌리면 네이버 쪽에서 한 묶음으로 보인다.
+
+로그인은 **헤드풀 수동 로그인**(`npm run naver:login`)이 기본이고, 자격증명을 저장해 두면 세션 만료 시 자동 재로그인을 시도한다(`ensure-naver-session.ts`). 캡차·2단계 인증 화면이 뜨면 자동 로그인은 성공한 척하지 않고 즉시 실패하며 수동 로그인을 안내한다.
+
+발행 모드: `--mode draft`(임시저장) / `now`(즉시) / `reserve --at "YYYY-MM-DD HH:mm"`(예약). `--check-only`는 네이버 세션·카테고리·본문 변환·이미지 파일을 로컬에서만 점검하고 브라우저를 열지 않는다. `--dry-run`은 같은 점검 후 네이버 에디터에 진입해 최종 발행 버튼 직전에 멈춘다.
+
+## 운영 순서
+
+1. 처음 한 번: 설정 화면에서 `naver_blog_id`를 입력하고, 네이버에서 카테고리 12개를 만든 뒤 `npm run naver:categories` → `npm run naver:verify-categories`로 **12/12 매칭**을 확인한다. 매칭이 안 되면 그 카테고리 글은 조용히 기본 카테고리로 발행된다.
+2. 홈에서 `새 주제 추천`으로 후보를 만든다. 추천 카드에는 전략 유형, 출처, 경쟁도, 추천 점수가 표시된다.
+3. `초안 생성`을 실행하면 글 생성 → 품질 체크 → 이미지 생성 단계로 이어진다.
+4. 편집 화면에서 SEO, 품질 체크(출처 표기 포함), 이미지 그리드, 본문 미리보기/마크다운을 확인한다.
+5. 검토가 끝나면 `검토 완료`로 넘긴다.
+6. 홈의 `예약 등록`으로 네이버 예약 발행을 등록한다. 발행 시각은 **07:00~21:00을 하루 발행 개수만큼 균등 분할하고 각 구간 안에서 결정적 해시로 고른 시각**(10분 그리드)이다.
+7. 성과 패널에서 `빠른 수집` 또는 `전체 수집`으로 공감·댓글 커버리지를 채운다.
+8. 성과 패널의 `통계 조회`로 Creator Advisor 주요/상세 지표를 저장한다.
+9. 자동 실행은 실행 전 미리보기와 경고를 확인한 뒤 켠다. 자동 실행은 새 예약 등록이 생긴 경우에만 이웃 하트 부스트를 실행한다.
+
+## 성과 데이터
+
+- `post_metrics`: 발행 글 공감·댓글·조회수 슬롯(조회수는 Creator Advisor 상세 연동 전까지 null 가능)
+- `creator_advisor_snapshots`: Creator Advisor 주요 현황 스냅샷
+- `creator_advisor_daily_metrics`: 일자별 조회수·방문횟수·순방문자수·평균사용시간
+- `creator_advisor_referrer_domains`: 유입 도메인과 검색엔진 여부
+- `creator_advisor_trend_keywords`: Creator Advisor 카테고리별 인기 유입검색어를 주제 추천 seed로 사용. **내 블로그 유입 기반이므로 글이 쌓이기 전에는 빈 값이 정상이다.**
+
+## 이웃 자동화 데이터
+
+- `neighbor_request_history`: 서로이웃 신청/수락 이력
+- `neighbor_like_history`: 이웃 새 글/검색 하트 이력. 최근 N일 같은 글은 스킵(설정)
+- `neighbor_comment_history`: 서로이웃 최신글 댓글 이력
+- `search_comment_history`: 검색 댓글 글 단위 중복 방지
+- `neighbor_comment_attempt_history`: 댓글 성공/스킵/실패 시도 이력. 검색 댓글은 최근 N일 같은 블로그 성공 이력이 있으면 스킵(설정)
+
+금융 키워드로 검색하면 대출중개·리딩방·유사투자자문 광고 블로그가 대량으로 걸린다. 이웃 대상 판별에서 이런 블로그를 스킵한다.
+
+## 백업/복구
+
+로컬 운영 데이터는 `backups/<timestamp>/` 아래로 백업된다.
+
+```bash
+npm run backup
+npm run backup -- --keep 30
+npm run restore -- --list
+npm run restore -- --from backups/20260901-123000
+```
+
+백업 대상:
+
+- `data/studio.db` (SQLite 온라인 스냅샷, WAL 내용 포함)
+- `data/thumbnails`
+- `data/naver-category-map.json`
+- `.playwright-session/naver.json`
+
+각 백업의 `manifest.json`에는 파일 크기와 SHA-256 checksum이 기록되며 DB 무결성 검사를 통과해야 백업이 완료된다. 복구 전에는 개발 서버를 종료해야 하며, 현재 상태는 `backups/before-restore-<timestamp>/`에 자동 safety backup 된다. 서버 실행 중에도 DB 백업은 일관된 스냅샷으로 생성되지만 이미지까지 같은 시점으로 맞추려면 이미지 작업이 없을 때 백업하는 편이 안전하다.
+
+## DB 마이그레이션
+
+DB 연결 시 `schema_migrations`를 확인해 필요한 migration을 순서대로 적용한다. migration은 버전별 transaction으로 실행되며, 실패하면 해당 버전의 테이블·컬럼·인덱스·seed 변경이 모두 rollback되고 서버 초기화도 중단된다.
+
+코드 업데이트 후 처음 서버를 실행하기 전에는 `npm run backup`으로 운영 DB 스냅샷을 남긴다. 테스트는 `NAVER_BLOG_DATA_DIR` 아래의 임시 DB만 사용하므로 운영 `data/studio.db`를 변경하지 않는다.
+
+```bash
+npm run lint
+npm run typecheck
+npm test
+npm run check
+npm run content:backfill       # 기존 topics의 entity·Blueprint shadow를 멱등 보완
+```
+
+테스트 러너 환경변수:
+
+| 변수                         | 용도                                                                                                                                        |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TEST_FILTER=<부분문자열>` | 이름에 해당 문자열이 든 테스트만 실행                                                                                                       |
+| `TEST_CONTINUE=1`          | 첫 실패에서 멈추지 않고 끝까지 돌려 전체 피해 범위를 한 번에 확인. 실패가 하나라도 있으면**끝에서 던지므로 종료 코드는 여전히 1이다** |
+
+## 구조
+
+- `src/app/` — Next.js 앱 (대시보드, 편집 화면, 이웃 자동화, 설정, API 라우트)
+  - `home-client.tsx` 홈 상태와 생성 orchestration
+  - `home/` 주제 카드·필터·발행·예약 큐·서비스 상태 UI와 공통 타입/helper
+- `src/lib/` — 핵심 로직
+  - `brand.ts` 블로그 이름·인사말 3줄의 단일 출처 (**순수 상수만. DB·node:\* import 금지 — 클라이언트 번들에 들어간다**)
+  - `blog-id.ts` 블로그 ID 해석(env → DB 설정). 서버 전용
+  - `settings-store.ts` `settings` 테이블 읽기·쓰기 저수준 레이어
+  - `anthropic.ts` 글 생성 프롬프트·카테고리 가이드/테마·금융 안전 규칙
+  - `draft-generation.ts` · `image-generation.ts` 초안·이미지 background job 서비스
+  - `trends.ts` 주제 발굴 데이터 소스 통합(데이터랩·검색광고·뉴스·구글·Creator Advisor)
+  - `naver-searchad.ts` 검색광고 키워드 도구 월간 조회량
+  - `naver-autocomplete.ts` 자동완성 확장
+  - `thumbnails.ts` · `thumbnail-overlay.ts` 이미지 생성·제목 자막
+  - `markdown.ts` 마크다운 → 네이버 SE3 HTML 변환(짧은 줄바꿈·인용박스 소제목·풀쿼트)
+  - `migrations.ts` SQLite schema migration과 검증
+  - `topic-universe.ts` open-ended 소재·상황·경험·구조·이미지 역할 Blueprint
+  - `topic-universe-store.ts` entity registry와 topic Blueprint shadow 저장
+  - `topic-diversity.ts` 최근 Blueprint와 현재 배치를 함께 보는 전략 quota 보존형 다양성 선택
+  - `experience-archetypes.ts` 모델 경험 아키타입의 도입·본문 장면·결과 톤·마무리 로테이션
+  - `section-structure.ts` H2 제목·역할·경험 장면·인용구·체크리스트·이미지 슬롯 조립
+  - `content-studio.ts` 제목·도입 후보의 파싱·점수·선택·fallback
+  - `content-quality.ts` 품질 점수(후킹·분량·출처·과장 표현)
+  - `naver-operation-lock.ts` 로컬 단일 계정 브라우저 작업 mutex
+  - `naver-publisher.ts` Playwright 발행 자동화 (**손대지 않는다 — 셀렉터가 시행착오의 결과물**)
+  - `naver-worker.ts` 예약 발행 워커
+  - `scheduler.ts` 발행 슬롯 분배 (07~21시 균등 분할 + 결정적 해시 오프셋)
+  - `related-posts.ts` 글 끝 관련글 링크
+- `design-system/money-note-studio/MASTER.md` — 라이트 핀테크 터미널 디자인 시스템(라이트 전용, 다크 모드 없음)
+- `scripts/backup-utils.ts` — SQLite 온라인 백업, checksum, 무결성 검증, 안전 복구
+- `data/studio.db` — SQLite 운영 데이터와 `schema_migrations`
+- `docs/benchmark-finance-blog.md` — 금융 블로그 벤치마크 분석 + 적용 전략
+
+데이터 흐름: `topics`(주제) → `drafts`(본문) → `draft_body_images`(이미지) → `publish_schedules`(예약/발행).

@@ -1,0 +1,257 @@
+@import "tailwindcss";
+@plugin "@tailwindcss/typography";
+
+/* ─────────────────────────────────────────────────────────────────────────
+   발행 스튜디오 — 라이트 핀테크 토큰
+   기준: design-system/money-note-studio/MASTER.md
+
+   **라이트 전용이다.** `prefers-color-scheme` 분기를 두지 않는다 — 한 벌만
+   유지한다는 원칙은 다크였을 때와 같고 방향만 뒤집혔다. 분기를 남기면 OS 설정이
+   반대인 사용자에게만 절반이 다른 테마로 새는 경로가 된다. 실제로 복제 원본이
+   그 상태였다: 페이지는 다크인데 `.prose` 코드 블록만 라이트 값으로 남아 있었다.
+
+   ⚠️ **다크에서 라이트로 뒤집을 때 산술이 대칭이 아니다.** 다크에서는 원색
+   (#DC2626 등)이 텍스트로 미달이라 `-fg`를 **밝게** 갈랐는데, 라이트에서는 같은
+   원색이 흰 배경에서 4.83:1로 통과해 버린다. 그래서 값을 단순히 반전하면 `-fg`가
+   의미를 잃는다. 여기서는 분리를 유지하되 방향을 반대로 잡았다 — `-fg`를 **더
+   어둡게**(green-900·orange-900 계열) 두는 이유는 텍스트가 원색 알파 칠 위에
+   놓이기 때문이다(`bg-fail/15 text-fail-fg`). 그 합성 배경에서 원색은 대비를
+   잃지만 900단은 남는다. 이 파일의 모든 수치는 sRGB 상대휘도로 실측했다.
+   ───────────────────────────────────────────────────────────────────────── */
+
+@theme {
+  /* ── 표면 ──────────────────────────────────────────────────────────────
+     4단계. 라이트에서는 **z축이 뒤집힌다** — 위로 올라온 레이어가 더 밝다(흰색에
+     가까워진다). 다크에서 `raised`가 `surface`보다 밝았던 것과 방향이 반대다.
+
+     `surface`와 `overlay`가 둘 다 흰색인 건 의도다. 라이트는 위쪽이 흰색에서
+     막히므로 부유 레이어를 배경색으로 더 띄울 수 없다 — 대신 **그림자로** 띄운다
+     (아래 shadow 주석). 두 토큰을 합치지 않고 남겨 두는 이유는 호출부가 이미
+     "카드=surface / 부유=overlay"로 의미를 나눠 쓰고 있어서, 값이 같아도 이름이
+     의도를 기록하기 때문이다(나중에 overlay만 톤을 바꿀 여지도 남는다). */
+  --color-canvas: #e7ecf3; /* 페이지 배경 — 카드가 흰색으로 떠 보이게 한 단 낮췄다 */
+  --color-surface: #ffffff; /* 카드·패널 */
+  --color-raised: #f1f5f9; /* 카드 안의 카드, 입력창, 호버 (canvas 1.08 · surface 1.10) */
+  --color-overlay: #ffffff; /* 부유 레이어(팝오버·툴팁) — 계층은 그림자가 만든다 */
+
+  /* ── 테두리 ──────────────────────────────────────────────────────────────
+     3단계인데 **`line-strong`이 따로 있는 이유가 접근성이다.**
+     WCAG는 텍스트에 4.5:1을, 사용자 인터페이스 컴포넌트 경계에는 3:1을 요구한다.
+     기본 `line`(#CBD5E1)은 canvas에서 1.25:1이라 그 기준에 한참 못 미친다 —
+     카드 묶음 경계는 **장식**이라(내용이 경계 없이도 전달된다) 면제되지만,
+     입력창·토글·셀렉트 테두리는 "여기가 입력 영역"이라는 정보를 그 선만으로
+     전달하므로 면제되지 않는다. 실측: #64748B → canvas 4.01 / surface 4.76 /
+     raised 4.34 — 가장 어두운 배경(canvas)에서도 3:1을 넘긴다.
+     (다크에서는 같은 #64748B가 4.24/3.75/3.07이었다. 값이 그대로 살아남은 건
+     중간 회색이라 양쪽 극단에서 모두 3:1을 넘기기 때문이다.) */
+  --color-line: #cbd5e1; /* 카드·패널 경계 (장식) */
+  --color-line-soft: #e2e8f0; /* 표 구분선처럼 약한 경계 */
+  --color-line-strong: #64748b; /* 입력창·토글 등 컨트롤 경계 (3:1 필요) */
+
+  /* ── 전경 ──────────────────────────────────────────────────────────────
+     3단계. 대비를 실측했다(가장 어두운 배경 canvas #E7ECF3 기준):
+       ink #0F172A → 15.18:1 · ink-mid #475569 → 6.44:1 · ink-dim #5A6A80 → 4.65:1
+     **다크 때와 달리 ink-dim도 4.5:1을 넘긴다.** 다크의 ink-dim(#64748B)은 4.24로
+     미달이라 큰 글씨 전용이었는데, 라이트에서는 한 단 어둡게(#5A6A80) 잡아 본문에
+     써도 되는 값으로 올렸다 — 라이트는 어두운 쪽으로 여유가 넓다. 그래도 위계를
+     위해 보조 텍스트는 계속 ink-mid를 쓴다. */
+  --color-ink: #0f172a;
+  --color-ink-mid: #475569;
+  --color-ink-dim: #5a6a80;
+
+  /* ── 시스템 상태 ────────────────────────────────────────────────────────
+     **초록은 시스템 상태 전용이다.** 세션 정상·작업 성공에만 쓰고 시장 수치에는
+     절대 쓰지 않는다(아래 시장 색 주석 참고).
+
+     ⚠️ **`-fg` 접미가 붙은 것만 텍스트에 쓴다.** 라이트에서는 원색이 흰 배경에서
+     간신히 통과하지만(#DC2626 → 4.83), 텍스트가 실제로 놓이는 곳은 흰 배경이
+     아니라 **같은 원색의 알파 칠 위**다(`bg-fail/15 text-fail-fg`). 그 합성
+     배경에서는 원색끼리 대비가 무너진다 — 실측 #DC2626 on `bg-fail/15` = 1.0
+     수준(같은 색이므로). 그래서 배경용(원색)과 텍스트용(900단)을 분리한다.
+     `-fg` 값은 배경 4단 × 알파 5·10·15·25% 전 조합에서 4.5:1 이상을 실측으로
+     확인했다(최저 4.65 — `bg-fail/25` on canvas 계열). */
+  --color-ok: #15803d; /* 배경·테두리·점 (surface 5.02 — 3:1 통과) */
+  --color-ok-fg: #14532d; /* 텍스트 (canvas 7.74:1) */
+  --color-ok-soft: #dcfce7;
+  --color-warn: #b45309; /* amber-500(#F59E0B)은 흰 배경에서 2.15로 점·테두리조차 안 보인다 */
+  --color-warn-fg: #7c2d12; /* canvas 7.97:1 */
+  --color-warn-soft: #fef3c6;
+  --color-fail: #dc2626;
+  --color-fail-fg: #991b1b; /* canvas 7.06:1 */
+  --color-fail-soft: #fee2e2;
+  --color-info: #0284c7; /* sky-400(#38BDF8)은 흰 배경 2.14 — 포커스 링으로 못 쓴다 */
+  --color-info-fg: #075985; /* canvas 6.43:1 */
+  --color-info-soft: #e0f2fe;
+
+  /* ── 시장 수치 ──────────────────────────────────────────────────────────
+     **한국 금융 관례: 상승 = 빨강, 하락 = 파랑.** 미국식과 반대다.
+
+     빨강이 "실패"와 "상승" 두 뜻을 갖게 되므로 시장 수치에는 **항상 ▲/▼를
+     병기한다.** 색만으로 구분하면 색각 이상 사용자는 물론 정상 시력 사용자도
+     "빨간 숫자 = 나쁜 것"으로 잘못 읽는다. 이건 접근성 요구사항이면서 동시에
+     의미 충돌을 푸는 유일한 방법이다.
+
+     시장 수치는 대부분 **표 안의 숫자**(작은 글씨)라 텍스트 기준을 반드시 넘겨야
+     하고, 배지에서는 **자기 색의 /15 알파 위에 자기 색을 얹는다**(`badge.tsx`).
+     그래서 `-fg` 분리 없이 처음부터 어두운 톤을 쓴다 — 실측(canvas / 자기 /15):
+       up #A81E17 → 6.24 / 5.01 · down #1E40AF → 7.41 / 6.00 · 둘 다 통과.
+     한 단 밝은 #C2261F를 쓰면 텍스트는 통과(5.16)하지만 자기 /15 배지에서
+     4.09로 탈락한다 — 라이트에서 알파 배지가 병목이라 여기를 기준으로 잡았다. */
+  --color-market-up: #a81e17;
+  --color-market-down: #1e40af;
+  --color-market-flat: #556274;
+
+  /* ── 강조 ──────────────────────────────────────────────────────────────
+     CTA는 초록(MASTER.md accent). 시장 색과 겹치지 않아 안전하다.
+     버튼은 흰 글씨를 얹는데 **라이트에서는 이게 오히려 편해졌다** —
+     #FFF on #15803D = 5.02:1로 작은 글씨 기준까지 통과한다(다크의 #16A34A는
+     3.31로 큰 글씨 전용이었다). 그래도 `font-semibold` 강제는 유지한다:
+     대비가 아니라 버튼의 시각 무게를 위한 것이고, 되돌릴 이유가 없다. */
+  --color-accent: #15803d;
+  --color-accent-hover: #166534;
+  --color-on-accent: #ffffff;
+
+  /* ── 차트 시리즈 ────────────────────────────────────────────────────────
+     4개까지. 색만으로 구분하지 않고 선 스타일(실선·파선)을 함께 바꾼다.
+     **빨강·파랑 계열을 일부러 뺐다** — 시장 색(up #A81E17 · down #1E40AF)과 같은
+     계열이면 "이 선이 상승을 뜻하나?"로 읽힌다. 시장 방향과 무관한 시계열
+     (발행 건수·유입 수)에 쓰는 색이라 의미가 섞이면 안 된다.
+
+     ⚠️ chart 색은 선/막대뿐 아니라 **배지 텍스트로도 쓰인다**(`topic-card.tsx`의
+     전략 배지 `bg-chart-3/15 text-chart-3`). 그래서 시각화용 밝은 톤이 아니라
+     자기 /15 알파 위에서 4.5:1을 넘기는 어두운 톤으로 잡았다 — 최저 chart-3
+     4.65:1(canvas). 밝게 바꾸면 선은 예뻐지고 배지 글씨만 조용히 안 읽힌다. */
+  --color-chart-1: #075985;
+  --color-chart-2: #5b21b6;
+  --color-chart-3: #854d0e;
+  --color-chart-4: #115e59;
+
+  /* ── 폰트 ──────────────────────────────────────────────────────────────
+     MASTER.md는 Fira Code/Fira Sans를 권고했지만 **Fira Sans에 한글 글리프가 없다.**
+     UI가 전부 한국어라 그대로 쓰면 한글이 전부 시스템 폰트로 폴백해 자소가 어긋난다.
+     본문은 Pretendard Variable(로컬 woff2), 숫자·로그·시각은 JetBrains Mono. */
+  --font-sans: var(--font-pretendard), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-jetbrains-mono), ui-monospace, monospace;
+
+  /* ── 간격 (밀도 9/10) ───────────────────────────────────────────────────
+     MASTER.md의 dense 스케일 2–32px. 대시보드라 정보 밀도를 높게 잡는다. */
+  --spacing-xs: 0.125rem;
+  --spacing-sm: 0.25rem;
+  --spacing-md: 0.5rem;
+  --spacing-lg: 0.75rem;
+  --spacing-xl: 1rem;
+  --spacing-2xl: 1.5rem;
+  --spacing-3xl: 2rem;
+
+  /* ── 그림자 ────────────────────────────────────────────────────────────
+     **라이트에서는 그림자가 계층의 주 수단이다.** 다크에서는 검정 그림자가 어두운
+     배경에 묻혀서 배경 명도차로 계층을 만들었지만, 라이트는 `surface`·`overlay`가
+     둘 다 흰색이라 명도차로 띄울 수가 없다(흰색 위로는 여유가 없다). 그림자가
+     유일하게 남은 z축 신호다.
+
+     검정(`0 0 0`) 대신 `ink`의 남색조(15 23 42)를 쓴다 — 순수 검정 그림자는
+     푸른 회색 배경(#E7ECF3) 위에서 탁한 갈색으로 보인다. 알파는 다크의 0.3~0.5
+     에서 0.06~0.14로 낮췄다: 라이트에서 같은 알파를 쓰면 카드마다 검은 테를 두른
+     것처럼 무거워진다. 대신 2겹으로 겹쳐 번짐을 부드럽게 만든다. */
+  --shadow-sm: 0 1px 2px rgb(15 23 42 / 0.06);
+  --shadow-md: 0 2px 4px rgb(15 23 42 / 0.05), 0 4px 12px rgb(15 23 42 / 0.08);
+  --shadow-lg: 0 4px 8px rgb(15 23 42 / 0.06), 0 12px 32px rgb(15 23 42 / 0.12);
+
+  /* ── 전환 ──────────────────────────────────────────────────────────────
+     150–300ms(MASTER.md). Expo.out 계열 베지어 — 시작이 빠르고 끝이 부드럽다. */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Pretendard Variable — next/font/local이 --font-pretendard를 주입한다(layout.tsx). */
+
+:root {
+  color-scheme: light;
+}
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  /* 한국어는 단어 중간 줄바꿈이 기본이라 긴 제목이 어색하게 끊긴다. */
+  word-break: keep-all;
+  overflow-wrap: break-word;
+}
+
+/* 숫자를 표에서 세로로 정렬한다 — 가변폭 숫자는 자릿수가 흔들려 읽기 어렵다. */
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 포커스 링을 지우지 않는다(접근성). 흰 배경에서 보이도록 진한 색을 쓴다 —
+   `info`(#0284C7)는 배경 4단 전부에서 3.45:1 이상이라 UI 컴포넌트 기준(3:1)을
+   넘긴다. 다크에서 쓰던 sky-400(#38BDF8)은 흰 배경에서 2.14로 사실상 안 보인다. */
+:focus-visible {
+  outline: 2px solid var(--color-info);
+  outline-offset: 2px;
+}
+
+/* 모션 축소 요청을 존중한다. 애니메이션을 끄되 **전환은 1ms로 남긴다** —
+   0s로 두면 일부 브라우저에서 transitionend가 발화하지 않아 그걸 기다리는
+   코드가 멈춘다. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* ── prose (초안 편집기 마크다운 프리뷰) ─────────────────────────────────
+   라이트 값만 남긴다. 복제 원본은 라이트를 기본값으로 두고 다크를 미디어 쿼리로
+   덮는 구조였는데, 그렇게 두면 OS 설정이 반대인 사용자에게만 이 블록이 페이지와
+   다른 테마로 남아 배경과 글씨가 같은 색이 된다. 분기 없이 한 벌만 둔다.
+
+   **여기 값을 하드코딩하지 않고 토큰으로 두는 게 중요하다.** 실제로 깨졌던
+   이력이 이 블록이다 — 토큰을 쓰는 곳은 테마를 뒤집을 때 같이 따라오고, 하드코딩
+   한 곳만 남는다. 아래 두 개(`pre` 배경·인라인 코드 색)만 예외인데 이유를 각각
+   주석으로 적었다. */
+.prose {
+  --tw-prose-body: var(--color-ink-mid);
+  --tw-prose-headings: var(--color-ink);
+  --tw-prose-bold: var(--color-ink);
+  /* 링크는 본문 크기 텍스트라 4.5:1이 필요하다. 원색 `info`(#0284C7)는 흰 배경에서
+     4.10으로 미달이므로 `-fg`(#075985, 7.56)를 쓴다. */
+  --tw-prose-links: var(--color-info-fg);
+  --tw-prose-quotes: var(--color-ink-mid);
+  --tw-prose-quote-borders: var(--color-line);
+  --tw-prose-hr: var(--color-line-soft);
+  --tw-prose-bullets: var(--color-ink-dim);
+  --tw-prose-counters: var(--color-ink-dim);
+  --tw-prose-th-borders: var(--color-line);
+  --tw-prose-td-borders: var(--color-line-soft);
+}
+
+/* 코드 블록은 배경을 `raised`로 한 단 낮춰 본문과 구분한다. `surface`(흰색)와의
+   대비가 1.10:1뿐이라 테두리 1px이 실제 경계를 만든다 — 지우면 블록이 사라진다. */
+.prose pre {
+  background-color: var(--color-raised);
+  color: var(--color-ink);
+  border: 1px solid var(--color-line);
+}
+.prose pre code {
+  color: inherit;
+  background: transparent;
+  font-weight: 400;
+}
+/* 인라인 코드 (`backticks`)
+   색만 토큰 밖에 있다: 코드 강조용 분홍은 UI 어디에도 안 쓰여서 토큰으로 올릴
+   근거가 없다. #BE185D는 `raised` 배경에서 5.13:1(본문 크기라 4.5:1 필요). */
+.prose :not(pre) > code {
+  background-color: var(--color-raised);
+  color: #be185d;
+  padding: 0.125rem 0.375rem;
+  border-radius: 0.25rem;
+  font-weight: 500;
+}
+.prose :not(pre) > code::before,
+.prose :not(pre) > code::after {
+  content: none;
+}
