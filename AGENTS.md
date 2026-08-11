@@ -79,3 +79,13 @@ This version has breaking changes — APIs, conventions, and file structure may 
 - 폴백을 새로 넣을 때는 **왜 조용히 폴백해도 되는지** 주석으로 남긴다. 이유를 못 쓰겠으면 던지는 게 맞다.
 - 네이버를 실제로 조작하는 변경은 소량(신청 3건·하트 3건·댓글 2건)으로 먼저 확인한다.
 - 코드 수정 후 `npm run check`(lint + typecheck + test). DB 스키마를 건드렸으면 그 전에 `npm run backup`.
+- 커밋·푸시는 별도 승인 없이 진행한다(사용자 상시 허가). 원격은 `crayon-go/money-note-studio`.
+- **커밋에 사람 이름을 남기지 않는다.** 저장소가 공개로 바뀔 예정이라 작성자·커미터·트레일러 어디에도
+  개인·조직·도구 이름을 쓰지 않는다. 저장소 로컬 설정(`user.name`/`user.email`)이 `crayon-go` +
+  `crayon-go@users.noreply.github.com`으로 고정돼 있으니 **`--author`로 덮어쓰지 말고**,
+  `Co-Authored-By` 같은 트레일러도 붙이지 않는다. 전역 git 설정과 다르므로 `git clone`을 새로 하면
+  이 두 값을 먼저 다시 설정한다.
+- **커밋 전에 값 유출을 기계적으로 확인한다.** 눈으로 훑는 것으로는 부족하다 — `.env.local`의 값과
+  DB `settings.naver_blog_id`를 읽어 스테이징된 blob(`git show :<path>`) 전체에서 문자열 검색한다.
+  모델 ID·deployment 이름·API 버전은 공개 식별자라 히트해도 정상이고, 키·토큰·계정 ID·블로그 문구가
+  히트하면 커밋을 멈춘다. 검사 결과를 출력할 때도 **키 이름과 발견 여부만** 적고 값은 찍지 않는다.
