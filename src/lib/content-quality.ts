@@ -1,4 +1,5 @@
-import { GREETING_FIRST_LINE, GREETING_LAST_LINE, GREETING_MIDDLE_LINE } from "./brand";
+import { GREETING_FIRST_LINE, GREETING_LAST_LINE, GREETING_LINES, GREETING_MIDDLE_LINE } from "./brand";
+import { CLOSING_COMMENT_RE } from "./markdown";
 import { inferTopicIntent } from "./topic-strategy";
 import {
   FABRICATED_EXPERIENCE_RE,
@@ -181,6 +182,55 @@ function inspectMarkdownContract(body: string): {
   return { h2, quoteCount, validFences };
 }
 
+// 본문 문단의 평균 글자수. 벤치마크 실측은 48자/문단(중앙값, 범위 36~57)이다(§3-2).
+//
+// 셈에서 빼는 것들과 이유:
+//   - 인사말 3줄 — 브랜드 규약이라 길이가 고정이고, 3줄 전부 짧아서 평균을 끌어내린다.
+//   - 맺음(한줄 코멘트~면책) — 성격이 다른 블록이고 길이 규약도 다르다.
+//   - 소제목·펜스·구분선 — 문단이 아니다.
+// 이걸 안 빼면 정상 초안이 40자대로 나와 하한을 못 넘긴다.
+//
+// 하한 42는 실측 범위의 아래끝(36)과 목표(48) 사이에 둔 값이다. 36까지 허용하면
+// 벤치마크에서 가장 잘게 쓴 편을 정상으로 인정하는 셈이 되고, 48을 요구하면 중앙값을
+// 하한으로 쓰는 것이라 정상 초안 절반이 걸린다.
+const PARAGRAPH_CHARS_FLOOR = 42;
+
+function inspectParagraphDensity(body: string): { status: QualityCheck["status"]; message: string } {
+  const lines: string[] = [];
+  let activeFence = false;
+  let reachedClosing = false;
+  for (const raw of body.split("\n")) {
+    const line = raw.trim();
+    // 펜스는 열기·닫기가 같은 마커로 나오므로 토글로 충분하다.
+    if (/^(:::|```|~~~)/.test(line)) {
+      activeFence = !activeFence;
+      continue;
+    }
+    if (activeFence || !line) continue;
+    if (CLOSING_COMMENT_RE.test(line)) reachedClosing = true;
+    if (reachedClosing) continue;
+    if (/^#{1,6}\s/.test(line)) continue;
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) continue;
+    if (GREETING_LINES.some((greet) => line === greet)) continue;
+    lines.push(line);
+  }
+
+  // 문단이 거의 없으면 밀도를 말할 수 없다 — 분량 검사가 이미 bad를 낸 상태다.
+  if (lines.length < 10) return { status: "warn", message: `문단 ${lines.length}개 — 밀도를 판정할 만큼 길지 않음` };
+
+  const chars = lines.reduce((sum, line) => sum + line.replace(/[*_`]/g, "").replace(/\s+/g, "").length, 0);
+  const avg = chars / lines.length;
+  const short = lines.filter((line) => line.replace(/\s+/g, "").length < PARAGRAPH_CHARS_FLOOR).length;
+  const shortRatio = short / lines.length;
+  const detail = `문단 ${lines.length}개 · 평균 ${avg.toFixed(1)}자 · ${PARAGRAPH_CHARS_FLOOR}자 미만 ${Math.round(shortRatio * 100)}%`;
+
+  // 평균이 하한을 넘고 짧은 문단이 절반 미만이면 정상. 평균만 보면 긴 문단 몇 개가
+  // 짧은 문단 다수를 가리므로 비율을 함께 본다.
+  if (avg >= PARAGRAPH_CHARS_FLOOR && shortRatio < 0.5) return { status: "good", message: detail };
+  if (avg >= PARAGRAPH_CHARS_FLOOR - 5 && shortRatio < 0.7) return { status: "warn", message: detail };
+  return { status: "bad", message: detail };
+}
+
 function firstContentLines(md: string, limit: number): string[] {
   return md
     .split("\n")
@@ -214,6 +264,8 @@ function recommendationFor(check: QualityCheck): string | null {
       return ":::quote/tip/warn/info 블록의 열기와 닫기를 맞추고 중첩하지 마세요.";
     case "본문 분량":
       return "본문은 공백 제외 2,400~3,200자 안에서 근거를 붙여 채우세요.";
+    case "문단 밀도":
+      return "문단 수를 늘리지 말고 한 문단에 담기는 정보를 늘리세요. 짧은 문단에는 수치·기준일·조건·출처 중 빠진 것을 채우고, 채울 게 없으면 앞 문단과 합칩니다.";
     case "첫 5줄 후킹":
       return "첫 5줄 안에 검색 키워드, 독자 상황, 이 글에서 얻을 답을 넣으세요.";
     case "근거/안전":
@@ -318,6 +370,16 @@ export function analyzeDraftQuality(input: {
     status: length >= 2400 && length <= 3200 ? "good" : length >= 2000 && length <= 3600 ? "warn" : "bad",
     message: `${length.toLocaleString()}자`,
   });
+
+  // 문단 밀도 — **총 분량만 보면 이 실패가 안 보인다.** 실측 초안이 2,958자로 밴드
+  // 한가운데를 맞췄는데 79문단 × 37.4자였다. 벤치마크는 52문단 × 48자다(§3-2). 같은
+  // 총량을 잘게 쪼개면 문단 수만 늘고 한 문단이 나르는 정보가 줄어, "한 문장 = 한 개의
+  // 사실"이 "한 문장 = 잘라낸 감상"으로 바뀐다(§3-2의 대조 예시가 정확히 이것이다).
+  //
+  // 그래서 분량 검사와 **따로** 세운다. 총량은 통과하고 밀도만 미달하는 조합이 실제로
+  // 나왔으므로, 한 항목으로 합치면 다시 가려진다.
+  const density = inspectParagraphDensity(body);
+  checks.push({ label: "문단 밀도", status: density.status, message: density.message });
 
   // 도입부. 소제목이 없으므로 H2로 자를 수 없다 — 빈 줄로 갈린 앞 네 덩이를 도입으로 본다
   // (인사말 + 사건 제시 1~2문단 + 도입 문단).

@@ -3570,6 +3570,18 @@ function testSectionStructureAssembler() {
       totalParagraphs * Number(bandMin) >= 2400,
       `문단 ${totalParagraphs}개 × 하한 ${bandMin}자 = ${totalParagraphs * Number(bandMin)}자로 밴드 하한 미달이다`
     );
+    // 문단 수를 **상한**으로 못 박는지. `내외`로 열어두면 모델이 총량을 문단 수로 채운다
+    // (실측: 63개 지시에 70문단 · 문단당 38.6자 — 총량은 밴드를 통과했고 밀도만 미달이라
+    // `본문 분량` 검사에 걸리지 않았다). 이 단정이 그 탈출구를 막는다.
+    assert.ok(
+      prompt.includes(`전체 문단 ${totalParagraphs}개를 **넘기지 않습니다.**`),
+      `프롬프트가 문단 수를 상한으로 못 박지 않았다:\n${prompt}`
+    );
+    assert.ok(!prompt.includes("개 내외"), `프롬프트에 문단 수를 여는 "내외"가 남아 있다:\n${prompt}`);
+    assert.ok(
+      prompt.includes("문단을 늘리지 말고 각 문단을 늘립니다"),
+      `분량 부족 시 대응 지시가 없다 — 모델이 문단 수를 늘리는 쪽을 고른다:\n${prompt}`
+    );
   }
 
   // 인용 예산이 있는 골격과 없는 골격이 실제로 갈리는지. 둘 다 0이면 위 합계 단정이 공회전한다.

@@ -59,7 +59,7 @@ export interface NaverPublishInput {
   // 'reserve': 예약 발행 — scheduledAt 필수 (Date)
   mode: "draft" | "now" | "reserve";
   scheduledAt?: Date;
-  // 본문 끝에 붙일 관련글 URL 목록. 각 URL을 타이핑+Enter → 네이버가 썸네일 카드로 변환(가운데 정렬).
+  // 본문 끝에 붙일 관련글 URL 목록. 각 URL을 타이핑+Enter → 네이버가 썸네일 카드로 변환(좌측 정렬).
   // 비어있으면 아무것도 안 붙인다. (마크다운 블록 ❌ — 링크 주소만)
   relatedUrls?: string[];
   // 디버그: headed=true면 화면 띄움
@@ -144,8 +144,8 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
 
     step("fill-body");
     if (input.bodyBlocks && input.bodyBlocks.length > 0) {
-      // 블록 분할 발행: 블록 paste → 각 블록 뒤에 스티커/이미지 삽입.
-      // (대표이미지·스티커도 bodyBlocks.after로 들어오므로 별도 삽입 안 함)
+      // 블록 분할 발행: 블록 paste → 각 블록 뒤에 이미지 삽입.
+      // (대표이미지도 bodyBlocks.after로 들어오므로 별도 삽입 안 함)
       await fillBodyBlocks(page, input.bodyBlocks, step);
     } else {
       await fillBodyHtml(page, input.bodyHtml);
@@ -160,7 +160,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     step("enable-ai-mark");
     await enableAiMarkOnAllImages(page);
 
-    // 본문 끝에 관련글 링크 주소만 추가(있으면). 마크다운 블록 ❌ — URL 3개 가운데 정렬.
+    // 본문 끝에 관련글 링크 주소만 추가(있으면). 마크다운 블록 ❌ — URL 3개 좌측 정렬.
     const relatedUrls = (input.relatedUrls ?? []).filter((u) => u && u.trim());
     if (relatedUrls.length > 0) {
       step("focus-body-end");
