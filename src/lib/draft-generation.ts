@@ -9,6 +9,7 @@ import {
 } from "./content-studio";
 import { dataPath } from "./data-path";
 import { db } from "./db";
+import { buildEvidencePrompt, collectDraftEvidence, type DraftEvidence } from "./draft-evidence";
 import {
   emitFinal,
   emitProgress,
@@ -18,7 +19,7 @@ import {
   removeJob,
   type Job,
 } from "./job-registry";
-import { normalizeGeneratedMarkdown } from "./markdown";
+import { findReplacementChars, normalizeGeneratedMarkdown } from "./markdown";
 import { logOperation } from "./operation-log";
 import { normalizeNaverTags } from "./tags";
 import { buildNarrativePrompt, getNarrativeProfile, resolveNarrativePlan } from "./narrative-archetypes";
@@ -198,56 +199,153 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       narrativeArchetype: narrativePlan.archetype,
       recentSnapshots: loadRecentDraftTitleIntroSnapshots(conn, 30, topic.id),
     };
+    // 근거 수집. **실패해도 초안 생성을 멈추지 않는다** — 근거가 없으면 근거 블록이
+    // "시점 의존 수치를 쓰지 마세요"로 바뀌어 오히려 안전한 글이 나온다. 여기서 던지면
+    // 뉴스 API가 잠깐 죽은 동안 초안이 통째로 실패한다.
+    //
+    // **스튜디오 호출보다 먼저 한다.** 도입 hook은 "날짜·주체·무슨 일"을 요구하는 자리라
+    // 근거 없이 만들면 거기서 숫자를 지어내고, 그 한 줄이 글의 첫 문장으로 발행된다.
+    let evidence: DraftEvidence | null = null;
+    try {
+      evidence = await collectDraftEvidence({
+        title: topic.title,
+        keyword: topic.keyword,
+        today: new Date(),
+      });
+      if (evidence.failures.length > 0) {
+        logOperation({
+          kind: "draft",
+          status: "warn",
+          message: `근거 수집 일부 실패 (기사 ${evidence.articles.length}건 확보)`,
+          topicId: topic.id,
+          detail: { failures: evidence.failures },
+        });
+      }
+      emitProgress(job, "notice", {
+        message:
+          evidence.articles.length > 0
+            ? `근거 기사 ${evidence.articles.length}건 확보 — 이 안의 수치만 씁니다.`
+            : "근거 기사를 찾지 못했습니다 — 시점 의존 수치 없이 작성합니다.",
+      });
+    } catch (error) {
+      if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
+      evidence = null;
+      logOperation({
+        kind: "draft",
+        status: "warn",
+        message: "근거 수집 실패 — 수치 금지 모드로 작성",
+        topicId: topic.id,
+        detail: { error: error instanceof Error ? error.message : String(error) },
+      });
+    }
+    // 두 LLM 호출이 **같은 근거 문자열**을 본다. 따로 만들면 도입과 본문이 서로 다른
+    // 수치 집합을 근거로 삼아 글 안에서 숫자가 어긋난다.
+    const evidencePrompt = buildEvidencePrompt(evidence);
+
     let studioSelection: ContentStudioSelection | null = null;
     try {
       studioSelection = await generateContentStudioSelection({
         context: studioContext,
         signal: abortController.signal,
+        evidencePrompt,
       });
     } catch (error) {
       if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       studioSelection = null;
     }
 
-    const userPrompt = buildDraftUserPrompt(topic, blueprint, narrativePrompt, recentArchetypes, studioSelection);
+    const userPrompt = buildDraftUserPrompt(
+      topic,
+      blueprint,
+      narrativePrompt,
+      recentArchetypes,
+      studioSelection,
+      evidence
+    );
     // Opus 5는 thinking이 기본 on이고 max_tokens는 thinking+본문 합계 상한이다.
     // 본문 JSON만 2만 토큰 가까이 쓰므로 thinking 몫을 더 얹어야 잘리지 않는다
     // (잘리면 아래에서 에러로 폐기 → 초안 1편이 통째로 버려진다).
     const maxTokens = 40000;
-    const llmStream = anthropic().messages.stream(
-      {
-        model: DRAFT_MODEL_ID,
-        max_tokens: maxTokens,
-        system: [{ type: "text", text: DRAFT_SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
-        messages: [{ role: "user", content: userPrompt }],
-      },
-      { signal: abortController.signal }
-    );
 
+    // 깨진 문자가 나오면 같은 프롬프트로 다시 부른다. 시도 상한을 2로 두는 이유는 이게
+    // 프롬프트 문제가 아니라 전송·디코딩 쪽 사고라서, 재시도가 결정적으로 낫거나 나쁘지
+    // 않고 그냥 다시 뽑으면 대개 깨끗하게 온다는 것뿐이다. 3회 이상은 초안 하나에 5분씩
+    // 더 쓰면서 성공률은 안 올린다.
+    const MAX_ATTEMPTS = 2;
+    let parsed: DraftJSON | null = null;
+    let message: Awaited<ReturnType<typeof callWriter>>["message"] | null = null;
     let outputChars = 0;
-    let lastEmit = 0;
-    llmStream.on("text", (delta: string) => {
-      outputChars += delta.length;
-      const now = Date.now();
-      if (now - lastEmit > 200) {
-        lastEmit = now;
-        emitProgress(job, "progress", {
-          outputTokens: Math.round(outputChars * 1.2),
-          outputChars,
-          elapsed: now - job.startedAt,
-          estimatedTotal: 5000,
-        });
+
+    async function callWriter(attempt: number) {
+      const llmStream = anthropic().messages.stream(
+        {
+          model: DRAFT_MODEL_ID,
+          max_tokens: maxTokens,
+          system: [{ type: "text", text: DRAFT_SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
+          messages: [{ role: "user", content: userPrompt }],
+        },
+        { signal: abortController.signal }
+      );
+
+      let lastEmit = 0;
+      // 재시도면 진행률이 뒤로 가지 않게 이어서 센다(0으로 되돌리면 UI가 멈춘 것처럼 보인다).
+      const baseChars = attempt > 1 ? outputChars : 0;
+      let attemptChars = 0;
+      llmStream.on("text", (delta: string) => {
+        attemptChars += delta.length;
+        outputChars = baseChars + attemptChars;
+        const now = Date.now();
+        if (now - lastEmit > 200) {
+          lastEmit = now;
+          emitProgress(job, "progress", {
+            outputTokens: Math.round(outputChars * 1.2),
+            outputChars,
+            elapsed: now - job.startedAt,
+            estimatedTotal: 5000,
+          });
+        }
+      });
+
+      const finalMessage = await llmStream.finalMessage();
+      if (finalMessage.stop_reason === "max_tokens") {
+        throw new Error(`응답이 max_tokens 한도(${maxTokens})에 걸려 잘렸습니다.`);
       }
-    });
-
-    const message = await llmStream.finalMessage();
-    if (message.stop_reason === "max_tokens") {
-      throw new Error(`응답이 max_tokens 한도(${maxTokens})에 걸려 잘렸습니다.`);
+      const textBlock = finalMessage.content.find((block) => block.type === "text");
+      if (!textBlock || textBlock.type !== "text") throw new Error("Claude 응답에 텍스트 블록이 없음");
+      return { message: finalMessage, draft: extractDraftJSON(textBlock.text) };
     }
-    const textBlock = message.content.find((block) => block.type === "text");
-    if (!textBlock || textBlock.type !== "text") throw new Error("Claude 응답에 텍스트 블록이 없음");
 
-    const parsed = extractDraftJSON(textBlock.text);
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      const result = await callWriter(attempt);
+      // 제목·본문·메타를 함께 본다. 깨진 문자가 제목에 있으면 발행 목록과 검색 결과에까지
+      // 남아서 본문보다 눈에 잘 띈다.
+      const broken = findReplacementChars(
+        [result.draft.title, result.draft.meta_description, result.draft.body_md].join("\n")
+      );
+      if (broken.length === 0) {
+        parsed = result.draft;
+        message = result.message;
+        break;
+      }
+      logOperation({
+        kind: "draft",
+        status: attempt < MAX_ATTEMPTS ? "warn" : "failed",
+        message: `초안에 깨진 문자 ${broken.length}개 — ${attempt < MAX_ATTEMPTS ? "재생성" : "폐기"}`,
+        topicId: topic.id,
+        detail: { attempt, contexts: broken.map((b) => b.context) },
+      });
+      if (attempt === MAX_ATTEMPTS) {
+        throw new Error(
+          `본문에 깨진 문자(U+FFFD)가 ${broken.length}개 남아 폐기했습니다. 주변 문맥: ${broken
+            .map((b) => `…${b.context}…`)
+            .join(" / ")}`
+        );
+      }
+    }
+    // 위 루프는 성공하면 break하고 실패하면 throw하므로 여기서 둘 다 null일 수 없다.
+    // 그래도 좁혀 두는 이유는 타입이 아니라, 나중에 루프 조건을 손댔을 때 `parsed!`가
+    // 조용히 빈 초안을 저장하는 경로가 되지 않게 하려는 것이다.
+    if (!parsed || !message) throw new Error("초안 생성이 결과 없이 끝났습니다.");
     const normalizedBodyMd = normalizeGeneratedMarkdown(parsed.body_md);
     const finalTitle = studioSelection?.selectedTitle ?? parsed.title;
     const bodyMd = studioSelection
@@ -353,7 +451,8 @@ export function buildDraftUserPrompt(
   blueprint: TopicBlueprintShadow,
   narrativePrompt: string,
   recentArchetypes: readonly string[],
-  studioSelection?: ContentStudioSelection | null
+  studioSelection?: ContentStudioSelection | null,
+  evidence?: DraftEvidence | null
 ): string {
   const guide = categoryGuide(topic.category);
   const situation = Object.entries(blueprint.situation)
@@ -406,9 +505,13 @@ export function buildDraftUserPrompt(
     );
   }
   if (guide) lines.push("", guide);
+  // 근거 블록은 **맨 끝**에 둔다. 시스템 프롬프트가 "숫자·기관명·날짜를 문장 안에 넣습니다"를
+  // 요구하므로 수치 금지 규칙이 그것보다 나중에 읽혀야 한다. 앞에 두면 뒤에 오는 요구가
+  // 이겨서 지어낸 숫자가 다시 들어온다.
+  lines.push("", buildEvidencePrompt(evidence ?? null));
   lines.push(
     "",
-    "시스템 프롬프트의 모든 규칙을 지키되, Blueprint와 서술 각도 필수 계약을 일반 카테고리 가이드보다 우선 적용하고, 지정된 XML 태그(<title>/<meta>/<tags>/<body>) 형식으로만 응답하세요."
+    "시스템 프롬프트의 모든 규칙을 지키되, Blueprint와 서술 각도 필수 계약을 일반 카테고리 가이드보다 우선 적용하고, 근거 자료의 수치 규칙을 시스템 프롬프트의 \"수치를 넣으라\"는 요구보다 우선하며, 지정된 XML 태그(<title>/<meta>/<tags>/<body>) 형식으로만 응답하세요."
   );
   return lines.join("\n");
 }

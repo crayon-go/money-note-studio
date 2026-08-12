@@ -278,6 +278,31 @@ export function plannedImageCount(targetChars: number): { body: number; total: n
   return { body, total: body + 1 };
 }
 
+// 깨진 문자(U+FFFD) 검출 — 발견하면 조용히 지우지 않고 위치를 돌려준다.
+//
+// 실제로 발행 직전 초안에 `가계 상환 부담으로 곧바� 튀는`이 들어 있었다. LLM은 이 문자를
+// 만들지 않는다 — 응답 바이트가 어딘가에서 UTF-8로 온전히 디코딩되지 못했다는 뜻이다.
+// 호출 경로가 Bedrock(AWS 이벤트 스트림 프레임 → `toUtf8()`)이라 프레임 경계가 유력하지만,
+// **원인을 단정하지 않는다.** 프레임 하나에서 3바이트가 갈렸다면 대체 문자가 2개 이상
+// 나와야 하는데 실측은 1개였고, 재현 조건을 못 잡은 상태다.
+//
+// 그래서 원인 수정이 아니라 **게이트**로 둔다. 조용히 통과시키면 안 되는 이유는 이 문자가
+// 크래시를 내지 않고 그대로 네이버에 발행되기 때문이다 — 3,000자 중 한 글자라서 눈으로도
+// 놓친다. 자동으로 지우는 것도 안 된다: 지운 자리에 어떤 글자가 있었는지 알 수 없으므로
+// (`곧바로`인지 `곧바롭`인지) 뜻이 바뀐 문장을 그대로 발행하게 된다.
+//
+// 세는 대상은 U+FFFD 하나뿐이다. 정상 한국어 금융 글에는 나올 이유가 없고, 다른 제어문자를
+// 함께 막으면 정상 초안이 걸릴 수 있다(예: 전각 공백은 실제로 쓰인다).
+export function findReplacementChars(md: string): { index: number; context: string }[] {
+  const found: { index: number; context: string }[] = [];
+  for (let i = 0; i < md.length; i++) {
+    if (md[i] !== "�") continue;
+    // 앞뒤 12자를 함께 담는다. 로그만 보고 어느 문장인지 찾을 수 있어야 재시도 판단이 된다.
+    found.push({ index: i, context: md.slice(Math.max(0, i - 12), i + 13) });
+  }
+  return found;
+}
+
 export function normalizeGeneratedMarkdown(md: string): string {
   return removeDuplicatePullQuotes(
     normalizeBoldMarkers(removeLeadingSummaryBlockquote(md))

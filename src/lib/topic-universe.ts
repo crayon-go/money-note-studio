@@ -149,20 +149,27 @@ export const INTRO_ARCHETYPES = [
 // **키가 없으면 크래시가 아니라 일반 문구로 폴백한다** — 발행되지는 않지만(지시문 전용)
 // 그 단계의 지시가 통째로 비어 LLM이 아무 내용이나 채운다. 테스트로 고정한다.
 //
-// `targetChars`는 벤치마크 실측 2,747자 중앙값을 §4-2의 2,400~3,200 구간으로 펼친 것이고,
-// `quoteBudget`은 **발표문·법 조항 원문이 실제로 있는 골격에만** 1을 준다(§4-3).
+// `targetChars`는 벤치마크 실측 2,747자 중앙값 주변에 두고, `quoteBudget`은
+// **발표문·법 조항 원문이 실제로 있는 골격에만** 1을 준다(§4-3).
+//
+// **품질 밴드(2,400~3,200자) 끝에 목표를 놓지 않는다.** 예전에 2,400과 3,200을 그대로 쓰다가
+// 초안이 밴드 밖으로 나갔다. 목표를 문단 수로 환산(÷48)한 뒤 문단당 글자 수를 범위로 주면,
+// 모델은 그 범위의 **아래쪽에 붙어서 쓴다**(실측: 문단당 하한 40자를 정확히 지켜 55문단 ·
+// 2,198자 — 밴드 미달). 목표가 밴드 끝에 있으면 그 방향으로는 오차 허용이 0이라
+// 프롬프트를 어떻게 고쳐도 산술적으로 밴드를 벗어난다. 그래서 2,600~3,000으로 좁혀
+// 위아래로 여유를 남긴다 — `section-structure.ts`의 문단당 밴드가 이 여유에서 파생된다.
 const STRUCTURE_SPECS = [
   { label: "사건-배경-인과-파급", targetChars: 2800, quoteBudget: 0 },
   { label: "발표-조건-쟁점-전망", targetChars: 3000, quoteBudget: 1 },
   { label: "수치-비교-해석-한계", targetChars: 2600, quoteBudget: 0 },
   { label: "제도-대상-절차-주의", targetChars: 3000, quoteBudget: 1 },
   { label: "시장-원인-반응-대응", targetChars: 2600, quoteBudget: 0 },
-  { label: "일정-준비-변수-대비", targetChars: 2400, quoteBudget: 0 },
+  { label: "일정-준비-변수-대비", targetChars: 2600, quoteBudget: 0 },
   { label: "주장-근거-반론-판단", targetChars: 2800, quoteBudget: 0 },
   { label: "과거-현재-차이-시사", targetChars: 2800, quoteBudget: 0 },
-  { label: "구조-이해관계-마찰-귀결", targetChars: 3200, quoteBudget: 0 },
+  { label: "구조-이해관계-마찰-귀결", targetChars: 3000, quoteBudget: 0 },
   { label: "오해-사실-근거-정정", targetChars: 2600, quoteBudget: 1 },
-  { label: "신호-확인-분기-대비", targetChars: 2400, quoteBudget: 0 },
+  { label: "신호-확인-분기-대비", targetChars: 2600, quoteBudget: 0 },
 ] as const;
 
 // export하는 이유는 STAGE_FOCUS 커버리지 테스트 하나다 — 런타임은 STRUCTURE_ARCHETYPES만 쓴다.

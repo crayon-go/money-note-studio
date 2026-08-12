@@ -34,12 +34,31 @@ function list(values: readonly string[] | undefined): string {
   return values?.length ? values.join(", ") : "없음";
 }
 
-export function buildContentStudioCandidatePrompt(context: ContentStudioContext): string {
+/**
+ * 후보 생성 프롬프트.
+ *
+ * `evidencePrompt`는 `draft-evidence.ts`의 근거 블록 문자열이다. **본문 작가만 근거를 받으면
+ * 안 된다** — 도입 hook은 "날짜·주체·무슨 일"을 요구하는 자리라 근거 없이 만들면 정확히
+ * 거기서 숫자를 지어낸다(실측: `한국은행이 발표한 신규 코픽스가 지난달보다 0.12%p 올랐다`
+ * — 0.12%p는 어느 기사에도 없고, 코픽스 공시 주체도 은행연합회다). 그 한 줄이 글 맨 앞
+ * 첫 문장으로 발행되므로 본문 어디의 오류보다 눈에 잘 띈다.
+ *
+ * 문자열로 받는다. `draft-evidence.ts`를 여기서 import하지 않는 이유는 모듈 경계다 —
+ * 이 파일은 `content-studio.ts`를 지나 클라이언트 번들(`edit/[id]/page.tsx`)과 타입을
+ * 공유하므로, 서버 전용 모듈(fetch·DB 캐시)을 끌어들이지 않는다.
+ */
+export function buildContentStudioCandidatePrompt(
+  context: ContentStudioContext,
+  evidencePrompt?: string | null
+): string {
   const narrative = context.narrativeProfile;
   const recent = context.recentSnapshots.slice(0, 12).map((snapshot, index) => {
     const introStart = stripCanonicalGreeting(snapshot.intro).split("\n").find((line) => line.trim())?.trim() ?? "";
     return `${index + 1}. title=${snapshot.title} | formula=${formulaSignature(snapshot.title)} | introStart=${introStart}`;
   });
+  // 근거 블록은 생성 계약 **뒤**에 붙인다. hook에 "날짜·주체·무슨 일"을 요구하는 줄보다
+  // 나중에 읽혀야 수치 금지가 이긴다.
+  const evidence = evidencePrompt?.trim() ? `\n\n${evidencePrompt.trim()}` : "";
   return `[현재 콘텐츠]
 primary query: ${context.primaryQuery}
 entity: ${entityName(context)}
@@ -84,7 +103,7 @@ intro ${INTRO_ARCHETYPES.length}개: ${INTRO_ARCHETYPES.join(", ")}
 둘째 문장.
 셋째 문장.</lead></intro>
 ... intro 총 3~5개(lead는 문장마다 줄바꿈, ${LEAD_LINE_MIN}~${LEAD_LINE_MAX}줄)
-</candidates>`;
+</candidates>${evidence}`;
 }
 
 async function defaultGenerate(request: CandidateGenerationRequest): Promise<string> {
@@ -109,16 +128,19 @@ export async function generateContentStudioSelection({
   context,
   signal,
   generate = defaultGenerate,
+  evidencePrompt,
 }: {
   context: ContentStudioContext;
   signal?: AbortSignal;
   generate?: ContentStudioCandidateGenerator;
+  /** `draft-evidence.ts`가 만든 근거 블록. 없으면 수치 금지 규칙만 붙는다. */
+  evidencePrompt?: string | null;
 }): Promise<ContentStudioSelection> {
   try {
     if (signal?.aborted) throw new DOMException("The operation was aborted", "AbortError");
     const raw = await generate({
       system: CONTENT_STUDIO_CANDIDATE_SYSTEM_PROMPT,
-      prompt: buildContentStudioCandidatePrompt(context),
+      prompt: buildContentStudioCandidatePrompt(context, evidencePrompt),
       model: CONTENT_STUDIO_MODEL_ID,
       // Sonnet 5는 thinking이 기본 on이고 max_tokens가 thinking+텍스트 합계 상한이다.
       // 후보 XML 자체는 ~2000토큰인데 thinking까지 합치면 4000을 거의 다 쓴다(실측 3499).

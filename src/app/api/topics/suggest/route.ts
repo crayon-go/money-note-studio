@@ -17,6 +17,7 @@ import { getMetricsSummary } from "@/lib/post-metrics";
 import { getLatestCreatorAdvisorSnapshot, getRecentCreatorAdvisorTrendKeywords } from "@/lib/creator-advisor";
 import { CREATOR_ADVISOR_CATEGORY } from "@/lib/creator-advisor-category";
 import { financeCalendarPromptLines, financeCalendarSeeds } from "@/lib/finance-calendar";
+import { findReplacementChars } from "@/lib/markdown";
 import { backfillPostUrls } from "@/lib/post-url-backfill";
 import { runningPublishJob } from "@/lib/publish-job";
 import { runningNeighborJob } from "@/lib/neighbor-job";
@@ -760,6 +761,11 @@ function parseSuggestions(text: string): Suggestion[] {
     const rationale = pick(block, "rationale");
 
     if (!title || !category) continue;
+    // 깨진 문자가 섞인 후보는 **그 한 건만 버린다**(초안 쪽은 통째로 폐기·재생성한다).
+    // 추천은 한 번에 여러 건이 오고 서로 독립이라, 하나 때문에 배치 전체를 날리면
+    // 트렌드 조회·자동완성까지 다시 하게 된다. 제목·키워드는 그대로 발행문과 검색 결과에
+    // 올라가므로 조용히 통과시킬 수는 없다(`findReplacementChars` 주석 참고).
+    if (findReplacementChars(`${title}\n${keyword}\n${rationale}`).length > 0) continue;
     const difficulty = (Math.max(1, Math.min(3, Number(difficultyStr) || 1)) as 1 | 2 | 3);
     out.push({ title, keyword, category, difficulty, rationale });
   }

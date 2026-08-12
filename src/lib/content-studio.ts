@@ -785,8 +785,48 @@ export function createContentStudioSelection(
  * "생성 실패"로만 보인다.
  */
 export function replaceBodyIntro(bodyMd: string, assembledIntro: string): string {
+  const intro = assembledIntro.replace(/\r\n?/g, "\n");
   const lines = bodyMd.replace(/\r\n?/g, "\n").split("\n");
   const end = introEndLine(lines);
-  const rest = end == null ? lines : lines.slice(end + 1);
-  return `${assembledIntro.replace(/\r\n?/g, "\n")}\n\n${rest.join("\n").trimStart()}`.trimEnd();
+  let rest = end == null ? lines : lines.slice(end + 1);
+  rest = dropRepeatedIntroLines(rest, intro);
+  return `${intro}\n\n${rest.join("\n").trimStart()}`.trimEnd();
+}
+
+/**
+ * 교체한 도입과 **같은 문장**으로 시작하는 본문 앞부분을 걷어낸다.
+ *
+ * 왜 필요한가: 조립된 도입의 lead는 여러 문장이 **한 덩이**다(`hook\n\nlead1\nlead2\nlead3`).
+ * 그런데 본문 작가는 "한 문단 = 한 문장" 계약(§3)을 지켜 같은 문장들을 **문단마다 하나씩**
+ * 쓴다. 그래서 작가의 도입은 `인사말 · hook · lead1 · lead2 · lead3`처럼 3덩이를 넘고,
+ * `INTRO_BLOCK_COUNT = 3`으로 3덩이만 자르면 lead2·lead3이 본문 첫 문단으로 살아남는다.
+ * 실측 초안에서 lead의 2~4번째 문장이 그대로 세 번 더 반복돼 발행 직전까지 갔다.
+ *
+ * `INTRO_BLOCK_COUNT`를 늘려 해결할 수는 없다 — lead 줄 수가 3~5로 가변이고, 작가가 lead를
+ * 한 덩이로 쓸 때도 있어서 고정 수를 키우면 반대로 **본문 첫 문단을 잘라먹는다.**
+ * 그래서 개수가 아니라 **내용 일치**로 자른다.
+ *
+ * 앞에서 연속으로 일치하는 동안만 지운다. 중간에 다른 문장이 나오면 멈춘다 — 본문 뒤쪽에서
+ * 같은 표현이 다시 나오는 것은 정상적인 재언급이고, 그걸 지우면 문맥이 끊긴다.
+ */
+function dropRepeatedIntroLines(rest: readonly string[], intro: string): string[] {
+  const introSentences = new Set(
+    intro
+      .split("\n")
+      .map((line) => normalizedText(line))
+      .filter((line) => line.length > 0)
+  );
+  if (introSentences.size === 0) return [...rest];
+  let index = 0;
+  while (index < rest.length) {
+    const line = rest[index].trim();
+    if (line.length === 0) {
+      index++;
+      continue;
+    }
+    if (!introSentences.has(normalizedText(line))) break;
+    index++;
+  }
+  // 앞의 빈 줄까지 함께 넘긴다(위 루프가 빈 줄을 통과시켜 index가 문장 뒤에서 멈춘다).
+  return [...rest.slice(index)];
 }

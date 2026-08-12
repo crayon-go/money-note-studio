@@ -3,7 +3,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { __testPickSlotsForDay } from "../src/lib/scheduler";
-import { imageSlotsForBody, mdToHtml, normalizeGeneratedMarkdown, splitBodyForImages } from "../src/lib/markdown";
+import {
+  findReplacementChars,
+  imageSlotsForBody,
+  mdToHtml,
+  normalizeGeneratedMarkdown,
+  splitBodyForImages,
+} from "../src/lib/markdown";
 import { buildBodyBlocks } from "../src/lib/naver-worker";
 import type { BodyImagesPayload } from "../src/lib/db";
 import { db } from "../src/lib/db";
@@ -68,6 +74,7 @@ import {
   verifyProjectBackup,
 } from "./backup-utils";
 import { buildDraftUserPrompt, startDraftGeneration } from "../src/lib/draft-generation";
+import { buildEvidencePrompt, buildEvidenceQueries, type DraftEvidence } from "../src/lib/draft-evidence";
 import {
   CATEGORY_GUIDES,
   CATEGORY_OPTIONS,
@@ -245,6 +252,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "markdown: splits body segments by length, not by heading", fn: testMarkdownBlocks },
   { name: "markdown: renders naver-friendly HTML", fn: testMarkdownHtml },
   { name: "markdown: normalizes generated draft markdown", fn: testMarkdownNormalize },
+  { name: "markdown: detects replacement chars without repairing them", fn: testReplacementCharDetection },
   { name: "thumbnail: creates stable title lines", fn: testThumbnailTitleLines },
   { name: "tags: removes spaces for naver tags", fn: testNaverTags },
   { name: "naver-worker: builds body blocks with image/sticker inserts", fn: testBodyBlocks },
@@ -347,6 +355,9 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "neighbor keywords: keeps finance keywords and drops junk", fn: testNeighborKeywordFilters },
   { name: "neighbor keywords: weights search volume and news mentions by band", fn: testNeighborKeywordWeights },
   { name: "finance-calendar: covers every month, category, and carries cautions", fn: testFinanceCalendar },
+  { name: "draft-evidence: builds short news queries from long titles", fn: testEvidenceQueries },
+  { name: "draft-evidence: forbids invented numbers whether evidence exists or not", fn: testEvidencePrompt },
+  { name: "draft-evidence: carries the evidence block into the draft prompt", fn: testDraftPromptCarriesEvidence },
   { name: "settings-registry: defines defaults, bounds, groups, and parsers", fn: testSettingsRegistryContracts },
   { name: "settings: validates, rejects, and reads every registry key", fn: testSettingsReadWrite },
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
@@ -1068,6 +1079,37 @@ function testMarkdownNormalize() {
   assert.doesNotMatch(normalized, /^>/m);
   assert.doesNotMatch(normalized, /:::quote/);
   assert.match(normalized, /\*\*첫째, 비상금 보관에 맞습니다\.\*\*/);
+}
+
+/**
+ * 깨진 문자(U+FFFD) 검출.
+ *
+ * 실제로 발행 직전 초안에 `가계 상환 부담으로 곧바� 튀는`이 들어 있었다. 크래시가 아니라
+ * **그대로 발행되는** 실패라 게이트가 유일한 방어선이다(`draft-generation.ts`가 이걸 보고
+ * 폐기·재생성하고, `suggest/route.ts`가 후보 한 건을 버린다).
+ *
+ * 정규화가 이 문자를 지우지 않는 것도 함께 단정한다. **지우면 안 된다** — 지운 자리에
+ * 어떤 글자가 있었는지 알 수 없어서(`곧바로`인지 `곧바롭`인지) 뜻이 바뀐 문장이 조용히
+ * 통과한다. 검출은 하되 복구는 하지 않는 게 의도다.
+ */
+function testReplacementCharDetection() {
+  assert.deepEqual(findReplacementChars("정상적인 금리 해설 문장이다."), []);
+
+  const broken = findReplacementChars("가계 상환 부담으로 곧바� 튀는 경로를 줄이려 해왔다.");
+  assert.equal(broken.length, 1);
+  assert.ok(broken[0].context.includes("곧바"), `문맥이 비었다: ${broken[0].context}`);
+  assert.ok(broken[0].context.includes("튀는"), `뒤쪽 문맥이 잘렸다: ${broken[0].context}`);
+
+  // 여러 개면 전부 센다. 하나만 보고 끝내면 로그에 남는 문맥이 실제 손상 범위를 축소한다.
+  assert.equal(findReplacementChars(`앞�중간�뒤`).length, 2);
+
+  // 정상 한국어 텍스트에 쓰이는 문자를 잡지 않는다. 전각 공백·가운뎃점·물결표는 실제
+  // 초안에 들어오고(카테고리 이름에 `·`이 있다), 함께 막으면 정상 초안이 폐기된다.
+  assert.deepEqual(findReplacementChars("금리　환율 · 전망 2~3년"), []);
+
+  // 정규화는 이 문자를 통과시킨다(지우지 않는다).
+  const normalized = normalizeGeneratedMarkdown([...GREETING_LINES, "", "곧바� 튀는 경로다."].join("\n"));
+  assert.equal(findReplacementChars(normalized).length, 1, "정규화가 깨진 문자를 조용히 지웠다");
 }
 
 function testThumbnailTitleLines() {
@@ -3248,9 +3290,14 @@ function testTopicUniverseBlueprintContracts() {
     assert.equal(structure.stageCount, structure.label.split("-").length);
     // 벤치마크 실측 중앙값 2,747자 → §4-2의 밴드. 밖으로 나가면 `본문 분량` 검사가 bad가
     // 되어, 골격을 정확히 따른 초안이 그 때문에 감점된다.
+    //
+    // **밴드 끝(2,400·3,200)을 목표로 쓰지 않는다.** 목표를 문단 수로 환산(÷48)한 뒤 문단당
+    // 글자 수를 범위로 주면 모델은 그 범위 아래쪽에 붙어서 쓴다(실측: 55문단 · 2,198자).
+    // 목표가 밴드 끝에 있으면 그 방향으로 오차 허용이 0이라 프롬프트를 어떻게 고쳐도
+    // 산술적으로 밴드를 벗어난다. 안쪽으로 200자씩 물려 여유를 남긴다.
     assert.ok(
-      structure.targetChars >= 2400 && structure.targetChars <= 3200,
-      `${structure.label}의 목표 분량이 밴드 밖이다: ${structure.targetChars}`
+      structure.targetChars >= 2600 && structure.targetChars <= 3000,
+      `${structure.label}의 목표 분량이 밴드 안쪽 여유 구간(2,600~3,000) 밖이다: ${structure.targetChars}`
     );
     // 인용은 발표문·법 조항 원문이 있는 골격에만 1. 벤치마크 20편의 인용구는 0건이다(§4-3).
     assert.ok(structure.quoteBudget >= 0 && structure.quoteBudget <= 1);
@@ -3431,6 +3478,39 @@ function testSectionStructureAssembler() {
       assert.ok(prompt.includes(section.focus), `프롬프트에 "${section.stage}"의 지시문이 없다`);
     }
     assert.ok(prompt.includes(`전체 문단 ${totalParagraphs}개`));
+    // 문단 수와 **글자 수를 함께** 줘야 한다. 문단 수만 주면 모델이 개수는 맞추면서 문단당
+    // 30자대로 짧게 써서 전체가 목표의 3분의 2로 내려앉는다(실측: 67문단 · 2,128자).
+    // 채점기의 `본문 분량` 밴드(2,400~3,200)와 프롬프트가 서로 다른 값을 요구하지 않도록 고정한다.
+    assert.ok(
+      prompt.includes(`공백 제외 약 ${(totalParagraphs * 48).toLocaleString()}자`),
+      `프롬프트에 전체 목표 글자 수가 없다:\n${prompt}`
+    );
+    for (const section of first.sections) {
+      assert.ok(
+        prompt.includes(`공백 제외 약 ${(section.paragraphCount * 48).toLocaleString()}자`),
+        `"${section.stage}" 단계에 목표 글자 수가 없다`
+      );
+    }
+    // 문단당 하한이 **환산 계수(48)보다 낮으면 안 된다.** 낮으면 "문단 수도 지키고 하한도
+    // 지킨" 글이 목표 미달로 끝나고, 모델은 실제로 하한에 붙어서 쓴다.
+    const band = prompt.match(/문단당 (\d+)~(\d+)자를 지킵니다/);
+    assert.ok(band, `프롬프트에 문단당 글자 수 밴드가 없다:\n${prompt}`);
+    const [, bandMin, bandMax] = band;
+    assert.ok(
+      Number(bandMin) > 48,
+      `문단당 하한(${bandMin})이 환산 계수 48 이하다 — 하한을 지켜도 목표 분량에 못 미친다`
+    );
+    assert.ok(Number(bandMax) > Number(bandMin));
+    // 밴드 하한만 주면 전부 하한으로 맞춘다. 총량을 따로 못 박아야 한다.
+    assert.ok(
+      prompt.includes(`전체 합이 공백 제외 ${(totalParagraphs * 48).toLocaleString()}자를 넘도록`),
+      `프롬프트에 총량 하한 지시가 없다:\n${prompt}`
+    );
+    // 문단 수 × 하한이 채점기 밴드의 하한(2,400)을 실제로 넘는지 — 산술로 확인한다.
+    assert.ok(
+      totalParagraphs * Number(bandMin) >= 2400,
+      `문단 ${totalParagraphs}개 × 하한 ${bandMin}자 = ${totalParagraphs * Number(bandMin)}자로 밴드 하한 미달이다`
+    );
   }
 
   // 인용 예산이 있는 골격과 없는 골격이 실제로 갈리는지. 둘 다 0이면 위 합계 단정이 공회전한다.
@@ -3712,6 +3792,15 @@ async function testDraftContentStudioSourceContract() {
   const source = await fs.readFile(path.join(process.cwd(), "src/lib/draft-generation.ts"), "utf8");
   assert.match(source, /loadRecentDraftTitleIntroSnapshots\(conn, 30, topic\.id\)/);
   assert.match(source, /generateContentStudioSelection\(\{[\s\S]*?signal: abortController\.signal/);
+  // 근거 수집이 **스튜디오 호출보다 먼저** 와야 한다. 도입 hook은 "날짜·주체·무슨 일"을
+  // 요구하는 자리라 근거 없이 만들면 거기서 숫자를 지어내고, 그 한 줄이 글의 첫 문장이 된다.
+  assert.match(source, /generateContentStudioSelection\(\{[\s\S]*?evidencePrompt/);
+  assert.ok(
+    source.indexOf("await collectDraftEvidence(") < source.indexOf("await generateContentStudioSelection("),
+    "evidence must be collected before the studio call"
+  );
+  // 두 LLM 호출이 같은 근거 문자열을 봐야 한다. 따로 만들면 도입과 본문의 수치가 어긋난다.
+  assert.match(source, /const evidencePrompt = buildEvidencePrompt\(evidence\)/);
   assert.match(source, /messages\.stream\([\s\S]*?\{ signal: abortController\.signal \}/);
   assert.match(source, /studioSelection = null/);
   assert.match(source, /const finalTitle = studioSelection\?\.selectedTitle \?\? parsed\.title/);
@@ -4662,6 +4751,35 @@ function testContentStudioIntroReplacement() {
   // 곧 모든 초안 폐기였다. 도입만 남기고 조용히 통과하는 편이 낫다.
   assert.equal(replaceBodyIntro("한 덩이뿐인 본문", intro), intro);
   assert.equal(replaceBodyIntro("", intro), intro);
+
+  // ⚠️ **lead 문장이 본문에 다시 남지 않는지.** 조립된 도입의 lead는 여러 문장이 한 덩이인데,
+  // 본문 작가는 "한 문단 = 한 문장" 계약을 지켜 같은 문장을 문단마다 하나씩 쓴다. 그래서
+  // 작가의 도입은 3덩이를 넘고, 덩이 개수로만 자르면 lead 2~4번째 문장이 본문 첫 문단으로
+  // 살아남는다. 실측 초안에서 세 문장이 그대로 반복된 채 발행 직전까지 갔다.
+  const leadLines = CONTENT_STUDIO_LEAD.split("\n").filter((line) => line.trim());
+  assert.ok(leadLines.length >= 3, "픽스처 lead가 여러 줄이어야 이 회귀를 재현한다");
+  const splitLead = [`${GREETING}`, hook, ...leadLines, "남는 본문 첫 문단"].join("\n\n");
+  const deduped = replaceBodyIntro(splitLead, intro);
+  assert.equal(deduped, `${intro}\n\n남는 본문 첫 문단`);
+  for (const line of leadLines) {
+    assert.equal(
+      deduped.split(line.trim()).length - 1,
+      1,
+      `lead 문장이 본문에 중복으로 남았다: ${line.trim()}`
+    );
+  }
+  // 작가가 lead를 **한 덩이로** 쓴 정상 경로도 그대로 통과해야 한다 — 내용 일치로 자르는
+  // 방식이 개수 기준 경로를 깨뜨리지 않는지 확인한다.
+  assert.equal(
+    replaceBodyIntro(`${GREETING}\n\n${hook}\n\n${CONTENT_STUDIO_LEAD}\n\n남는 본문 첫 문단`, intro),
+    `${intro}\n\n남는 본문 첫 문단`
+  );
+  // 앞에서 **연속으로** 일치하는 동안만 지운다. 본문 뒤쪽의 재언급은 정상이라 살려야 한다.
+  const restated = `${GREETING}\n\n${hook}\n\n${leadLines[0]}\n\n다른 문단\n\n${leadLines[1]}`;
+  assert.ok(
+    replaceBodyIntro(restated, intro).includes(leadLines[1].trim()),
+    "본문 중간의 재언급까지 지웠다 — 앞에서 연속 일치하는 부분만 잘라야 한다"
+  );
 }
 
 // 최근에 쓴 도입 픽스처. `recent` 후보가 이것과 **글자 그대로 같아야** 유사도 1.0이 나와
@@ -4947,6 +5065,26 @@ function testContentStudioGenerationPrompt() {
   // 빠지면 채점기만 막고 생성기는 계속 1인칭을 만들어 후보가 전부 탈락한다.
   assert.match(prompt, /1인칭 경험 서술을 쓰지 마세요/);
   assert.match(prompt, /어미는 `~다\.`로 씁니다/);
+
+  // ⚠️ **도입 후보 생성기도 근거를 받아야 한다.** hook은 "날짜·주체·무슨 일"을 요구하는
+  // 자리라 근거 없이 만들면 정확히 거기서 숫자를 지어내고, 그 한 줄이 글의 첫 문장으로
+  // 발행된다(실측: `한국은행이 발표한 신규 코픽스가 지난달보다 0.12%p 올랐다` — 0.12%p는
+  // 어느 기사에도 없었고 코픽스 공시 주체도 은행연합회다).
+  const evidenceBlock = buildEvidencePrompt({
+    collectedOn: "2026-08-12",
+    articles: [{ title: "코픽스 상승", summary: "6월 신규취급 기준 코픽스는 3.05%로 조사됐다.", date: "2026-08-08" }],
+    failures: [],
+  });
+  const withEvidence = buildContentStudioCandidatePrompt(context, evidenceBlock);
+  assert.ok(withEvidence.includes("6월 신규취급 기준 코픽스는 3.05%로 조사됐다."), "근거 기사가 후보 프롬프트에 없다");
+  // 생성 계약보다 **뒤**에 와야 한다 — hook에 날짜·주체를 요구하는 줄보다 나중에 읽혀야
+  // 수치 금지가 이긴다.
+  assert.ok(
+    withEvidence.indexOf("[근거 자료") > withEvidence.indexOf("**날짜·주체·무슨 일**"),
+    "근거 블록이 hook 지시보다 먼저 나온다"
+  );
+  // 근거를 안 넘기면 블록이 붙지 않는다 — 후보 생성은 근거와 무관하게도 동작해야 한다.
+  assert.ok(!prompt.includes("[근거 자료"), "근거 인자 없이도 블록이 붙었다");
 }
 
 async function testContentStudioGenerationAdapter() {
@@ -5230,6 +5368,161 @@ function testFinanceCalendar() {
   assert.equal(new Set(seeds).size, seeds.length, "시드에 중복이 있다");
   // 다른 대분류의 소재가 섞이면 프롬프트가 카테고리와 무관한 일정을 시킨다.
   assert.ok(!seeds.includes("연말정산"), "부동산 카테고리에 절세 소재가 섞였다");
+}
+
+/**
+ * 뉴스 검색 질의 생성.
+ *
+ * 제목을 그대로 던지면 네이버 뉴스 검색이 거의 0건을 돌려준다 — 그러면 근거 블록이 비고,
+ * 비면 초안이 시점 의존 수치를 못 쓰게 되어 글이 얇아진다. 즉 여기가 조용히 망가지면
+ * 증상이 "질의가 틀렸다"가 아니라 "글이 밋밋하다"로 나타나 원인을 찾기 어렵다.
+ */
+function testEvidenceQueries() {
+  const queries = buildEvidenceQueries("8월 금통위 기준금리 동결 관건은 무엇인가", "기준금리");
+  // 키워드가 있으면 가장 좁은 질의로 맨 앞에 온다.
+  assert.equal(queries[0], "기준금리");
+  // 제목 전체를 질의로 쓰지 않는다.
+  assert.ok(!queries.includes("8월 금통위 기준금리 동결 관건은 무엇인가"), `제목 전체가 질의로 남았다: ${queries.join(" / ")}`);
+  // 의문·서술 토큰은 검색어가 아니다. 제목 규칙이 물음표형을 권해서 실제로 들어온다.
+  assert.ok(!queries.some((q) => q.includes("무엇인가")), `의문 토큰이 질의에 남았다: ${queries.join(" / ")}`);
+  assert.ok(!queries.some((q) => q.includes("관건은")), `서술 토큰이 질의에 남았다: ${queries.join(" / ")}`);
+  // 3토큰과 2토큰을 함께 던져 넓은 쪽 폴백을 확보한다.
+  assert.ok(queries.includes("8월 금통위 기준금리"), `3토큰 질의가 없다: ${queries.join(" / ")}`);
+  assert.ok(queries.includes("8월 금통위"), `2토큰 질의가 없다: ${queries.join(" / ")}`);
+  assert.equal(new Set(queries).size, queries.length, "질의에 중복이 있다");
+  // 키워드가 없어도 제목만으로 질의가 나와야 한다(키워드는 nullable 컬럼이다).
+  const noKeyword = buildEvidenceQueries("전세 대출 금리 기준 정리", null);
+  assert.ok(noKeyword.length > 0, "키워드 없는 주제에서 질의가 하나도 안 나왔다");
+  assert.ok(noKeyword.every((q) => q.trim().length > 0));
+  // 괄호·따옴표는 검색어를 깨뜨린다.
+  const punctuated = buildEvidenceQueries("코픽스(COFIX) 상승, 무엇이 달라지나", "코픽스");
+  assert.ok(!punctuated.some((q) => /[(),]/.test(q)), `기호가 질의에 남았다: ${punctuated.join(" / ")}`);
+}
+
+/**
+ * 근거 블록 프롬프트.
+ *
+ * **핵심은 수치 금지 규칙이 근거 유무와 무관하게 항상 붙는다는 것이다.** 근거가 있을 때만
+ * 금지하면 뉴스 0건인 주제에서 규칙이 사라지고, 그게 정확히 지어내기 쉬운 주제다.
+ * 실측 초안 2편이 `신규 취급액 코픽스 2.72%`처럼 출처 없는 숫자를 썼던 이유가 이것이다.
+ */
+function testEvidencePrompt() {
+  const withArticles: DraftEvidence = {
+    collectedOn: "2026-08-12",
+    articles: [
+      {
+        title: "금리 인상 여파에 은행 부실채권 급증",
+        summary: "6월 신규취급 기준 코픽스는 전월(2.90%) 대비 0.15%포인트 오른 3.05%로 조사됐다.",
+        date: "2026-08-08",
+      },
+    ],
+    searchVolume: { keyword: "코픽스", monthlyTotal: 12300 },
+    failures: [],
+  };
+  const prompt = buildEvidencePrompt(withArticles);
+  // 기사 원문이 **그대로** 들어가야 한다. 요약을 가공하면 수치가 사라져 모듈의 존재 이유가 없다.
+  assert.ok(prompt.includes(withArticles.articles[0].summary), `기사 요약이 프롬프트에 없다:\n${prompt}`);
+  assert.ok(prompt.includes(withArticles.articles[0].title));
+  // 날짜가 함께 가야 한다 — 본문의 기준일 표기가 이 날짜를 쓴다.
+  assert.ok(prompt.includes("2026-08-08"), "기사 날짜가 프롬프트에 없다");
+  assert.ok(prompt.includes("2026-08-12"), "수집 기준일이 프롬프트에 없다");
+  // 검색량은 있으면 붙는다(천 단위 구분 포함).
+  assert.ok(prompt.includes("12,300"), "검색량이 프롬프트에 없다");
+
+  const empty: DraftEvidence = { collectedOn: "2026-08-12", articles: [], failures: ["뉴스 검색 실패"] };
+  const emptyPrompt = buildEvidencePrompt(empty);
+  // 수집 실패(null)와 0건을 **둘 다** 다뤄야 한다. `collectDraftEvidence()`가 던지면 호출부가
+  // null을 넘기는데, 그때 프롬프트가 비면 금지 규칙 자체가 사라진다.
+  const nullPrompt = buildEvidencePrompt(null);
+  for (const [label, text] of [["근거 있음", prompt], ["0건", emptyPrompt], ["수집 실패", nullPrompt]] as const) {
+    assert.match(text, /\[근거 자료 — 이 블록 밖의 수치를 쓰지 않습니다\]/, `${label}: 블록 제목이 없다`);
+    assert.ok(
+      /시점 의존 수치/.test(text),
+      `${label}: 시점 의존 수치 금지 규칙이 없다 — 이게 빠지면 지어낸 숫자가 다시 들어온다:\n${text}`
+    );
+    assert.ok(/가정/.test(text), `${label}: 계산 예시의 가정 명시 규칙이 없다`);
+  }
+  // 근거가 없을 때는 **대안**까지 줘야 한다. "쓰지 마세요"만 있으면 모델이 분량을 채우려고
+  // 다시 숫자를 만든다.
+  for (const text of [emptyPrompt, nullPrompt]) {
+    assert.match(text, /제도의 구조·계산 방식·용어·절차/, `근거 0건일 때 대체 서술 지시가 없다:\n${text}`);
+  }
+  // 근거가 있을 때만 나오는 규칙 — 단위·기준 혼동은 금융에서 가장 흔한 오류다.
+  assert.match(prompt, /단위·기준을 바꾸지 않습니다/);
+  assert.match(prompt, /오늘 날짜로 바꿔 적지 않습니다/);
+}
+
+/**
+ * 근거 블록이 실제 초안 프롬프트에 실리는지.
+ *
+ * 모듈이 문자열을 잘 만들어도 `buildDraftUserPrompt()`가 안 붙이면 아무 일도 일어나지 않는다.
+ * 그리고 **위치가 중요하다** — 시스템 프롬프트가 "숫자·기관명·날짜를 문장 안에 넣습니다"를
+ * 요구하므로 금지 규칙이 카테고리 가이드보다 뒤에 와야 이긴다.
+ */
+function testDraftPromptCarriesEvidence() {
+  const title = "파킹통장 금리, 같은 기준으로 놓고 보면 어디서 갈리나";
+  const baseBlueprint = buildTopicBlueprint({
+    title,
+    keyword: SAMPLE_KEYWORD,
+    category: SAMPLE_CATEGORY_ALT,
+    intent: SAMPLE_INTENT,
+  });
+  const structure = STRUCTURE_ARCHETYPES[1];
+  const blueprint = {
+    ...baseBlueprint,
+    structureArchetype: {
+      ...structure,
+      sectionPlan: assembleSectionStructure({
+        structure,
+        subject: baseBlueprint.entity.canonicalName,
+        sourceKey: `${SAMPLE_KEYWORD}|${SAMPLE_CATEGORY_ALT}`,
+        narrativeArchetype: baseBlueprint.narrativeArchetype,
+      }),
+    },
+  };
+  const narrativePrompt = buildNarrativePrompt(
+    resolveNarrativePlan({
+      requestedArchetype: baseBlueprint.narrativeArchetype,
+      title,
+      keyword: SAMPLE_KEYWORD,
+      recentArchetypes: [],
+      intent: baseBlueprint.intent,
+    }),
+    { targetChars: structure.targetChars, totalImages: blueprint.visualPlan.expectedTotalImages }
+  );
+  const topic = {
+    id: 1,
+    title,
+    keyword: SAMPLE_KEYWORD,
+    category: SAMPLE_CATEGORY_ALT,
+    difficulty: 2,
+    status: "drafting" as const,
+    topic_intent: SAMPLE_INTENT,
+    topic_cluster: SAMPLE_CLUSTER,
+    suggestion_reason: "조건 비교 검색 의도",
+  };
+  const evidence: DraftEvidence = {
+    collectedOn: "2026-08-12",
+    articles: [{ title: "파킹통장 금리 하락", summary: "일부 은행 파킹통장 금리가 연 2.6%로 내려갔다.", date: "2026-08-11" }],
+    failures: [],
+  };
+
+  const withEvidence = buildDraftUserPrompt(topic, blueprint, narrativePrompt, [], null, evidence);
+  assert.ok(withEvidence.includes(evidence.articles[0].summary), "근거 기사가 초안 프롬프트에 실리지 않았다");
+
+  // 근거 인자를 **안 넘겨도** 금지 규칙은 붙는다. 인자가 옵셔널이라 호출부를 하나 빠뜨리면
+  // 조용히 규칙 없는 프롬프트가 나가는데, 그 조용한 경로를 여기서 막는다.
+  const withoutEvidence = buildDraftUserPrompt(topic, blueprint, narrativePrompt, []);
+  assert.match(withoutEvidence, /\[근거 자료 — 이 블록 밖의 수치를 쓰지 않습니다\]/);
+  assert.ok(/시점 의존 수치/.test(withoutEvidence), "근거 인자 없이 부르면 수치 금지 규칙이 사라진다");
+
+  // 순서: 카테고리 가이드보다 뒤. 앞에 두면 뒤에 오는 "수치를 넣으라"는 요구가 이긴다.
+  const guideAt = withEvidence.indexOf(CATEGORY_GUIDES[SAMPLE_CATEGORY_ALT]);
+  const evidenceAt = withEvidence.indexOf("[근거 자료");
+  assert.ok(guideAt >= 0, "카테고리 가이드가 프롬프트에 없다(픽스처 카테고리 확인)");
+  assert.ok(evidenceAt > guideAt, "근거 블록이 카테고리 가이드보다 먼저 나온다 — 뒤에 와야 규칙이 이긴다");
+  // 마지막 지시문이 우선순위를 명시하는지. 두 규칙이 충돌할 때 어느 쪽을 따를지 모델에게 알려야 한다.
+  assert.match(withEvidence, /근거 자료의 수치 규칙을 시스템 프롬프트의 "수치를 넣으라"는 요구보다 우선/);
 }
 
 /**
