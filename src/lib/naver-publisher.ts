@@ -139,8 +139,8 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     step("fill-title");
     await fillTitle(page, input.title);
 
-    step("set-body-align-center");
-    await setEditorAlignCenter(page);
+    step("set-body-align-left");
+    await setEditorAlignLeft(page);
 
     step("fill-body");
     if (input.bodyBlocks && input.bodyBlocks.length > 0) {
@@ -481,10 +481,10 @@ async function pasteHtmlAtCaret(page: Page, bodyHtml: string) {
   await page.keyboard.press(isMac ? "Meta+V" : "Control+V");
 }
 
-async function setEditorAlignCenter(page: Page) {
+async function setEditorAlignLeft(page: Page) {
   await safeClick(page, ".se-section-text .se-text-paragraph", 8000);
   await page.waitForTimeout(250);
-  await applyCenterAlignAtCaret(page);
+  await applyLeftAlignAtCaret(page);
 }
 
 // 본문 맨 끝 문단으로 caret 이동.
@@ -510,7 +510,8 @@ async function focusBodyEnd(page: Page, paraCount: number) {
 // 본문 끝(현재 caret 위치)에 관련글 URL을 한 줄씩 타이핑한다. caret은 호출 전에 본문 끝에 있어야 한다.
 // 동작(probe 2026-06-20): URL 타이핑 후 Enter → 그 문단이 썸네일 카드(oglink)로 변환되고
 // URL 생주소 텍스트 줄은 그대로 남는다(생주소 노출 OK). 변환 후 빈 줄 1개 자동 생성 → 주소 사이 간격 1줄.
-// 가운데 정렬: URL 타이핑 직후(변환 전) Cmd/Ctrl+Shift+E.
+// 정렬은 **좌측**이다 — 남는 생주소 줄이 본문과 같은 시작점에 서야 한다. 타이핑 직후
+// (oglink 변환 전) Cmd/Ctrl+Shift+L. 이전에는 여기서 가운데 정렬을 눌렀다.
 async function typeRelatedUrls(page: Page, urls: string[]) {
   const isMac = process.platform === "darwin";
   // 본문 끝과 첫 링크가 붙어 보이지 않게 빈 줄 2개 먼저.
@@ -519,7 +520,7 @@ async function typeRelatedUrls(page: Page, urls: string[]) {
   await page.keyboard.press("Enter");
   for (let i = 0; i < urls.length; i++) {
     await page.keyboard.type(urls[i], { delay: 15 });
-    await page.keyboard.press(isMac ? "Meta+Shift+E" : "Control+Shift+E").catch(() => {});
+    await page.keyboard.press(isMac ? "Meta+Shift+L" : "Control+Shift+L").catch(() => {});
     await page.waitForTimeout(300);
     await page.keyboard.press("Enter");
     await page.waitForTimeout(3_000); // oglink 변환 대기
@@ -527,35 +528,55 @@ async function typeRelatedUrls(page: Page, urls: string[]) {
   await page.waitForTimeout(2_000);
 }
 
-async function applyCenterAlignAtCaret(page: Page) {
-  // contenteditable의 현재 paragraph 상태를 먼저 가운데로 바꾼다.
+// caret이 있는 문단의 정렬을 **좌측**으로 맞춘다.
+//
+// 이전 이름은 `applyCenterAlignAtCaret()`이었고 실제로 가운데 정렬을 눌렀다. 생활건강
+// 블로그에서 넘어온 서식이었는데, 금융 해설 글은 문장 길이가 들쭉날쭉해서 가운데 정렬이면
+// 왼쪽 시작점이 매 줄 흔들린다. 벤치마크 20편은 전부 좌측 정렬(`se-l-default`)이다
+// (docs/benchmark-finance-blog.md §3-6).
+//
+// **여기가 마크다운 정렬을 이긴다.** `markdown.ts`의 `P_STYLE`을 좌측으로 바꿔도, 에디터
+// UI 정렬 상태가 가운데면 paste된 문단이 다시 가운데로 간다. 실제로 그 상태로 한 편이
+// 발행됐다 — HTML만 고치고 이 함수를 안 봐서 조용히 통과했다.
+//
+// 조작 순서(①execCommand ②단축키 ③툴바 클릭)는 그대로 둔다. 셋 다 필요해서 남은 것이고
+// (SE3는 셋 중 어느 하나만으로는 툴바 상태와 문단 상태가 어긋난다) 방향만 뒤집는다.
+// 단축키는 가운데가 Cmd/Ctrl+Shift+E, 좌측이 Cmd/Ctrl+Shift+L이다.
+async function applyLeftAlignAtCaret(page: Page) {
+  // contenteditable의 현재 paragraph 상태를 먼저 좌측으로 바꾼다.
   await page.evaluate(() => {
-    document.execCommand("justifyCenter", false);
+    document.execCommand("justifyLeft", false);
   }).catch(() => {});
 
   const isMac = process.platform === "darwin";
-  await page.keyboard.press(isMac ? "Meta+Shift+E" : "Control+Shift+E").catch(() => {});
+  await page.keyboard.press(isMac ? "Meta+Shift+L" : "Control+Shift+L").catch(() => {});
   await page.waitForTimeout(200);
 
   // 네이버 에디터 툴바에도 정렬 상태를 반영한다.
-  // 정렬 메뉴를 연 뒤 가운데 버튼이 렌더링될 시간이 필요하므로 두 단계로 나눠 재시도한다.
-  if (await clickVisibleButtonByKeyword(page, /(가운데|중앙|center|align.*center|center.*align)/i)) {
+  // 정렬 메뉴를 연 뒤 좌측 버튼이 렌더링될 시간이 필요하므로 두 단계로 나눠 재시도한다.
+  if (await clickVisibleButtonByKeyword(page, LEFT_ALIGN_PATTERN)) {
     await page.waitForTimeout(300);
     return;
   }
 
   if (await clickVisibleButtonByKeyword(page, /(정렬|align)/i)) {
     await page.waitForTimeout(500);
-    if (await clickVisibleButtonByKeyword(page, /(가운데|중앙|center|align.*center|center.*align)/i)) {
+    if (await clickVisibleButtonByKeyword(page, LEFT_ALIGN_PATTERN)) {
       await page.waitForTimeout(300);
       return;
     }
     await page.waitForTimeout(400);
-    if (await clickVisibleButtonByKeyword(page, /(가운데|중앙|center|align.*center|center.*align)/i)) {
+    if (await clickVisibleButtonByKeyword(page, LEFT_ALIGN_PATTERN)) {
       await page.waitForTimeout(300);
     }
   }
 }
+
+// 좌측 정렬 버튼 매칭. `왼쪽`·`좌측` 둘 다 받는다 — 네이버가 어느 쪽으로 쓰는지 버전에
+// 따라 갈렸고, 못 찾으면 정렬이 **직전 상태로 남는다**(가운데였으면 가운데로 발행된다).
+// `left`를 단독으로 넣지 않는 이유: `align.*left` 없이 `left`만 보면 `left margin` 같은
+// 무관한 버튼이 걸린다.
+const LEFT_ALIGN_PATTERN = /(왼쪽|좌측|align.*left|left.*align)/i;
 
 async function clickVisibleButtonByKeyword(page: Page, pattern: RegExp): Promise<boolean> {
   return page.evaluate(({ source, flags }: { source: string; flags: string }) => {
@@ -616,14 +637,18 @@ async function fillBodyBlocks(
         await page.keyboard.press("Enter"); // 직전 요소와 붙지 않게 새 줄
         await page.waitForTimeout(150);
       }
+      // 삽입 직전 caret 문단의 정렬이 삽입물에 이어진다. 본문이 좌측이므로 여기도 좌측이다 —
+      // 이 호출이 가운데였을 때 문단 정렬까지 함께 가운데로 끌려갔다.
       if (ins.type === "image") {
         const imageStep = `fill-body:image:${i + 1}/${blocks.length}`;
         onStep?.(imageStep);
-        await applyCenterAlignAtCaret(page);
+        await applyLeftAlignAtCaret(page);
         await triggerImageUpload(page, ins.filePath, onStep, imageStep);
       } else if (ins.type === "sticker") {
+        // 콘텐츠 층(`naver-worker.ts`)이 스티커 삽입물을 더 이상 만들지 않으므로 이 분기는
+        // 돌지 않는다. 검증된 삽입 경로라 지우지 않고 남긴다.
         onStep?.(`fill-body:sticker:${i + 1}/${blocks.length}`);
-        await applyCenterAlignAtCaret(page);
+        await applyLeftAlignAtCaret(page);
         await insertStickerAtCaret(page).catch((e) => {
           console.warn(`[publisher] 스티커 삽입 실패(블록 ${i}):`, e);
         });

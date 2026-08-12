@@ -255,8 +255,9 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "markdown: detects replacement chars without repairing them", fn: testReplacementCharDetection },
   { name: "thumbnail: creates stable title lines", fn: testThumbnailTitleLines },
   { name: "tags: removes spaces for naver tags", fn: testNaverTags },
-  { name: "naver-worker: builds body blocks with image/sticker inserts", fn: testBodyBlocks },
+  { name: "naver-worker: builds body blocks with image inserts and no stickers", fn: testBodyBlocks },
   { name: "naver-publisher: treats required image insertion as blocking", fn: testPublisherImageContract },
+  { name: "naver-publisher: aligns body left, not center", fn: testPublisherLeftAlignContract },
   { name: "naver-publisher: dry-run dump detects the representative image", fn: testDryRunRepresentativeDetection },
   { name: "neighbors: daily cap actually stops execution", fn: testNeighborDailyCapStopsExecution },
   { name: "neighbors: handles both group UI branches (existing group / new group)", fn: testNeighborGroupBranches },
@@ -1204,11 +1205,11 @@ async function testBodyBlocks() {
 
     const blocks = buildBodyBlocks(md, JSON.stringify(payload));
     assert.ok(blocks);
-    // 도입 2블록(인사말 / 나머지) + 본문 3블록 + 맺음 2블록(면책 앞 / 마지막 문단).
-    assert.equal(blocks.length, 7);
+    // 도입 2블록(인사말 / 나머지) + 본문 3블록 + 맺음 1블록(한줄 코멘트~면책 한 덩이).
+    assert.equal(blocks.length, 6);
 
-    // 인사말 뒤 → 스티커 → 대표 이미지. 이 순서가 대표 이미지를 첫 화면에 올린다.
-    assert.deepEqual(blocks[0].after?.map((x) => x.type), ["sticker", "image"]);
+    // 인사말 뒤 → 대표 이미지. 이 자리가 대표 이미지를 첫 화면에 올린다.
+    assert.deepEqual(blocks[0].after?.map((x) => x.type), ["image"]);
     assert.match(blocks[0].html, /안녕하세요/);
     // 인사말은 작성자가 의도한 3줄 그대로 나가야 한다. splitForNaver가 어절 단위로
     // 재배치하면 블로그 이름이 줄 중간에서 잘린다(이름이 두 어절 이상이면 발생).
@@ -1216,9 +1217,9 @@ async function testBodyBlocks() {
     assert.ok(blocks[0].html.includes(GREETING_LINES.join("<br>")));
     assert.equal(blocks[1].after, undefined, "도입 나머지 뒤에는 삽입물이 없다");
 
-    // 본문 조각 3개는 각각 자기 이미지를 뒤에 달고, 가운데 조각에만 스티커가 하나 더 붙는다.
+    // 본문 조각 3개는 각각 자기 이미지를 뒤에 단다(텍스트↔이미지 교대).
     assert.deepEqual(blocks[2].after?.map((x) => x.type), ["image"]);
-    assert.deepEqual(blocks[3].after?.map((x) => x.type), ["image", "sticker"]);
+    assert.deepEqual(blocks[3].after?.map((x) => x.type), ["image"]);
     assert.deepEqual(blocks[4].after?.map((x) => x.type), ["image"]);
     assert.deepEqual(
       blocks.slice(2, 5).map((block) => path.basename((block.after?.find((x) => x.type === "image") as { filePath: string }).filePath)),
@@ -1226,15 +1227,20 @@ async function testBodyBlocks() {
       "본문 이미지가 조각 순서대로 붙어야 한다"
     );
 
-    // 맺음(한줄 코멘트~면책)에는 이미지를 넣지 않는다 — 스티커 하나로만 닫는다.
+    // 맺음(한줄 코멘트~면책)에는 아무것도 붙이지 않는다.
     assert.match(blocks[5].html, /한줄 코멘트/);
-    assert.deepEqual(blocks[5].after?.map((x) => x.type), ["sticker"]);
+    assert.match(blocks[5].html, /확인하시는 것이 좋습니다/);
+    assert.equal(blocks[5].after, undefined, "맺음 블록에 삽입물이 붙었다");
+
+    // **스티커를 어디에도 넣지 않는다.** 생활건강 블로그에서 온 서식이고 벤치마크 20편의
+    // 스티커 사용은 0건이다(docs/benchmark-finance-blog.md §3-1). 예전에는 세 곳(인사말
+    // 뒤·중간 조각·맺음)에 붙었고, 마크다운 정렬만 고친 리셋에서 이 경로를 안 봐서
+    // 스티커가 붙은 채로 한 편이 실제 발행됐다.
     assert.doesNotMatch(
-      JSON.stringify(blocks.slice(5).map((block) => block.after ?? [])),
-      /"image"/,
-      "맺음 블록에 본문 이미지가 붙었다"
+      JSON.stringify(blocks.map((block) => block.after ?? [])),
+      /"sticker"/,
+      "발행 블록에 스티커가 남아 있다"
     );
-    assert.match(blocks[6].html, /확인하시는 것이 좋습니다/);
 
     // 이미지가 하나라도 비면 **조용히 넘기지 않고 던진다.** 대표 이미지 없이 발행되면
     // 네이버 목록·검색 결과에서 썸네일 자리가 비어 클릭률이 통째로 떨어진다.
@@ -1255,6 +1261,19 @@ async function testBodyBlocks() {
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+
+  // 소스 텍스트 — 스티커를 만드는 유일한 지점이 이 파일이므로 여기서 막는다.
+  // 발행기(`naver-publisher.ts`)의 스티커 삽입 경로는 검증된 자산이라 그대로 뒀고,
+  // `{ type: "sticker" }`를 만들지 않으면 그 경로가 돌지 않는다.
+  const workerSource = await fs.readFile(
+    path.join(process.cwd(), "src/lib/naver-worker.ts"),
+    "utf8"
+  );
+  assert.doesNotMatch(
+    workerSource,
+    /type:\s*"sticker"/,
+    "naver-worker가 다시 스티커를 넣는다 — 벤치마크 20편의 스티커 사용은 0건이다"
+  );
 }
 
 async function testPublisherImageContract() {
@@ -1262,6 +1281,46 @@ async function testPublisherImageContract() {
   assert.doesNotMatch(source, /triggerImageUpload\(page, ins\.filePath, onStep, imageStep\)\.catch/);
   assert.match(source, /afterCount <= beforeCount/);
   assert.match(source, /이미지 삽입 확인 실패/);
+}
+
+/**
+ * 정렬은 **에디터 UI 상태가 마크다운을 이긴다.**
+ *
+ * `markdown.ts`의 `P_STYLE`을 좌측으로 바꿰도, 발행기가 에디터에서 가운데 정렬 버튼을
+ * 누르면 paste된 문단이 전부 다시 가운데로 간다. 실제로 그 상태로 한 편이 발행됐다 —
+ * HTML 층만 고친 리셋이 조용히 통과했다. 그래서 소스 텍스트로 방향을 못 박는다.
+ *
+ * 이 파일의 셀렉터·조작 순서는 손대지 않는다(AGENTS.md). 검사하는 것은 **어느 방향으로
+ * 정렬하는가**뿐이다.
+ */
+async function testPublisherLeftAlignContract() {
+  const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-publisher.ts"), "utf8");
+
+  assert.match(source, /justifyLeft/, "본문 정렬이 execCommand로 좌측 고정되지 않는다");
+  assert.doesNotMatch(source, /justifyCenter/, "가운데 정렬 execCommand가 남아 있다");
+
+  // 툴바 클릭 패턴이 좌측을 겨냥해야 한다. 가운데 키워드가 남아 있으면 툴바 상태만
+  // 가운데로 되돌아가고 문단은 그 상태를 따라간다.
+  assert.match(source, /왼쪽\|좌측/, "좌측 정렬 버튼 매칭 패턴이 없다");
+  assert.doesNotMatch(source, /가운데\|중앙/, "가운데 정렬 버튼 매칭 패턴이 남아 있다");
+
+  // 단축키도 좌측(Shift+L)이어야 한다. Shift+E는 가운데다.
+  assert.doesNotMatch(
+    source,
+    /Meta\+Shift\+E|Control\+Shift\+E/,
+    "가운데 정렬 단축키(Shift+E)가 남아 있다"
+  );
+  assert.match(source, /Meta\+Shift\+L/, "좌측 정렬 단축키(Shift+L)가 없다");
+
+  // 진행 단계 이름도 함께 바뀌어야 한다 — 대시보드 라벨이 실제 동작과 어긋나면
+  // "가운데 정렬 설정"이 표시되는데 좌측으로 정렬되는 상태가 된다.
+  assert.match(source, /step\("set-body-align-left"\)/);
+  const progress = await fs.readFile(
+    path.join(process.cwd(), "src/app/home/publish-progress.ts"),
+    "utf8"
+  );
+  assert.match(progress, /"set-body-align-left"/);
+  assert.doesNotMatch(progress, /set-body-align-center/);
 }
 
 // 드라이런 덤프의 대표 이미지 판정 규칙을 고정한다.
@@ -6052,9 +6111,9 @@ async function testGreetingSingleSource() {
       JSON.stringify(payload)
     );
     assert.ok(blocks);
-    // 첫 블록은 인사말 3줄만 담고, 그 뒤에 스티커+대표 이미지가 붙는다.
+    // 첫 블록은 인사말 3줄만 담고, 그 뒤에 대표 이미지가 붙는다.
     assert.ok(blocks[0].html.includes(GREETING_LINES.join("<br>")), "첫 블록의 인사말 3줄이 깨졌다");
-    assert.deepEqual(blocks[0].after?.map((insert) => insert.type), ["sticker", "image"]);
+    assert.deepEqual(blocks[0].after?.map((insert) => insert.type), ["image"]);
     // 인사말 문구를 못 찾으면 도입부가 첫 블록에 합쳐져 대표 이미지가 도입부 **뒤**로 밀린다.
     assert.doesNotMatch(blocks[0].html, /도입 문장입니다/);
     assert.match(blocks[1].html, /도입 문장입니다/);

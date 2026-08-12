@@ -13,7 +13,7 @@ import { GREETING_FIRST_LINE, GREETING_LAST_LINE } from "./brand";
 import { db } from "./db";
 import { mdToHtml, splitBodyForImages } from "./markdown";
 import { resolveNaverCategoryNo } from "./naver-categories";
-import { publishToNaver, type BodyBlockInput, type BlockInsert } from "./naver-publisher";
+import { publishToNaver, type BodyBlockInput } from "./naver-publisher";
 import type { BodyImagesPayload } from "./db";
 import { selectRelatedPosts, recordRelatedLinkUsage } from "./related-posts";
 import { backfillPostUrls } from "./post-url-backfill";
@@ -179,7 +179,7 @@ export async function runScheduledRegistrations(
       const bodyMd = it.draft_body_md ?? "";
       const html = mdToHtml(bodyMd);
       const tags = parseNaverTags(it.draft_tags);
-      // 블록 분할 발행: 인사말 뒤 스티커+대표이미지, 소제목별 본문이미지/스티커.
+      // 블록 분할 발행: 인사말 뒤 대표이미지, 본문 조각마다 본문 이미지(텍스트↔이미지 교대).
       const bodyBlocks = buildBodyBlocks(bodyMd, it.body_images_payload);
       // 통짜 paste 폴백(블록 없음)일 때만 대표이미지를 맨 앞에 삽입.
       const thumbPath = bodyBlocks ? undefined : resolveRepresentativePath(it.body_images_payload);
@@ -323,11 +323,20 @@ function imageUrlToLocalPath(url: string | null): string | null {
 // 이미지 생성기와 같은 함수를 쓰므로 슬롯 개수·순서가 어긋날 수 없다.
 //
 // 배치 규칙:
-//   - 인사말 뒤 → 스티커 1개 → 대표이미지
+//   - 인사말 뒤 → 대표이미지
 //   - 각 본문 조각 뒤 → 그 조각의 본문 이미지 (텍스트↔이미지 교대)
-//   - 중간 조각 1곳 뒤 → 스티커 1개
-//   - 맺음(한줄 코멘트~면책) 마지막 문장 직전 → 스티커 1개. 이미지는 넣지 않는다
+//   - 맺음(한줄 코멘트~면책) → 아무것도 붙이지 않는다
 // 본문 이미지/대표이미지가 하나도 없으면 null(통짜 paste).
+//
+// **스티커를 넣지 않는다.** 예전에는 세 곳(인사말 뒤·중간 조각·맺음)에 스티커를 붙였는데
+// 생활건강 블로그에서 온 서식이었고, 벤치마크 20편(2.5MB)에 스티커는 0개다 — 쓰는 컴포넌트가
+// `se-text`·`se-image`·`se-oglink` 셋뿐이다(docs/benchmark-finance-blog.md §3-1). 금리·세제
+// 해설 글 중간에 캐릭터 스티커가 끼면 해설의 신뢰도를 깎는다.
+//
+// 발행기(`naver-publisher.ts`)의 스티커 삽입 경로는 **지우지 않고 그대로 뒀다.** 그쪽
+// 셀렉터는 시행착오로 검증된 자산이고, 여기서 스티커 삽입물을 만들지 않으면 그 경로는
+// 돌지 않는다. 스티커가 다시 붙는 사고는 이 함수에서만 시작될 수 있으므로,
+// `scripts/test.ts`가 이 파일 소스에 스티커 삽입물 리터럴이 없는지 단정해 막는다.
 export function buildBodyBlocks(
   bodyMd: string,
   bodyImagesPayload: string | null
@@ -360,49 +369,32 @@ export function buildBodyBlocks(
   }
   const repPath = bySection.get(-1);
 
-  // 본문 조각 인덱스 목록 — 중간 스티커 위치 계산용. 맺음은 제외.
-  const bodyIdx = segments.filter((s) => !s.isClosing && s.sectionIndex >= 0).map((s) => s.sectionIndex);
-  const midSection = bodyIdx.length >= 2 ? bodyIdx[Math.floor(bodyIdx.length / 2)] : -999;
-
   const out: BodyBlockInput[] = [];
   for (const seg of segments) {
-    const after: BlockInsert[] = [];
     if (seg.sectionIndex === -1 && !seg.isClosing) {
+      // 인사말 3줄과 그 뒤 도입부를 갈라서, 그 경계에 대표 이미지를 넣는다.
+      // 이래야 대표 이미지가 첫 화면에 올라온다.
       const intro = splitIntroAfterGreeting(seg.md);
-      const coverInserts: BlockInsert[] = [{ type: "sticker" }];
-      if (repPath) coverInserts.push({ type: "image", filePath: repPath });
-      out.push({ html: mdToHtml(intro.before), after: coverInserts });
+      out.push({
+        html: mdToHtml(intro.before),
+        after: repPath ? [{ type: "image", filePath: repPath }] : undefined,
+      });
       if (intro.after.trim()) out.push({ html: mdToHtml(intro.after) });
       continue;
     }
     if (seg.isClosing) {
-      const closing = splitBeforeLastNonEmptyLine(seg.md);
-      out.push({ html: mdToHtml(closing.before), after: [{ type: "sticker" }] });
-      if (closing.after.trim()) out.push({ html: mdToHtml(closing.after) });
+      // 맺음(한줄 코멘트~면책)은 한 덩이로 나간다. 예전에는 마지막 문장 앞에서 잘라
+      // 그 자리에 스티커를 넣으려고 쪼갰는데, 스티커를 안 붙이므로 자를 이유가 없다.
+      out.push({ html: mdToHtml(seg.md) });
       continue;
     }
     const img = bySection.get(seg.sectionIndex);
-    if (img) after.push({ type: "image", filePath: img });
-    if (seg.sectionIndex === midSection) after.push({ type: "sticker" });
-    out.push({ html: mdToHtml(seg.md), after: after.length ? after : undefined });
+    out.push({
+      html: mdToHtml(seg.md),
+      after: img ? [{ type: "image", filePath: img }] : undefined,
+    });
   }
   return out;
-}
-
-function splitBeforeLastNonEmptyLine(md: string): { before: string; after: string } {
-  const lines = md.split("\n");
-  let idx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].trim()) {
-      idx = i;
-      break;
-    }
-  }
-  if (idx < 0) return { before: md, after: "" };
-  return {
-    before: lines.slice(0, idx).join("\n").trim(),
-    after: lines.slice(idx).join("\n").trim(),
-  };
 }
 
 // 인사말 3줄 뒤에서 본문을 자른다 — 그 경계가 대표 이미지 삽입 위치다.
