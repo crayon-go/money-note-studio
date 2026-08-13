@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { JetBrains_Mono } from "next/font/google";
 import localFont from "next/font/local";
-import { BLOG_NAME } from "@/lib/brand";
+import { BLOG_NAME, BLOG_TAGLINE } from "@/lib/brand";
 import { AppShell } from "./shell/app-shell";
 import "./globals.css";
 
@@ -45,7 +45,9 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: `${BLOG_NAME} 발행 스튜디오`,
-  description: "네이버 경제·금융 블로그 발행 자동화 스튜디오",
+  // 태그라인의 유일한 표시 자리다. 인사말이 사라진 뒤 `BLOG_TAGLINE`이 갈 곳이 없어졌는데,
+  // 상수만 남기고 아무도 안 쓰면 다음 사람이 지운다 — env 경로가 그때 함께 사라진다.
+  description: `${BLOG_TAGLINE} 네이버 경제·금융 블로그 발행 자동화 스튜디오`,
 };
 
 // `width`·`initialScale`은 **적지 않는다** — Next가 `createDefaultViewport()`에서

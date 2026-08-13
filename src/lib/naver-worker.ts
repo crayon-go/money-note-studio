@@ -9,7 +9,6 @@
 //   - 호출자는 onItemStart/onItemDone 콜백으로 진행 상황을 받을 수 있음
 
 import { requireBlogId } from "./blog-id";
-import { GREETING_FIRST_LINE, GREETING_LAST_LINE } from "./brand";
 import { db } from "./db";
 import { mdToHtml, splitBodyForImages } from "./markdown";
 import { resolveNaverCategoryNo } from "./naver-categories";
@@ -372,9 +371,9 @@ export function buildBodyBlocks(
   const out: BodyBlockInput[] = [];
   for (const seg of segments) {
     if (seg.sectionIndex === -1 && !seg.isClosing) {
-      // 인사말 3줄과 그 뒤 도입부를 갈라서, 그 경계에 대표 이미지를 넣는다.
+      // 첫 문단과 그 뒤 도입부를 갈라서, 그 경계에 대표 이미지를 넣는다.
       // 이래야 대표 이미지가 첫 화면에 올라온다.
-      const intro = splitIntroAfterGreeting(seg.md);
+      const intro = splitIntroAfterFirstBlock(seg.md);
       out.push({
         html: mdToHtml(intro.before),
         after: repPath ? [{ type: "image", filePath: repPath }] : undefined,
@@ -397,22 +396,23 @@ export function buildBodyBlocks(
   return out;
 }
 
-// 인사말 3줄 뒤에서 본문을 자른다 — 그 경계가 대표 이미지 삽입 위치다.
-// 그래서 인사말 문구는 장식이 아니라 발행 동작에 하중을 받는다. brand.ts의 상수를
-// 쓰는 이유가 이것이다(과거 4곳에 복붙돼 있었고 한 곳은 실제로 어긋나 있었다).
-function splitIntroAfterGreeting(md: string): { before: string; after: string } {
+// 첫 문단 뒤에서 본문을 자른다 — 그 경계가 대표 이미지 삽입 위치다.
+//
+// **기준점이 인사말에서 첫 문단으로 바뀌었다(2026-08-13).** 인사말 3줄을 지웠으므로
+// (brand.ts 참고) 문구로 찾을 자리가 없어졌다. 새 골격의 첫 문단은 "사건 제시"이고
+// (DRAFT_SYSTEM_PROMPT §4-2) 날짜·주체·무슨 일이 들어가므로, 그 뒤가 대표 이미지 자리로
+// 맞다 — 독자가 무슨 글인지 알고 나서 이미지를 본다.
+//
+// 첫 문단만 있고 뒤가 없으면 `after`가 빈 문자열이 되고 호출부가 그 블록을 건너뛴다.
+function splitIntroAfterFirstBlock(md: string): { before: string; after: string } {
   const lines = md.split("\n");
-  const idx = lines.findIndex((line) => line.trim() === GREETING_FIRST_LINE);
-  if (idx < 0) return { before: md, after: "" };
-
-  let end = idx;
-  for (let i = idx; i < lines.length; i++) {
-    end = i;
-    if (lines[i].trim() === GREETING_LAST_LINE) break;
-  }
+  let cursor = 0;
+  while (cursor < lines.length && !lines[cursor].trim()) cursor++;
+  let end = cursor;
+  while (end < lines.length && lines[end].trim()) end++;
   return {
-    before: lines.slice(0, end + 1).join("\n").trim(),
-    after: lines.slice(end + 1).join("\n").trim(),
+    before: lines.slice(0, end).join("\n").trim(),
+    after: lines.slice(end).join("\n").trim(),
   };
 }
 

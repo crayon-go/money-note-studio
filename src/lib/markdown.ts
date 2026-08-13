@@ -7,8 +7,6 @@
 //     inline style로 폰트/마진/볼드를 직접 박아 시각적으로 구분.
 //   - GFM task list (- [ ]) 는 SE3가 그대로 텍스트 출력 → ☐/☑ 문자로 사전 변환.
 
-import { GREETING_FIRST_LINE, GREETING_LINES } from "./brand";
-
 // 코드블록 — 비개발자 독자 친화 라이트 박스 (검은 배경 ❌, 테크 상위 글 톤).
 const PRE_STYLE =
   "background:#f8fafc;color:#0f172a;padding:16px 18px;border-radius:8px;border:1px solid #e2e8f0;overflow-x:auto;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:14px;line-height:1.6;margin:16px 0;white-space:pre-wrap;";
@@ -51,7 +49,9 @@ const HR_STYLE = "border:0;border-top:1px solid #e2e8f0;margin:28px 0;";
 // 가운데 정렬은 생활건강 블로그에서 가져온 것이었고, 문장 길이가 들쭉날쭉한 해설 글에서는
 // 왼쪽 시작점이 흔들려 읽는 눈이 매 줄 다시 시작점을 찾아야 한다.
 const P_STYLE = "margin:0 0 16px;line-height:1.9;color:#1f2937;";
-// 단락 사이 시각적 공백을 강제하기 위한 spacer. 두 칸짜리(약 2배 줄높이)로 가독성 ↑.
+// 단락 **사이**에만 들어가는 시각적 공백. SE3가 paste된 `<p>`의 마진을 압축하므로 이게
+// 없으면 문단 경계가 사라진다. 문장 사이에는 넣지 않는다 — 그게 "문장마다 한 줄 띄우는"
+// 모양을 만들었던 원인이다.
 const SPACER_HTML = '<p style="margin:0;line-height:1.6;">&nbsp;</p>';
 
 // 표 — 헤더 강조 + 줄무늬
@@ -63,50 +63,16 @@ const TH_STYLE =
 const TD_STYLE = "border:1px solid #e2e8f0;padding:10px 12px;color:#1e293b;vertical-align:top;";
 const TR_EVEN_STYLE = "background:#fafbfc;";
 
-// 한 단락을 **문장 단위로만** 줄바꿈한다.
+// ⚠️ **문장마다 줄을 바꾸지 않는다.** 이전 구현(`splitForNaver`)은 한 단락을 문장 종결부호에서
+// 잘라 `<br>`로 이어 붙였다. 벤치마크 실측이 "문단당 문장 1.0개"였기 때문인데
+// (docs/benchmark-finance-blog.md §3-2), 그 모양으로 실제 발행해 보니 **문장이 하나씩
+// 떨어진 메모 목록**으로 읽혔다. 문장 사이의 인과가 시각적으로 끊기고, 문단 사이 spacer까지
+// 겹쳐서 화면이 빈 줄로 가득 찼다.
 //
-// 이전 구현은 한 줄을 16자로 맞추려고 쉼표·가운뎃점에서 자르고 어절 단위로 다시 묶었다.
-// 생활건강 블로그(문단 평균 13자)에서 온 규칙인데, 금융 해설 글에는 그대로 쓸 수 없다.
-// 벤치마크 실측은 **문단당 48자·문장 1개**이고(docs/benchmark-finance-blog.md §3-2),
-// 한 문장이 사실 하나를 옮긴다. 그 문장을 16자로 조각내면
-// "3.0%로 예상한 4월 PPI가 / 전년대비 4.9% / 인상으로 나온 것이다."처럼
-// 숫자와 서술어가 갈라져 사실 하나가 세 줄에 흩어진다.
-//
-// 그래서 자르는 기준을 문장 종결로만 둔다. 문단이 이미 한 문장이면 결과도 한 줄이다.
-// 긴 문장(벤치마크 최장 168자)은 자르지 않고 그대로 흘린다 — 모바일에서 자동 줄바꿈되고,
-// 그게 벤치마크가 실제로 보여주는 모양이다.
-const NAVER_HARD_MIN = 6; // 종결부호만 남은 토막은 앞 줄에 도로 붙인다.
-
-function splitForNaver(text: string): string[] {
-  // 문장 단위 분할 — 종결부호 뒤에서 자른다. 닫는 따옴표/괄호까지 포함해서 끊는다.
-  const sentences: string[] = [];
-  const re = /[^.!?。…]*(?:[.!?。…]+["'”’)\]】」』]*|$)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const s = m[0].trim();
-    if (s) sentences.push(s);
-    if (re.lastIndex >= text.length) break;
-  }
-  if (sentences.length === 0) sentences.push(text.trim());
-
-  // 너무 짧은 토막(닫는 괄호만 떨어진 경우 등)은 앞 줄에 합친다.
-  const merged: string[] = [];
-  for (const p of sentences) {
-    if (merged.length > 0 && p.length < NAVER_HARD_MIN) {
-      merged[merged.length - 1] = `${merged[merged.length - 1]} ${p}`;
-    } else {
-      merged.push(p);
-    }
-  }
-  return merged;
-}
-
-// 단락이 brand.ts의 인사말 3줄 그대로인지 판정한다.
-// 정확히 일치할 때만 true — 인사말과 우연히 겹치는 문장을 잡지 않는다.
-function isCanonicalGreetingBlock(lines: string[]): boolean {
-  if (lines.length !== GREETING_LINES.length) return false;
-  return lines.every((line, i) => line.trim() === GREETING_LINES[i]);
-}
+// 그래서 한 단락은 **줄바꿈 없이 한 `<p>`로** 나간다. 모바일에서 자동 줄바꿈되고, 문단 사이
+// 간격만 spacer가 만든다. 프롬프트도 §3에서 "한 문단 = 2~4문장, 줄바꿈 없이 한 줄"을
+// 요구하므로 양쪽이 같은 모양을 본다 — 한쪽만 고치면 프롬프트가 만든 문단을 렌더러가
+// 다시 쪼개서 아무 효과가 없다(실제로 그랬다).
 
 // ── 본문 이미지 슬롯 ────────────────────────────────────────────────────────
 //
@@ -309,19 +275,23 @@ export function normalizeGeneratedMarkdown(md: string): string {
   ).trim();
 }
 
+// 글 맨 앞에 붙은 요약 인용구(`>`)를 지운다.
+//
+// **기준점이 인사말에서 "첫 본문 줄"로 바뀌었다.** 예전에는 인사말 첫 줄을 찾아 그 앞을
+// 검사했는데 인사말이 사라져 그 경로가 조용한 no-op이 됐다. 지금은 앞에서부터 `>`와 빈
+// 줄만 건너뛰고, 하나라도 건너뛴 게 있으면 그 앞을 잘라낸다.
 function removeLeadingSummaryBlockquote(md: string): string {
   const lines = md.split("\n");
-  // 문구를 다시 적지 않는다 — `brand.ts`가 유일한 출처다. 여기서 리터럴을 쓰면 인사말을
-  // 바꿨을 때 이 함수만 조용히 못 찾고, 앞에 붙은 요약 인용구가 그대로 발행된다.
-  const greetingIdx = lines.findIndex((line) => line.trim() === GREETING_FIRST_LINE);
-  if (greetingIdx <= 0) return md;
-
-  const before = lines.slice(0, greetingIdx);
-  const onlySummary = before.every((line) => {
-    const t = line.trim();
-    return !t || t.startsWith(">");
-  });
-  return onlySummary ? lines.slice(greetingIdx).join("\n") : md;
+  let cursor = 0;
+  let sawQuote = false;
+  while (cursor < lines.length) {
+    const t = lines[cursor].trim();
+    if (t.startsWith(">")) sawQuote = true;
+    else if (t) break;
+    cursor++;
+  }
+  // 인용구가 없었으면 손대지 않는다 — 앞의 빈 줄은 `normalizeGeneratedMarkdown`의 trim이 지운다.
+  return sawQuote ? lines.slice(cursor).join("\n") : md;
 }
 
 function normalizeBoldMarkers(md: string): string {
@@ -399,26 +369,11 @@ export function mdToHtml(md: string): string {
   function flushPara() {
     if (paraBuf.length === 0) return;
 
-    // 인사말 3줄은 작성자가 의도한 줄바꿈이므로 재배치하지 않는다.
-    // 재배치하면 splitForNaver가 어절 단위로 다시 묶으면서 블로그 이름이
-    // "…기록하는 돈이 / 보이는 노트입니다."처럼 어절 사이에서 잘린다.
-    // 블로그 이름이 두 어절 이상일 때만 드러나는 문제라 이름을 바꾸면 다시 살아난다.
-    if (isCanonicalGreetingBlock(paraBuf)) {
-      const lineHtml = paraBuf.map((line) => inlineFormat(line.trim())).join("<br>");
-      out.push(`<p style="${P_STYLE}">${lineHtml}</p>`);
-      out.push(SPACER_HTML);
-      paraBuf = [];
-      return;
-    }
-
-    const merged = paraBuf.join(" ").trim();
+    // 한 단락 = 한 `<p>`. 마크다운에서 단락 안에 개행이 있어도 공백으로 이어 붙인다
+    // (문장마다 줄을 바꾸지 않는 이유는 파일 위쪽 주석 참고).
+    const merged = paraBuf.join(" ").replace(/\s+/g, " ").trim();
     if (merged) {
-      // 네이버 모바일 가독성: 한 단락을 문장 단위로 쪼개 <br>로 줄바꿈.
-      // (벤치마크 상위 블로그는 "한 문장 = 한 줄" 구조)
-      const lineHtml = splitForNaver(merged)
-        .map((seg) => inlineFormat(seg))
-        .join("<br>");
-      out.push(`<p style="${P_STYLE}">${lineHtml}</p>`);
+      out.push(`<p style="${P_STYLE}">${inlineFormat(merged)}</p>`);
       out.push(SPACER_HTML);
     }
     paraBuf = [];
@@ -654,12 +609,7 @@ function renderPlainParagraphs(rawLines: string[]): string {
 
   return paragraphs
     .filter((p) => p.length > 0)
-    .map((p) => {
-      const lineHtml = splitForNaver(p.join(" "))
-        .map((seg) => inlineFormat(seg))
-        .join("<br>");
-      return `<p style="${P_STYLE}">${lineHtml}</p>`;
-    })
+    .map((p) => `<p style="${P_STYLE}">${inlineFormat(p.join(" ").replace(/\s+/g, " "))}</p>`)
     .join(SPACER_HTML);
 }
 

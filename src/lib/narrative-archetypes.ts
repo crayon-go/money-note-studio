@@ -277,12 +277,15 @@ export function inspectNarrativeComposition(bodyMd: string, profile: NarrativePr
 } {
   const comment = COMMENT_BLOCK_RE.exec(bodyMd);
   const hasComment = comment != null;
-  // 인사말 3줄과 면책은 경어체가 정상이다. 인사말은 앞 3줄, 면책은 한줄 코멘트 뒤.
-  const bodyOnly = bodyMd
-    .split("\n")
-    .slice(3)
-    .join("\n")
-    .slice(0, hasComment ? Math.max(0, (comment?.index ?? bodyMd.length) - 1) : undefined);
+  // 면책은 경어체가 정상이므로 잘라낸다 — 면책은 `한줄 코멘트.` 뒤에 온다.
+  //
+  // **앞 3줄을 버리던 `.slice(3)`을 지웠다(2026-08-13).** 그건 인사말 3줄을 건너뛰기 위한
+  // 것이었는데 인사말이 사라져(brand.ts) 이제 본문 첫 문단을 그냥 버린다. 그러면 1인칭·
+  // 이미지 지시 문장이 도입에 있을 때 **검사에서 아예 빠져** good으로 통과한다.
+  const bodyOnly = bodyMd.slice(
+    0,
+    hasComment ? Math.max(0, (comment?.index ?? bodyMd.length) - 1) : undefined
+  );
   const sentences = bodyOnly.split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
   const firstPersonSentences = sentences.filter((s) => FABRICATED_EXPERIENCE_RE.test(s)).length;
   const imagePointingSentences = sentences.filter((s) => IMAGE_POINTING_RE.test(s)).length;

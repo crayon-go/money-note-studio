@@ -1,9 +1,10 @@
 // 블로그 정체성 문구의 단일 출처.
 //
-// 이 파일이 존재하는 이유: 인사말 3줄이 프롬프트·품질검사·발행기 4곳에 복붙돼 있었고,
-// 실제로 한 곳(anthropic.ts)의 2행 앞에 공백이 하나 더 붙어 있었다. 비교가 trim()
-// 기반이라 우연히 작동했을 뿐이다. 인사말은 naver-worker의 splitIntroAfterGreeting()이
-// 대표 이미지 삽입 위치를 정하는 기준이므로 기능적으로 하중을 받는다.
+// **인사말 3줄은 제거됐다(2026-08-13).** "안녕하세요 / ○○을 기록하는 / ○○입니다."는
+// 생활건강 블로그에서 물려받은 관례였고, 벤치마크 20편 중 인사말로 시작한 글은 0편이다
+// (docs/benchmark-finance-blog.md §3-4). 글은 첫 문장부터 사건이다.
+// 그래서 `GREETING*` 상수도 사라졌다 — 되살리지 않는다. 대표 이미지 삽입 위치는
+// 인사말 대신 **첫 문단 뒤**로 옮겼다(naver-worker.splitIntroAfterFirstBlock).
 //
 // **이 모듈은 순수 상수만 담는다.** DB나 node:* 를 import하면 안 된다 —
 // edit/[id]/page.tsx("use client") → content-studio → brand 경로로 import되기 때문에,
@@ -23,8 +24,8 @@
 //
 // 폴백을 던지지 않고 중립 문구로 두는 이유: env 미설정 상태에서도 대시보드는 떠야 한다
 // (설치 직후·CI). 대신 실제 발행 경로는 `assertBrandConfigured()`로 조기에 막는다 —
-// 폴백 문구가 그대로 발행되면 모든 글의 인사말이 "블로그입니다."가 되는데, 이건
-// 크래시가 아니라 조용히 이상한 글이 나가는 실패다.
+// 폴백 문구가 그대로 나가면 프롬프트의 필자 정체성이 "블로그"가 되는데, 이건 크래시가
+// 아니라 조용히 이상한 글이 나가는 실패다.
 
 /** env 미설정 시 쓰는 중립 폴백. 실제 발행에는 쓰이면 안 된다(assertBrandConfigured 참고). */
 const FALLBACK_BLOG_NAME = "블로그";
@@ -32,24 +33,17 @@ const FALLBACK_TAGLINE = "기록을 남기는";
 
 export const BLOG_NAME = process.env.NEXT_PUBLIC_BLOG_NAME?.trim() || FALLBACK_BLOG_NAME;
 
-/** 인사말 2행. 블로그 이름 앞에 붙는 한 줄 소개("○○을 기록하는"). */
+/**
+ * 블로그 이름 앞에 붙는 한 줄 소개("○○을 기록하는").
+ *
+ * 인사말이 사라진 뒤로 **본문에는 쓰이지 않는다.** 대시보드 메타데이터에서만 쓴다
+ * (layout.tsx의 description). 상수를 남겨 두는 이유는 브랜드 문구가 코드에 박히지
+ * 않도록 env 경로를 유지하는 것이고, `isBrandConfigured()`가 두 값을 함께 본다.
+ */
 export const BLOG_TAGLINE = process.env.NEXT_PUBLIC_BLOG_TAGLINE?.trim() || FALLBACK_TAGLINE;
 
-/** 인사말 마지막 줄과 댓글·품질검사에서 필자를 식별하는 데 쓰는 이름. */
+/** 댓글·품질검사에서 필자를 식별하는 데 쓰는 이름. */
 export const PERSONA = BLOG_NAME;
-
-export const GREETING_FIRST_LINE = "안녕하세요.";
-export const GREETING_MIDDLE_LINE = BLOG_TAGLINE;
-export const GREETING_LAST_LINE = `${PERSONA}입니다.`;
-
-/** 모든 글 도입부에 고정으로 들어가는 3줄 인사말. */
-export const GREETING = `${GREETING_FIRST_LINE}\n${GREETING_MIDDLE_LINE}\n${GREETING_LAST_LINE}`;
-
-export const GREETING_LINES = [
-  GREETING_FIRST_LINE,
-  GREETING_MIDDLE_LINE,
-  GREETING_LAST_LINE,
-] as const;
 
 /** 브랜드 문구가 env에서 실제로 주입됐는지. false면 폴백 문구를 쓰고 있다. */
 export function isBrandConfigured(): boolean {

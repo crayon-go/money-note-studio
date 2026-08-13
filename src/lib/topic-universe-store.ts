@@ -1,9 +1,10 @@
 import type Database from "better-sqlite3";
 import {
   extractBodyIntro,
-  stripCanonicalGreeting,
+  normalizeIntroForCompare,
   type RecentTitleIntroSnapshot,
 } from "./content-studio";
+import { CHARS_PER_PARAGRAPH } from "./section-structure";
 import {
   NARRATIVE_ARCHETYPES,
   INTRO_ARCHETYPES,
@@ -205,7 +206,7 @@ export function loadRecentDraftTitleIntroSnapshots(
     if (intro == null) return [];
     return [{
       title: row.title.trim(),
-      intro: stripCanonicalGreeting(intro),
+      intro: normalizeIntroForCompare(intro),
       titleArchetype: row.titleArchetype?.trim() || null,
       introArchetype: row.introArchetype?.trim() || null,
     }];
@@ -334,10 +335,11 @@ function assertTopicBlueprint(blueprint: TopicBlueprintShadow): void {
   const sectionPlan = structure.sectionPlan;
   if (sectionPlan) {
     const sections = sectionPlan.sections;
-    // 문단 총합이 목표 분량과 맞는지 본다. 계수는 section-structure.ts의 48자/문단이고,
-    // 반올림 오차와 단계 수 하한 보정이 있으므로 ±20% 폭을 준다.
+    // 문단 총합이 목표 분량과 맞는지 본다. 계수는 `section-structure.ts`에서 가져온다 —
+    // 숫자를 여기 다시 적으면 계수를 올릴 때 이 게이트만 옛 값에 남아, 정상적으로 만든
+    // 계획이 계약 위반으로 던져진다. 반올림 오차와 단계 수 하한 보정이 있으므로 ±20% 폭을 준다.
     const totalParagraphs = sections.reduce((sum, section) => sum + section.paragraphCount, 0);
-    const expectedParagraphs = Math.round(structure.targetChars / 48);
+    const expectedParagraphs = Math.round(structure.targetChars / CHARS_PER_PARAGRAPH);
     if (
       sectionPlan.schemaVersion !== 1 ||
       sectionPlan.archetypeId !== structure.id ||

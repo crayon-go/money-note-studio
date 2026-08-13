@@ -1,4 +1,3 @@
-import { GREETING, GREETING_LINES } from "./brand";
 import { OVERCLAIM_RE } from "./content-quality";
 import { withJosa } from "./josa";
 import { INTRO_ARCHETYPES, TITLE_ARCHETYPES } from "./topic-universe";
@@ -99,10 +98,6 @@ export interface SelectedStudioPair {
   score: number;
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 const MAX_XML_BYTES = 30 * 1024;
 
 // 제목·인트로 후보에서 걸러낼 과장 표현.
@@ -126,10 +121,22 @@ function isOverclaim(text: string): boolean {
 // 가리키는 정상 용법이라 여기 남겨두면 그 축의 후보가 전부 탈락한다.
 const CLICKBAIT = /(?:충격|소름|절대\s*(?:보지|하지|가입하지|사지)|모르면\s*손해|지금\s*당장|서두르세요|경악|난리)/i;
 const MARKUP = /(?:^|\n)\s{0,3}(?:#{1,6}\s|```|~~~|:::)|!\[[^\]]*\]\(|\[[^\]]+\]\([^)]*\)|<\/?[a-z][^>]*>|\*\*|__/i;
-// 인사말은 buildIntroMarkdown이 조립할 때 붙인다 — LLM이 후보에 미리 넣으면 중복된다.
-// 세 줄을 brand.ts에서 그대로 가져와 정규식으로 조립하므로 문구가 바뀌어도 같이 따라간다.
+// 도입 후보에 들어오면 안 되는 것들.
+//
+// **인사말은 이제 조립기가 붙이지 않고 아예 쓰지 않는다**(brand.ts 참고). 그래서 기준이
+// "특정 문구 세 줄"에서 **인사말류 전반**으로 바뀌었다 — 상수가 없어졌으므로 문구를
+// 대조할 수 없고, 모델은 지우면 다시 만들어 넣는다(실측: 프롬프트에서 §4-1로 금지한 뒤에도
+// `안녕하세요, 오늘은`으로 시작하는 후보가 나왔다). 첫 인상 문구와 자기소개를 함께 막는다.
 const INTRO_FORBIDDEN = new RegExp(
-  [...GREETING_LINES.map(escapeRegExp), String.raw`(?:^|\n)\s*##(?:\s|$)`, "```", "~~~", String.raw`!\[[^\]]*\]\(`].join("|")
+  [
+    String.raw`안녕하[세십]`,
+    String.raw`반갑습니다`,
+    String.raw`찾아주셔서\s*감사`,
+    String.raw`(?:^|\n)\s*##(?:\s|$)`,
+    "```",
+    "~~~",
+    String.raw`!\[[^\]]*\]\(`,
+  ].join("|")
 );
 
 function decodeXml(value: string): string {
@@ -167,14 +174,26 @@ function normalizedDuplicateKey(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase("ko-KR").replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
-// 도입 lead의 줄 수 계약. 벤치마크는 문단당 문장 1.0개(docs/benchmark-finance-blog.md §3-3)
-// 이므로 한 줄 = 한 문장 = 한 문단이다. §4-2의 "사건 제시 1~2문단"에 hook 1줄이 포함되므로
-// lead는 3~5줄이다.
+// 도입 lead의 문장 수 계약.
+//
+// **줄 수 계약(3~5줄)에서 문장 수 계약(2~4문장)으로 바뀌었다(2026-08-13).** 예전에는
+// 한 줄 = 한 문장 = 한 문단이었는데, 그 모양으로 발행해 보니 문장이 하나씩 떨어진 메모
+// 목록으로 읽혔다(markdown.ts 위쪽 주석). 지금 lead는 **문단 하나**이고 그 안에 2~4문장이
+// 줄바꿈 없이 들어간다(DRAFT_SYSTEM_PROMPT §3과 같은 계약이다).
 //
 // **이 상수가 유일한 출처다.** 이전 버전은 생성 프롬프트가 "정확히 4~6개"라고 말하고
 // 채점기는 4~7을 봤다 — 계약이 어긋난 채로 컴파일과 테스트가 통과했다.
-export const LEAD_LINE_MIN = 3;
-export const LEAD_LINE_MAX = 5;
+export const LEAD_SENTENCE_MIN = 2;
+export const LEAD_SENTENCE_MAX = 4;
+
+// 문장 수를 센다. 한국어 종결부호(`.`·`?`·`!`)로만 자른다 — 마지막 문장에 부호가 없어도
+// 한 문장으로 센다(모델이 종결부호를 빼먹는 경우가 있다).
+export function countSentences(text: string): number {
+  return text
+    .split(/(?<=[.!?。])\s*/)
+    .map((sentence) => sentence.trim())
+    .filter(Boolean).length;
+}
 
 // 제목 길이 계약. 벤치마크 240편의 제목 중앙값이 29자다
 // (docs/benchmark-finance-blog.md §2). 가점 구간을 그 중앙값을 감싸는 25~32로 잡고,
@@ -188,23 +207,19 @@ export const TITLE_PREFERRED_MAX = 32;
 export const TITLE_HARD_MIN = 16;
 export const TITLE_HARD_MAX = 42;
 
-// 모델이 lead를 개행 없는 한 문단으로 내보내는 경우가 잦다. 줄 수가 부족하면 문장 단위로
-// 나눠 줄 수 계약을 충족시킨다(이미 개행된 lead는 문장당 한 줄이라 그대로 유지된다).
-function normalizeLeadLines(lead: string): string {
-  const existing = lead.split("\n").map((line) => line.trim()).filter(Boolean);
-  if (existing.length >= LEAD_LINE_MIN) return existing.join("\n");
-  const sentences = existing
-    .flatMap((line) => line.split(/(?<=[.!?。])\s+/))
-    .map((sentence) => sentence.trim())
-    .filter(Boolean);
-  return (sentences.length >= existing.length ? sentences : existing).join("\n");
+// lead를 **한 문단으로 이어 붙인다.** 방향이 예전과 반대다 — 이전 `normalizeLeadLines()`는
+// 줄 수가 부족하면 문장 단위로 쪼개 줄을 늘렸다. 지금은 모델이 줄을 나눠 보내도 공백으로
+// 합쳐 한 줄로 만든다. 문장마다 줄을 바꾸지 않는 것이 계약이므로(§3), 여기서 쪼개진 줄이
+// 남으면 발행문에 그대로 빈 줄이 생긴다.
+function normalizeLeadParagraph(lead: string): string {
+  return lead.split("\n").map((line) => line.trim()).filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
 }
 
 function parseIntroBody(body: string): { hook: string; lead: string } {
   const match = body.match(/^\s*<hook>([\s\S]*?)<\/hook>\s*<lead>([\s\S]*?)<\/lead>\s*$/);
   if (!match) throw new Error("intro는 hook과 lead를 이 순서로 한 번씩 포함해야 합니다.");
   const hook = decodeXml(match[1].trim());
-  const lead = normalizeLeadLines(decodeXml(match[2].trim()));
+  const lead = normalizeLeadParagraph(decodeXml(match[2].trim()));
   assertCandidateText(hook, "hook");
   assertCandidateText(lead, "lead");
   if (INTRO_FORBIDDEN.test(`${hook}\n${lead}`)) throw new Error("intro candidate에 인사말, H2, fence 또는 이미지를 넣을 수 없습니다.");
@@ -265,18 +280,17 @@ export function parseContentStudioXml(raw: string): RawContentStudioCandidates {
   return { titles, intros };
 }
 
-// 도입 = 인사말 3줄 + 사건 제시(hook) + 도입 문단(lead). **인사말이 글 맨 앞이다.**
+// 도입 = 사건 제시(hook) + 도입 문단(lead) **두 덩이.**
 //
-// 이전 버전은 `${hook}\n\n${GREETING}\n\n${lead}`로 후킹 문장을 인사말 앞에 놓았다.
-// DRAFT_SYSTEM_PROMPT §4-1이 "인사말 3줄 — 글 맨 앞입니다. 앞에 아무것도 붙이지
-// 않습니다(후킹 문장·요약 박스 ❌)"로 못박고 있어 프롬프트와 조립기가 서로 다른 글을
-// 요구하고 있었다. 컴파일·테스트로는 드러나지 않고 발행문에서만 보이는 어긋남이다.
+// **인사말 3줄이 앞에서 사라졌다(2026-08-13, brand.ts 참고).** 글은 첫 문장부터 사건이다.
+// 그래서 `hook`이 글의 맨 앞이고, 대표 이미지도 그 뒤에 들어간다
+// (naver-worker.splitIntroAfterFirstBlock).
 export function assembleCanonicalIntro(hook: string, lead: string): string {
-  return `${GREETING}\n\n${hook}\n\n${lead}`;
+  return `${hook}\n\n${lead}`;
 }
 
-// 도입이 차지하는 문단 덩이 수. 인사말 · hook · lead 세 덩이다(assembleCanonicalIntro).
-const INTRO_BLOCK_COUNT = 3;
+// 도입이 차지하는 문단 덩이 수. hook · lead 두 덩이다(assembleCanonicalIntro).
+const INTRO_BLOCK_COUNT = 2;
 
 // 빈 줄로 갈린 문단 덩이의 줄 범위.
 //
@@ -299,27 +313,20 @@ function blockRanges(lines: readonly string[]): { start: number; end: number }[]
   return ranges;
 }
 
-function isGreetingBlock(lines: readonly string[], range: { start: number; end: number }): boolean {
-  if (range.end - range.start + 1 !== GREETING_LINES.length) return false;
-  return GREETING_LINES.every((line, offset) => lines[range.start + offset].trim() === line);
-}
-
-// 도입부가 끝나는 줄 번호. **인사말 덩이를 기점으로 세 덩이까지**가 도입이다.
+// 도입부가 끝나는 줄 번호. **글 앞에서 두 덩이**가 도입이다.
 //
-// 인사말을 못 찾으면 앞에서 세 덩이로 본다 — 모델이 골격을 어긴 경우인데, 그때도 도입부를
-// 돌려주는 편이 null보다 낫다. null은 호출부에서 행을 통째로 버리거나(topic-universe-store)
-// 예외가 되어(replaceBodyIntro) **초안 전체가 폐기**되는 쪽으로 번졌다.
+// 인사말이 없어진 뒤로 기점을 찾을 필요가 없어졌다 — 예전에는 인사말 덩이를 찾아 거기서
+// 세 덩이를 셌고, 못 찾으면 앞에서 세 덩이로 폴백했다. 지금은 폴백 경로가 유일한 경로다.
+// 본문이 비었을 때만 null이다.
 function introEndLine(lines: readonly string[]): number | null {
   const ranges = blockRanges(lines);
   if (ranges.length === 0) return null;
-  const greetingIndex = ranges.findIndex((range) => isGreetingBlock(lines, range));
-  const start = Math.max(0, greetingIndex);
-  return ranges[Math.min(start + INTRO_BLOCK_COUNT, ranges.length) - 1].end;
+  return ranges[Math.min(INTRO_BLOCK_COUNT, ranges.length) - 1].end;
 }
 
 /**
- * 본문 앞머리의 도입부. 인사말이 글 맨 앞이라는 계약(§4-1)에 따라 **인사말부터 세 덩이**를
- * 돌려준다. 본문이 비었을 때만 null이다 — 이전처럼 "H2가 없으면 null"이 아니다.
+ * 본문 앞머리의 도입부. 글 앞에서 **두 덩이**(사건 제시 + 도입 문단)를 돌려준다.
+ * 본문이 비었을 때만 null이다 — 이전처럼 "H2가 없으면 null"이 아니다.
  */
 export function extractBodyIntro(bodyMd: string): string | null {
   const lines = bodyMd.replace(/\r\n?/g, "\n").split("\n");
@@ -327,13 +334,16 @@ export function extractBodyIntro(bodyMd: string): string | null {
   return end == null ? null : lines.slice(0, end + 1).join("\n").trim();
 }
 
-export function stripCanonicalGreeting(intro: string): string {
-  const normalized = intro.replace(/\r\n?/g, "\n");
-  const index = normalized.indexOf(GREETING);
-  if (index < 0) return normalized.trim();
-  const before = normalized.slice(0, index).trimEnd();
-  const after = normalized.slice(index + GREETING.length).trimStart();
-  return `${before}${before && after ? "\n\n" : ""}${after}`.trim();
+/**
+ * 도입을 비교·저장용으로 정규화한다(개행 통일 + 앞뒤 공백 제거).
+ *
+ * **이전 이름은 `stripCanonicalGreeting()`이었고 인사말 3줄을 잘라내는 일을 했다.**
+ * 인사말이 사라져(brand.ts) 잘라낼 대상이 없어졌지만 함수 자체는 남긴다 — 유사도 비교와
+ * 스냅샷 저장이 같은 정규화를 지나야 하고, 한쪽만 개행을 통일하면 같은 도입이 다르게
+ * 비교된다. 이름만 하는 일에 맞게 바꿨다.
+ */
+export function normalizeIntroForCompare(intro: string): string {
+  return intro.replace(/\r\n?/g, "\n").trim();
 }
 
 function normalizedText(value: string): string {
@@ -545,11 +555,11 @@ export function scoreIntroCandidates(
     const assembled = assembleCanonicalIntro(candidate.hook, candidate.lead);
     const entityPresent = containsEntity(candidate.hook, context);
     const coverage = keywordCoverage(candidate.hook, context.primaryQuery);
-    const leadLines = candidate.lead.split("\n").filter((line) => line.trim()).length;
+    const leadSentences = countSentences(candidate.lead);
     const signalCount = narrativeSignals(context).filter((signal) => containsAny(`${candidate.hook}\n${candidate.lead}`, [signal])).length;
     const similarity = maxSimilarity(
-      stripCanonicalGreeting(assembled),
-      context.recentSnapshots.map((item) => stripCanonicalGreeting(item.intro))
+      normalizeIntroForCompare(assembled),
+      context.recentSnapshots.map((item) => normalizeIntroForCompare(item.intro))
     );
     const preview = normalizedText(candidate.hook).split(/\s+/).slice(0, 3).join(" ");
     let score = 27;
@@ -560,7 +570,7 @@ export function scoreIntroCandidates(
       reasons.push(`hook keyword +${keywordScore}`);
     }
     score += addReason(reasons, candidate.archetype === context.assignedIntroArchetype, 10, "assigned archetype");
-    score += addReason(reasons, leadLines >= LEAD_LINE_MIN && leadLines <= LEAD_LINE_MAX, 10, "lead lines");
+    score += addReason(reasons, leadSentences >= LEAD_SENTENCE_MIN && leadSentences <= LEAD_SENTENCE_MAX, 10, "lead sentences");
     if (signalCount) {
       const signalScore = Math.min(10, signalCount * 3);
       score += signalScore;
@@ -571,8 +581,11 @@ export function scoreIntroCandidates(
     if (similarity >= 0.72) { score -= 25; reasons.push("recent similarity -25"); }
     else if (similarity >= 0.5) { score -= 13; reasons.push("recent similarity -13"); }
     if (!entityPresent || coverage === 0) rejectionReasons.push("hook must contain the entity or keyword tokens");
-    if (leadLines < LEAD_LINE_MIN || leadLines > LEAD_LINE_MAX) {
-      rejectionReasons.push(`lead must have ${LEAD_LINE_MIN}~${LEAD_LINE_MAX} nonempty lines`);
+    // lead는 **한 문단**이라 줄바꿈이 있으면 계약 위반이다(§3). `normalizeLeadParagraph()`가
+    // 파서 경로에서 이미 합치지만, `rawIntro()`로 직접 만든 후보는 그 경로를 안 지난다.
+    if (candidate.lead.includes("\n")) rejectionReasons.push("lead must be a single paragraph without line breaks");
+    if (leadSentences < LEAD_SENTENCE_MIN || leadSentences > LEAD_SENTENCE_MAX) {
+      rejectionReasons.push(`lead must have ${LEAD_SENTENCE_MIN}~${LEAD_SENTENCE_MAX} sentences`);
     }
     if (INTRO_FORBIDDEN.test(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("intro contains greeting, H2, fence, or image syntax");
     if (isOverclaim(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("overclaim");
@@ -674,7 +687,10 @@ export function buildFallbackStudioCandidates(context: ContentStudioContext): {
   // 고정 조사를 붙이면 `기준 시점를`·`발표 주체과`가 그대로 초안에 들어간다.
   //
   // 어미가 전부 `~다.`인 것도 의도다. 벤치마크에서 서술형(`~다.`) 11편의 공감 중앙값이
-  // 4,203, 번호형 9편이 3,176이었다(§3-5). 경어체는 인사말과 면책에만 쓴다(§4-5).
+  // 4,203, 번호형 9편이 3,176이었다(§3-5). 경어체는 면책 문단에만 쓴다(§4-5).
+  //
+  // 각 묶음은 **한 문단으로 이어 붙여** lead가 된다(아래 `join(" ")`). 4문장이므로
+  // `LEAD_SENTENCE_MAX`를 딱 채운다 — 문장을 더 넣으면 폴백이 자기 채점에서 탈락한다.
   const leadEnds = [
     [`${withJosa(axisOne, "은")} 자료마다 기준이 다르다.`, `${withJosa(axisTwo, "을")} 함께 봐야 같은 숫자가 같은 뜻이 된다.`, "확정된 부분과 아직 정해지지 않은 부분을 갈라 볼 필요가 있다.", `${signal} 범위까지만 짚고 나머지는 조건을 붙여 둔다.`],
     [`먼저 ${withJosa(axisOne, "을")} 확정한다.`, `${withJosa(axisTwo, "이")} 달라지면 결론도 함께 달라진다.`, "널리 인용되는 설명과 원자료가 어긋나는 지점이 있다.", `${signal} 내용과 추정을 섞지 않고 나눠 적는다.`],
@@ -709,7 +725,7 @@ export function buildFallbackStudioCandidates(context: ContentStudioContext): {
   ];
   return {
     titles: titleTexts.map((text, index) => rawTitle(`fallback-title-${index + 1}`, text, titleArchetype)),
-    intros: hooks.map((hook, index) => rawIntro(`fallback-intro-${index + 1}`, hook, leadEnds[index].join("\n"), introArchetype)),
+    intros: hooks.map((hook, index) => rawIntro(`fallback-intro-${index + 1}`, hook, leadEnds[index].join(" "), introArchetype)),
   };
 }
 
@@ -796,25 +812,28 @@ export function replaceBodyIntro(bodyMd: string, assembledIntro: string): string
 /**
  * 교체한 도입과 **같은 문장**으로 시작하는 본문 앞부분을 걷어낸다.
  *
- * 왜 필요한가: 조립된 도입의 lead는 여러 문장이 **한 덩이**다(`hook\n\nlead1\nlead2\nlead3`).
- * 그런데 본문 작가는 "한 문단 = 한 문장" 계약(§3)을 지켜 같은 문장들을 **문단마다 하나씩**
- * 쓴다. 그래서 작가의 도입은 `인사말 · hook · lead1 · lead2 · lead3`처럼 3덩이를 넘고,
- * `INTRO_BLOCK_COUNT = 3`으로 3덩이만 자르면 lead2·lead3이 본문 첫 문단으로 살아남는다.
- * 실측 초안에서 lead의 2~4번째 문장이 그대로 세 번 더 반복돼 발행 직전까지 갔다.
+ * 왜 필요한가: 작가가 도입을 몇 덩이로 쪼갤지는 초안마다 다르다. `INTRO_BLOCK_COUNT = 2`로
+ * 앞 두 덩이만 자르면, 작가가 도입을 세 덩이로 쓴 초안에서 세 번째 덩이가 본문 첫 문단으로
+ * 살아남아 같은 문장이 두 번 나온다(실측: 문장마다 줄을 바꾸던 시절 lead의 2~4번째 문장이
+ * 그대로 세 번 더 반복돼 발행 직전까지 갔다).
  *
- * `INTRO_BLOCK_COUNT`를 늘려 해결할 수는 없다 — lead 줄 수가 3~5로 가변이고, 작가가 lead를
- * 한 덩이로 쓸 때도 있어서 고정 수를 키우면 반대로 **본문 첫 문단을 잘라먹는다.**
- * 그래서 개수가 아니라 **내용 일치**로 자른다.
+ * `INTRO_BLOCK_COUNT`를 늘려 해결할 수는 없다 — 고정 수를 키우면 반대로 도입을 짧게 쓴
+ * 초안에서 **본문 첫 문단을 잘라먹는다.** 그래서 개수가 아니라 **내용 일치**로 자른다.
  *
  * 앞에서 연속으로 일치하는 동안만 지운다. 중간에 다른 문장이 나오면 멈춘다 — 본문 뒤쪽에서
  * 같은 표현이 다시 나오는 것은 정상적인 재언급이고, 그걸 지우면 문맥이 끊긴다.
+ *
+ * **줄이 아니라 문장 단위로 모은다.** lead가 한 문단(한 줄)이 된 뒤로 줄 단위 비교로는
+ * 작가가 그 문단을 문장별로 쪼갠 경우를 못 잡는다 — 줄 하나(4문장)와 줄 하나(1문장)는
+ * 다른 문자열이다. 문장으로 쪼개 두면 두 형태 모두 걸린다.
  */
 function dropRepeatedIntroLines(rest: readonly string[], intro: string): string[] {
   const introSentences = new Set(
     intro
       .split("\n")
-      .map((line) => normalizedText(line))
-      .filter((line) => line.length > 0)
+      .flatMap((line) => line.split(/(?<=[.!?。])\s*/))
+      .map((sentence) => normalizedText(sentence))
+      .filter((sentence) => sentence.length > 0)
   );
   if (introSentences.size === 0) return [...rest];
   let index = 0;

@@ -153,20 +153,16 @@ import {
   scoreIntroCandidates,
   scoreTitleCandidates,
   selectContentStudio,
-  stripCanonicalGreeting,
+  normalizeIntroForCompare,
   textSimilarity,
   type ContentStudioContext,
 } from "../src/lib/content-studio";
-// 도메인 어휘는 test-fixtures.ts가 유일한 출처다. 인사말은 거기서 brand.ts를 재수출한다 —
-// 테스트가 문구를 다시 적으면 드리프트 감시를 잃는다.
+// 도메인 어휘는 test-fixtures.ts가 유일한 출처다. 브랜드 문구는 거기서 brand.ts를 재수출한다 —
+// 테스트가 문구를 다시 적으면 드리프트 감시를 잃는다. `GREETING*`은 인사말을 없애면서
+// 함께 사라졌다(testNoGreeting 참고).
 import {
   BLOG_NAME,
   CAPPED_CATEGORY,
-  GREETING,
-  GREETING_FIRST_LINE,
-  GREETING_LAST_LINE,
-  GREETING_LINES,
-  GREETING_MIDDLE_LINE,
   PERSONA,
   SAMPLE_ARCHETYPES,
   SAMPLE_BODY_MD,
@@ -364,7 +360,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
   { name: "section-structure: STAGE_FOCUS covers every structure stage exactly", fn: testPhaseHeadingCoverage },
   { name: "josa: picks particles for every narrative axis and fallback title/intro", fn: testJosaSelection },
-  { name: "brand: keeps the greeting identical across prompt, studio, quality, and publisher", fn: testGreetingSingleSource },
+  { name: "brand: forbids greetings in the prompt, studio candidates, quality gate, and publisher", fn: testNoGreeting },
   { name: "categories: resolves all 12 options against a naver category map", fn: testNaverCategoryResolution },
   { name: "neighbors: forbids hardcoded operational numbers in runners and routes", fn: testNeighborNumbersComeFromSettings },
   { name: "titles: length bands agree between studio and quality scorers", fn: testTitleLengthBandsAgree },
@@ -1064,7 +1060,7 @@ function testMarkdownNormalize() {
     "> 파킹통장은 수시입출금이 되는 예금입니다.",
     "> 금리와 한도를 정리했습니다.",
     "",
-    ...GREETING_LINES,
+    "2026년 8월 기준 파킹통장 금리가 상품별로 갈라졌다.",
     "",
     "## 파킹통장 금리",
     "한도 안에서는 연 3% 수준이 흔했습니다.",
@@ -1076,7 +1072,8 @@ function testMarkdownNormalize() {
     "**첫째, 비상금 보관에 맞습니다. **",
   ].join("\n");
   const normalized = normalizeGeneratedMarkdown(md);
-  assert.ok(normalized.startsWith(GREETING_FIRST_LINE));
+  // 맨 앞의 `>` 인용이 걷히고 **첫 본문 문장이 글의 시작**이 된다(인사말이 없다).
+  assert.ok(normalized.startsWith("2026년 8월 기준"));
   assert.doesNotMatch(normalized, /^>/m);
   assert.doesNotMatch(normalized, /:::quote/);
   assert.match(normalized, /\*\*첫째, 비상금 보관에 맞습니다\.\*\*/);
@@ -1109,7 +1106,7 @@ function testReplacementCharDetection() {
   assert.deepEqual(findReplacementChars("금리　환율 · 전망 2~3년"), []);
 
   // 정규화는 이 문자를 통과시킨다(지우지 않는다).
-  const normalized = normalizeGeneratedMarkdown([...GREETING_LINES, "", "곧바� 튀는 경로다."].join("\n"));
+  const normalized = normalizeGeneratedMarkdown("도입 문장이다.\n\n곧바� 튀는 경로다.");
   assert.equal(findReplacementChars(normalized).length, 1, "정규화가 깨진 문자를 조용히 지웠다");
 }
 
@@ -1186,7 +1183,7 @@ async function testBodyBlocks() {
   }
 
   try {
-    const md = [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
+    const md = SAMPLE_BODY_MD;
     // 실제 조각 목록에서 payload를 만든다 — 손으로 적으면 슬롯 계산이 바뀔 때 픽스처가
     // 먼저 어긋나 "이미지가 없다"는 예외로 죽고, 배치 규칙을 검사하지 못한다.
     const slots = imageSlotsForBody(md);
@@ -1205,16 +1202,18 @@ async function testBodyBlocks() {
 
     const blocks = buildBodyBlocks(md, JSON.stringify(payload));
     assert.ok(blocks);
-    // 도입 2블록(인사말 / 나머지) + 본문 3블록 + 맺음 1블록(한줄 코멘트~면책 한 덩이).
+    // 도입 2블록(첫 문단 / 나머지) + 본문 3블록 + 맺음 1블록(한줄 코멘트~면책 한 덩이).
     assert.equal(blocks.length, 6);
 
-    // 인사말 뒤 → 대표 이미지. 이 자리가 대표 이미지를 첫 화면에 올린다.
+    // **첫 문단 뒤** → 대표 이미지. 인사말이 없어진 뒤 기준점이 여기로 옮겨졌다
+    // (naver-worker.splitIntroAfterFirstBlock). 독자가 무슨 글인지 알고 나서 이미지를 본다.
     assert.deepEqual(blocks[0].after?.map((x) => x.type), ["image"]);
-    assert.match(blocks[0].html, /안녕하세요/);
-    // 인사말은 작성자가 의도한 3줄 그대로 나가야 한다. splitForNaver가 어절 단위로
-    // 재배치하면 블로그 이름이 줄 중간에서 잘린다(이름이 두 어절 이상이면 발생).
-    assert.ok(blocks[0].html.includes(GREETING_LAST_LINE));
-    assert.ok(blocks[0].html.includes(GREETING_LINES.join("<br>")));
+    assert.match(blocks[0].html, /2026년 8월 기준 파킹통장 금리/);
+    // 첫 블록은 **문단 하나**다. 두 번째 문단까지 들어오면 대표 이미지가 아래로 밀린다.
+    assert.doesNotMatch(blocks[0].html, /광고에 걸린 숫자/);
+    // 한 문단은 **줄바꿈 없이 한 `<p>`**로 나간다. 예전에는 문장마다 `<br>`로 끊어
+    // 문장이 하나씩 떨어진 메모 목록으로 발행됐다(markdown.ts 위쪽 주석).
+    assert.doesNotMatch(blocks[0].html, /<br>/);
     assert.equal(blocks[1].after, undefined, "도입 나머지 뒤에는 삽입물이 없다");
 
     // 본문 조각 3개는 각각 자기 이미지를 뒤에 단다(텍스트↔이미지 교대).
@@ -1537,7 +1536,7 @@ async function testReviewCompletionGate() {
     // 소제목을 쓰지 않는 새 골격에서도 이 게이트가 작동해야 한다 — 짧은 본문에 대표 이미지만
     // 붙여 두고 나중에 본문을 2,700자로 채우면 본문 이미지가 3장 비게 된다.
     conn.prepare("UPDATE drafts SET body_md = ?, quality_report = ? WHERE id = ?").run(
-      [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n"),
+      SAMPLE_BODY_MD,
       JSON.stringify({ overallScore: 75, safetyScore: 90, checks: [{ status: "good" }] }),
       draftId
     );
@@ -2416,7 +2415,7 @@ function testCategoryDefinitionsConsistent() {
 }
 
 function testContentQuality() {
-  const body = [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
+  const body = SAMPLE_BODY_MD;
 
   const candidates = buildTitleCandidates({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: body });
   assert.ok(candidates.length >= 3);
@@ -2435,7 +2434,7 @@ function testContentQuality() {
   const sourceless = analyzeDraftQuality({
     title: SAMPLE_TITLE,
     keyword: SAMPLE_KEYWORD,
-    bodyMd: [...GREETING_LINES, "", SOURCELESS_BODY_MD].join("\n"),
+    bodyMd: SOURCELESS_BODY_MD,
   });
   assert.ok(
     sourceless.safetyScore < 100,
@@ -2473,7 +2472,7 @@ function testContentQuality() {
  * 테스트로는 안 보인다). 픽스처 파일이 도메인 어휘의 단일 출처라는 원칙과 같은 이유다.
  */
 function blueprintQualityBody(): string {
-  return [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
+  return SAMPLE_BODY_MD;
 }
 
 function testBlueprintContentQuality() {
@@ -2577,13 +2576,16 @@ function testBlueprintContentQuality() {
   const noDisclaimer = analyzeDraftQuality({
     title: SAMPLE_TITLE,
     keyword: SAMPLE_KEYWORD,
+    // **문장 단위 리터럴 치환이다.** 한 문단이 여러 문장을 한 줄에 담게 되면서
+    // `^…$` 앵커가 더는 문장에 맞지 않는다(문장이 줄을 혼자 쓰지 않는다). 앵커를 남겨두면
+    // 치환이 조용히 0건이 되어 면책 문구가 그대로 남고, 이 단정이 통과해 버린다.
     bodyMd: goodBody
-      .replace(/^본문의 수치는.*$/m, "여기까지가 정리다.")
-      .replace(/^개인 상황에 따라.*$/m, "이상이다.")
-      .replace(/^금리는 조회 시점마다 달라진다\.$/m, "금리는 상품마다 다르다.")
-      .replace(/^예금자보호 적용 여부는.*$/m, "예금자보호 적용 여부는 상품마다 갈린다.")
-      .replace(/^출금 제한 조항은 확인이 필요한 자리다\.$/m, "출금 제한 조항도 갈라진다.")
-      .replace(/^제도의 시행 시점도 확인할 항목이다\.$/m, "제도의 시행 시점도 갈린다."),
+      .replace("본문의 수치는 모두 글 작성 시점 기준이고 금리와 요건은 은행별·시점별로 변동될 수 있습니다.", "여기까지가 정리다.")
+      .replace("개인 상황에 따라 달라지는 부분은 해당 금융회사나 전문가에게 확인하시는 것이 좋습니다.", "이상이다.")
+      .replace("금리는 조회 시점마다 달라진다.", "금리는 상품마다 다르다.")
+      .replace("예금자보호 적용 여부는 예금보험공사 조회 화면에서 상품 단위로 확인된다.", "예금자보호 적용 여부는 상품마다 갈린다.")
+      .replace("출금 제한 조항은 확인이 필요한 자리다.", "출금 제한 조항도 갈라진다.")
+      .replace("제도의 시행 시점도 확인할 항목이다.", "제도의 시행 시점도 갈린다."),
     blueprint,
   });
   assert.equal(noDisclaimer.checks.find((check) => check.label === "면책 문구")?.status, "bad");
@@ -2753,7 +2755,7 @@ function testSceneRoleWiring() {
     });
 
     const resolve = loadSceneRoleResolver(conn, topicId);
-    const body = [...GREETING_LINES, "", SAMPLE_BODY_MD].join("\n");
+    const body = SAMPLE_BODY_MD;
     const slots = imageSlotsForBody(body);
     // 대표(-1) 1장 + 본문 여러 장. 슬롯이 대표뿐이면 아래 단정이 전부 공회전한다.
     assert.equal(slots[0].sectionIndex, -1);
@@ -3350,7 +3352,7 @@ function testTopicUniverseBlueprintContracts() {
     // 벤치마크 실측 중앙값 2,747자 → §4-2의 밴드. 밖으로 나가면 `본문 분량` 검사가 bad가
     // 되어, 골격을 정확히 따른 초안이 그 때문에 감점된다.
     //
-    // **밴드 끝(2,400·3,200)을 목표로 쓰지 않는다.** 목표를 문단 수로 환산(÷48)한 뒤 문단당
+    // **밴드 끝(2,400·3,200)을 목표로 쓰지 않는다.** 목표를 문단 수로 환산(÷125)한 뒤 문단당
     // 글자 수를 범위로 주면 모델은 그 범위 아래쪽에 붙어서 쓴다(실측: 55문단 · 2,198자).
     // 목표가 밴드 끝에 있으면 그 방향으로 오차 허용이 0이라 프롬프트를 어떻게 고쳐도
     // 산술적으로 밴드를 벗어난다. 안쪽으로 200자씩 물려 여유를 남긴다.
@@ -3515,10 +3517,10 @@ function testSectionStructureAssembler() {
       assert.ok(section.paragraphCount >= 1);
     }
 
-    // 문단 수는 목표 분량에서 파생된다(48자/문단). 합이 어긋나면 프롬프트가 요구하는 분량과
+    // 문단 수는 목표 분량에서 파생된다(125자/문단). 합이 어긋나면 프롬프트가 요구하는 분량과
     // 채점기의 `본문 분량` 밴드가 서로 다른 값을 보게 된다.
     const totalParagraphs = first.sections.reduce((sum, section) => sum + section.paragraphCount, 0);
-    assert.equal(totalParagraphs, Math.max(stages.length, Math.round(structure.targetChars / 48)));
+    assert.equal(totalParagraphs, Math.max(stages.length, Math.round(structure.targetChars / 125)));
 
     // 인용 예산은 **한 단계에 몰아준다.** 흩뿌리면 편당 인용구가 여러 개가 된다.
     assert.equal(first.sections.reduce((sum, section) => sum + section.quoteBudget, 0), structure.quoteBudget);
@@ -3541,28 +3543,28 @@ function testSectionStructureAssembler() {
     // 30자대로 짧게 써서 전체가 목표의 3분의 2로 내려앉는다(실측: 67문단 · 2,128자).
     // 채점기의 `본문 분량` 밴드(2,400~3,200)와 프롬프트가 서로 다른 값을 요구하지 않도록 고정한다.
     assert.ok(
-      prompt.includes(`공백 제외 약 ${(totalParagraphs * 48).toLocaleString()}자`),
+      prompt.includes(`공백 제외 약 ${(totalParagraphs * 125).toLocaleString()}자`),
       `프롬프트에 전체 목표 글자 수가 없다:\n${prompt}`
     );
     for (const section of first.sections) {
       assert.ok(
-        prompt.includes(`공백 제외 약 ${(section.paragraphCount * 48).toLocaleString()}자`),
+        prompt.includes(`공백 제외 약 ${(section.paragraphCount * 125).toLocaleString()}자`),
         `"${section.stage}" 단계에 목표 글자 수가 없다`
       );
     }
-    // 문단당 하한이 **환산 계수(48)보다 낮으면 안 된다.** 낮으면 "문단 수도 지키고 하한도
+    // 문단당 하한이 **환산 계수(125)보다 낮으면 안 된다.** 낮으면 "문단 수도 지키고 하한도
     // 지킨" 글이 목표 미달로 끝나고, 모델은 실제로 하한에 붙어서 쓴다.
-    const band = prompt.match(/문단당 (\d+)~(\d+)자를 지킵니다/);
+    const band = prompt.match(/문단당 (\d+)~(\d+)자\(문장 2~4개\)를 지킵니다/);
     assert.ok(band, `프롬프트에 문단당 글자 수 밴드가 없다:\n${prompt}`);
     const [, bandMin, bandMax] = band;
     assert.ok(
-      Number(bandMin) > 48,
-      `문단당 하한(${bandMin})이 환산 계수 48 이하다 — 하한을 지켜도 목표 분량에 못 미친다`
+      Number(bandMin) > 125,
+      `문단당 하한(${bandMin})이 환산 계수 125 이하다 — 하한을 지켜도 목표 분량에 못 미친다`
     );
     assert.ok(Number(bandMax) > Number(bandMin));
     // 밴드 하한만 주면 전부 하한으로 맞춘다. 총량을 따로 못 박아야 한다.
     assert.ok(
-      prompt.includes(`전체 합이 공백 제외 ${(totalParagraphs * 48).toLocaleString()}자를 넘도록`),
+      prompt.includes(`전체 합이 공백 제외 ${(totalParagraphs * 125).toLocaleString()}자를 넘도록`),
       `프롬프트에 총량 하한 지시가 없다:\n${prompt}`
     );
     // 문단 수 × 하한이 채점기 밴드의 하한(2,400)을 실제로 넘는지 — 산술로 확인한다.
@@ -3939,10 +3941,15 @@ function testDraftSystemPromptContract() {
   assert.match(DRAFT_SYSTEM_PROMPT, /견해는 마지막 "한줄 코멘트\."에서 유보 어법으로만 냅니다/);
 
   // 문체·분량·문단 계약. 세 값이 `content-quality.ts`의 밴드와 같아야 한다
-  // (2,400~3,200자 · 한 문단 한 문장 · 평어체).
+  // (2,400~3,200자 · 한 문단 2~4문장 · 평어체).
   assert.match(DRAFT_SYSTEM_PROMPT, /본문에 "~습니다\/~입니다"를 쓰지 않습니다/);
   assert.match(DRAFT_SYSTEM_PROMPT, /본문 \*\*2,400~3,200자\*\*/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*모든 문단은 한 문장입니다\.\*\*/);
+  // **문단 계약이 뒤집혔다(2026-08-13).** 이전 판은 `모든 문단은 한 문장입니다`를 단정했다 —
+  // 그 형태로 발행해 보니 문장이 하나씩 떨어진 메모 목록으로 읽혔다. 두 줄을 함께 단정한다:
+  // 문장 수 계약과 **줄바꿈 금지**가 갈라지면 모델은 2~4문장을 쓰면서 문장마다 줄을 바꾼다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*한 문단은 2~4문장입니다\.\*\*/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*문장마다 줄을 바꾸지 않습니다\.\*\*/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /문단 \*\*20~26개\*\*, 문단당 \*\*110~140자\*\*/);
 
   // **소제목 절제.** 기본이 0개이고 예외에서만 2개까지다. `content-quality.ts`의
   // `소제목 절제`(0 good / ≤2 warn / 그 이상 bad)와 같은 상한을 말해야 한다.
@@ -3985,9 +3992,17 @@ function testDraftSystemPromptContract() {
   // 건강 도메인의 안전 규칙이 남아 있으면 안 된다 — 금융 글에 의료 면책이 붙는다.
   assert.doesNotMatch(DRAFT_SYSTEM_PROMPT, /의료|질병|복용|영양제|효능/);
 
-  // 인사말은 `brand.ts`가 유일한 출처다. 프롬프트가 문구를 다시 적으면 드리프트가 생기고,
-  // `naver-worker.ts`의 `splitIntroAfterGreeting()`이 대표 이미지 위치를 못 찾는다.
-  assert.ok(DRAFT_SYSTEM_PROMPT.includes(GREETING), "인사말 3줄이 brand.ts와 다르다");
+  // **인사말을 쓰지 않는다.** 상수를 지운 것만으로는 부족하다 — 프롬프트가 인사말을 시키면
+  // 그 한 줄이 모든 글의 첫 문장이 된다(벤치마크 20편 중 인사말로 시작한 글은 0편, §3-4).
+  //
+  // 문구 자체를 금지하지는 않는다. **금지 예시로 적혀 있어야** 모델이 무엇을 쓰지 말아야
+  // 하는지 안다(실측: 규칙만 두고 예시를 빼면 `안녕하세요, 오늘은`이 다시 나왔다).
+  // 대신 문구가 나오는 모든 줄이 ❌ 줄인지를 본다 — 예시 아닌 자리에 있으면 지시가 된다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*4-1\. 인사말을 쓰지 않습니다\*\*/);
+  for (const line of DRAFT_SYSTEM_PROMPT.split("\n")) {
+    if (!/안녕하[세십]/.test(line)) continue;
+    assert.ok(line.includes("❌"), `프롬프트가 인사말을 금지 예시 밖에서 언급한다: ${line.trim()}`);
+  }
   assert.ok(DRAFT_SYSTEM_PROMPT.includes(BLOG_NAME));
 }
 
@@ -4006,9 +4021,7 @@ function testExperienceCompositionInspection() {
   const narrativeProfile = NARRATIVE_PROFILES.제도비교;
   // 3인칭 해설 + 근거 축 3개 이상 + 표지 2개 이상 → good.
   // `제도 이름`·`시행 시점`·`적용 대상`이 실제 낱말로 들어 있고 표지 `대상`·`요건`·`차이`도 있다.
-  const good = inspectNarrativeComposition(`${GREETING}
-
-파킹통장과 정기예금은 제도 이름부터 다르다.
+  const good = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
 
 시행 시점이 서로 달라 적용되는 규정도 갈린다.
 
@@ -4030,9 +4043,7 @@ function testExperienceCompositionInspection() {
 
   // 같은 골격에 1인칭 한 문장만 섞는다 → **그 하나로 bad.** 근거 축·표지는 그대로 통과하므로
   // 이 픽스처가 bad가 되는 이유는 1인칭뿐이다.
-  const firstPerson = inspectNarrativeComposition(`${GREETING}
-
-파킹통장과 정기예금은 제도 이름부터 다르다.
+  const firstPerson = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
 
 저는 지난달에 직접 가입해봤습니다.
 
@@ -4049,9 +4060,7 @@ function testExperienceCompositionInspection() {
 
   // 없는 이미지를 말로 가리키는 표현. AI 이미지에는 읽을 수 있는 숫자가 없으므로 §4-4가
   // 금지한다. 1인칭은 0이어야 이 가드만 태운다.
-  const imagePointing = inspectNarrativeComposition(`${GREETING}
-
-파킹통장과 정기예금은 제도 이름부터 다르다.
+  const imagePointing = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
 
 아래 표에서 적용 대상과 우대 요건의 차이를 확인할 수 있다.
 
@@ -4063,9 +4072,7 @@ function testExperienceCompositionInspection() {
   assert.ok(imagePointing.metrics.imagePointingSentences > 0);
 
   // `한줄 코멘트.`가 없으면 견해를 놓을 자리가 사라진다(§4-4: 판단은 그 한 문장에만).
-  const noComment = inspectNarrativeComposition(`${GREETING}
-
-파킹통장과 정기예금은 제도 이름부터 다르다.
+  const noComment = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
 
 시행 시점이 서로 달라 적용되는 규정도 갈린다.
 
@@ -4074,9 +4081,7 @@ function testExperienceCompositionInspection() {
   assert.equal(noComment.metrics.hasComment, false);
 
   // 근거 축도 표지도 못 채우면 warn이다 — 각도를 이행하지 않았을 뿐 폐기 사유는 아니다.
-  const warn = inspectNarrativeComposition(`${GREETING}
-
-무언가가 달라졌다는 이야기가 돌고 있다.
+  const warn = inspectNarrativeComposition(`무언가가 달라졌다는 이야기가 돌고 있다.
 
 정확히 무엇이 달라졌는지는 아직 정리되지 않았다.
 
@@ -4736,12 +4741,17 @@ const CONTENT_STUDIO_INTRO_OPENERS = [
 // 도입 lead 픽스처. `제도비교` 각도의 근거 축(`제도 이름`·`시행 시점`·`적용 대상`·
 // `한도·요건`)과 표지(`대상`·`요건`·`차이`)를 의도적으로 담는다 — `narrative signal` 가점이
 // 실제로 붙는 후보여야 `testContentStudioSelection`의 55점 문턱을 넘는다.
+//
+// **줄바꿈 없는 한 줄이다(2026-08-13).** 이전 판은 문장마다 줄을 바꿔 4줄이었는데,
+// lead는 이제 **문단 하나**이고 그 안에 `LEAD_SENTENCE_MIN~MAX`(2~4)문장이 들어간다
+// (`content-studio.ts`의 상수 주석 참고). `\n`으로 이으면 `scoreIntroCandidates()`가
+// `lead must be a single paragraph`로 이 픽스처를 전부 탈락시킨다.
 const CONTENT_STUDIO_LEAD = [
   "제도 이름과 시행 시점을 먼저 확정한다.",
   "적용 대상과 한도 요건을 같은 기준으로 대조한다.",
   "한쪽에만 있는 조항이 차이를 만든다.",
   "확정된 범위까지만 짚고 나머지는 조건을 붙여 둔다.",
-].join("\n");
+].join(" ");
 
 function contentStudioXml(titleCount = 8, introCount = 3): string {
   const titles = Array.from({ length: titleCount }, (_, index) =>
@@ -4790,32 +4800,26 @@ function testContentStudioParser() {
 function testContentStudioIntroReplacement() {
   const hook = "같은 날짜 기준으로 파킹통장 금리 조건이 갈린다.";
   const intro = assembleCanonicalIntro(hook, CONTENT_STUDIO_LEAD);
-  // **인사말이 글 맨 앞이다.** 이전 조립기는 hook을 인사말 앞에 놓았고, 그건
-  // DRAFT_SYSTEM_PROMPT §4-1("인사말 앞에 아무것도 붙이지 않습니다")과 정면으로 어긋났다.
+  // **hook이 글 맨 앞이다.** 인사말 덩이가 사라져(brand.ts) 도입은 hook · lead 두 덩이다.
   // 발행문에서만 보이는 어긋남이라 이 단정이 유일한 감시 장치다.
-  assert.equal(intro, `${GREETING}\n\n${hook}\n\n${CONTENT_STUDIO_LEAD}`);
-  assert.equal(intro.match(/안녕하세요\./g)?.length, 1);
+  assert.equal(intro, `${hook}\n\n${CONTENT_STUDIO_LEAD}`);
+  // lead는 **한 문단**이다. 문장마다 줄을 바꾸면 발행문이 메모 목록으로 읽힌다.
+  assert.doesNotMatch(CONTENT_STUDIO_LEAD, /\n/);
 
-  // 도입 경계는 소제목이 아니라 **빈 줄로 갈린 문단 덩이 3개**다(새 골격에 소제목이 없어서
-  // H2 기준으로는 모든 초안에서 경계를 못 찾았다). 인사말이 없으면 앞에서 세 덩이를 본다.
-  const body = "기존 인트로\r\n\r\n기존 후킹 문장\r\n\r\n기존 도입 문단\r\n\r\n남는 본문 첫 문단\r\n\r\n남는 본문 둘째 문단";
+  // 도입 경계는 소제목이 아니라 **빈 줄로 갈린 앞 두 덩이**다(새 골격에 소제목이 없어서
+  // H2 기준으로는 모든 초안에서 경계를 못 찾았다).
+  const body = "기존 후킹 문장\r\n\r\n기존 도입 문단\r\n\r\n남는 본문 첫 문단\r\n\r\n남는 본문 둘째 문단";
   const replaced = replaceBodyIntro(body, intro);
   assert.equal(replaced, `${intro}\n\n남는 본문 첫 문단\n\n남는 본문 둘째 문단`);
-  assert.equal(replaced.match(/안녕하세요\./g)?.length, 1);
 
-  // 인사말이 있으면 그 덩이가 기점이다. 인사말을 두 번 쌓지 않는지 함께 본다.
-  const withGreeting = `${GREETING}\n\n예전 후킹\n\n예전 도입\n\n남는 본문`;
-  assert.equal(replaceBodyIntro(withGreeting, intro), `${intro}\n\n남는 본문`);
-  assert.equal(replaceBodyIntro(withGreeting, intro).match(/안녕하세요\./g)?.length, 1);
-
-  // 모델이 인사말 앞에 뭔가를 붙인 경우 — 앞머리까지 도입으로 흡수되고 인사말 기점으로 센다.
-  const shifted = `엉뚱한 앞머리\n\n${GREETING}\n\n예전 후킹\n\n예전 도입\n\n남는 본문`;
-  assert.equal(replaceBodyIntro(shifted, intro), `${intro}\n\n남는 본문`);
+  // 작가가 도입을 두 덩이로 쓴 정상 경로.
+  const twoBlocks = `예전 후킹\n\n예전 도입\n\n남는 본문`;
+  assert.equal(replaceBodyIntro(twoBlocks, intro), `${intro}\n\n남는 본문`);
 
   // fence는 빈 줄이 없으므로 **한 덩이**로 센다. 안쪽 `##`을 소제목으로 오인하지 않는다.
-  const codeFence = "기존 도입\n\n```md\n## 코드 안 가짜 소제목\n```\n\n예전 도입 문단\n\n남는 본문";
+  const codeFence = "기존 도입\n\n```md\n## 코드 안 가짜 소제목\n```\n\n남는 본문";
   assert.equal(replaceBodyIntro(codeFence, intro), `${intro}\n\n남는 본문`);
-  const longFence = "기존 도입\n\n````md\n```\n## 네 개 fence 안 가짜 소제목\n```\n````\n\n예전 도입 문단\n\n남는 본문";
+  const longFence = "기존 도입\n\n````md\n```\n## 네 개 fence 안 가짜 소제목\n```\n````\n\n남는 본문";
   assert.equal(replaceBodyIntro(longFence, intro), `${intro}\n\n남는 본문`);
 
   // **던지지 않는다.** 이전 구현은 H2를 못 찾으면 던졌고, 소제목 없는 새 골격에서는 그게
@@ -4823,16 +4827,16 @@ function testContentStudioIntroReplacement() {
   assert.equal(replaceBodyIntro("한 덩이뿐인 본문", intro), intro);
   assert.equal(replaceBodyIntro("", intro), intro);
 
-  // ⚠️ **lead 문장이 본문에 다시 남지 않는지.** 조립된 도입의 lead는 여러 문장이 한 덩이인데,
-  // 본문 작가는 "한 문단 = 한 문장" 계약을 지켜 같은 문장을 문단마다 하나씩 쓴다. 그래서
-  // 작가의 도입은 3덩이를 넘고, 덩이 개수로만 자르면 lead 2~4번째 문장이 본문 첫 문단으로
-  // 살아남는다. 실측 초안에서 세 문장이 그대로 반복된 채 발행 직전까지 갔다.
-  const leadLines = CONTENT_STUDIO_LEAD.split("\n").filter((line) => line.trim());
-  assert.ok(leadLines.length >= 3, "픽스처 lead가 여러 줄이어야 이 회귀를 재현한다");
-  const splitLead = [`${GREETING}`, hook, ...leadLines, "남는 본문 첫 문단"].join("\n\n");
+  // ⚠️ **lead 문장이 본문에 다시 남지 않는지.** 조립된 도입의 lead는 문단 하나에 2~4문장인데,
+  // 본문 작가가 그 문단을 문장별로 쪼개 쓰면 덩이가 두 개를 넘고, 덩이 개수로만 자르면
+  // lead 2~4번째 문장이 본문 첫 문단으로 살아남는다. 실측 초안에서 세 문장이 그대로 반복된
+  // 채 발행 직전까지 갔다. 그래서 `dropRepeatedIntroLines()`가 **문장 단위**로 비교한다.
+  const leadSentences = CONTENT_STUDIO_LEAD.split(/(?<=[.!?])\s*/).filter((s) => s.trim());
+  assert.ok(leadSentences.length >= 3, "픽스처 lead가 여러 문장이어야 이 회귀를 재현한다");
+  const splitLead = [hook, ...leadSentences, "남는 본문 첫 문단"].join("\n\n");
   const deduped = replaceBodyIntro(splitLead, intro);
   assert.equal(deduped, `${intro}\n\n남는 본문 첫 문단`);
-  for (const line of leadLines) {
+  for (const line of leadSentences) {
     assert.equal(
       deduped.split(line.trim()).length - 1,
       1,
@@ -4842,13 +4846,13 @@ function testContentStudioIntroReplacement() {
   // 작가가 lead를 **한 덩이로** 쓴 정상 경로도 그대로 통과해야 한다 — 내용 일치로 자르는
   // 방식이 개수 기준 경로를 깨뜨리지 않는지 확인한다.
   assert.equal(
-    replaceBodyIntro(`${GREETING}\n\n${hook}\n\n${CONTENT_STUDIO_LEAD}\n\n남는 본문 첫 문단`, intro),
+    replaceBodyIntro(`${hook}\n\n${CONTENT_STUDIO_LEAD}\n\n남는 본문 첫 문단`, intro),
     `${intro}\n\n남는 본문 첫 문단`
   );
   // 앞에서 **연속으로** 일치하는 동안만 지운다. 본문 뒤쪽의 재언급은 정상이라 살려야 한다.
-  const restated = `${GREETING}\n\n${hook}\n\n${leadLines[0]}\n\n다른 문단\n\n${leadLines[1]}`;
+  const restated = `${hook}\n\n${leadSentences[0]}\n\n다른 문단\n\n${leadSentences[1]}`;
   assert.ok(
-    replaceBodyIntro(restated, intro).includes(leadLines[1].trim()),
+    replaceBodyIntro(restated, intro).includes(leadSentences[1].trim()),
     "본문 중간의 재언급까지 지웠다 — 앞에서 연속 일치하는 부분만 잘라야 한다"
   );
 }
@@ -4945,7 +4949,8 @@ function testContentStudioFallback() {
   assert.ok(choices.intros.some((item) => item.id === choices.selectedIntroId));
   assert.equal(choices.selectedTitle, choices.titles.find((item) => item.id === choices.selectedTitleId)?.text);
   assert.equal(choices.selectedIntro, choices.intros.find((item) => item.id === choices.selectedIntroId)?.assembled);
-  assert.equal(choices.selectedIntro.match(/안녕하세요\./g)?.length, 1);
+  // 인사말이 부활하지 않았는지 — 폴백 도입은 hook · lead 두 덩이뿐이다.
+  assert.doesNotMatch(choices.selectedIntro, /안녕하[세십]/);
 
   // 1글자 실체. 금융 검색어에도 실제로 존재한다("금" 시세, "달러", "빚").
   const oneCharacter = createContentStudioSelection(null, contentStudioContext({
@@ -4991,17 +4996,19 @@ function testContentStudioFallbackDiagnostics() {
   assert.match(violated.fallbackReason!, /title 1개 최고 \d+점/);
   assert.match(violated.fallbackReason!, /intro 1개 최고 \d+점/);
   assert.match(violated.fallbackReason!, /entity is required/);
-  assert.match(violated.fallbackReason!, /lead must have 3~5 nonempty lines/);
+  assert.match(violated.fallbackReason!, /lead must have 2~4 sentences/);
   // 선택된 후보는 폴백 쪽이다 — 진단은 덮어쓰기 **전에** 떠 있어야 남는다.
   assert.ok(violated.selectedTitleId.startsWith("fallback-title-"));
   assert.ok(violated.selectedIntroId.startsWith("fallback-intro-"));
 
   // ② 위반 없이 점수만 미달 — 최근 스냅샷과 같은 제목·인트로를 넣어 유사도 감점을 태운다.
-  // 규칙은 하나도 어기지 않는다(실체 포함·길이 25~32자·lead 3줄·과장 없음). 감점만으로
+  // 규칙은 하나도 어기지 않는다(실체 포함·길이 25~32자·lead 한 문단 2~4문장·과장 없음). 감점만으로
   // 55점을 못 넘어야 두 경로가 구분된다.
   const title = "파킹통장 조항을 조금 길게 늘여 적어 둔 메모";
   const hook = "파킹통장 조항을 항목별로 늘여 둔 기록이다.";
-  const lead = "첫 줄에는 조항 번호만 적었다.\n둘째 줄에는 문장을 짧게 끊었다.\n셋째 줄에는 남은 항목을 표시했다.";
+  // lead는 **한 줄**이다. `\n`을 넣으면 `lead must be a single paragraph`가 붙어 이 픽스처가
+  // ①(규칙 위반) 경로로 새고, 두 경로를 구분하려는 이 테스트가 아무것도 재지 않는다.
+  const lead = "조항 번호만 항목별로 적었다. 문장을 짧게 끊어 늘여 뒀다. 남은 항목은 표시만 해 두었다.";
   const shortfall = createContentStudioSelection({
     titles: [{ id: "t1", text: title, archetype: "미완서술형" }],
     intros: [{ id: "i1", hook, lead, archetype: "질문던지기" }],
@@ -5037,22 +5044,20 @@ function testContentStudioGenericTitleRegression() {
 }
 
 function testContentStudioIntroExtraction() {
-  const greeting = GREETING;
-  // 도입 = **인사말 덩이부터 세 덩이**(인사말 · hook · lead). 소제목이 없는 골격이라
-  // H2로는 경계를 못 잡는다 — 빈 줄로 갈린 문단 덩이가 유일한 기준이다.
-  const body = `${greeting.replace(/\n/g, "\r\n")}\r\n\r\n후킹 문장\r\n\r\n도입 문단\r\n\r\n본문 첫 문단\r\n\r\n본문 둘째 문단`;
+  // 도입 = **글 앞에서 두 덩이**(hook · lead). 인사말 덩이가 사라져 기점이 글 맨 앞으로
+  // 옮겨졌다(content-studio.INTRO_BLOCK_COUNT = 2). 소제목이 없는 골격이라 H2로는 경계를
+  // 못 잡는다 — 빈 줄로 갈린 문단 덩이가 유일한 기준이다.
+  const body = "후킹 문장\r\n\r\n도입 문단\r\n\r\n본문 첫 문단\r\n\r\n본문 둘째 문단";
   const intro = extractBodyIntro(body);
-  assert.equal(intro, `${greeting}\n\n후킹 문장\n\n도입 문단`);
-  assert.equal(stripCanonicalGreeting(intro!), "후킹 문장\n\n도입 문단");
-  assert.equal(stripCanonicalGreeting(`${greeting}\n\n${greeting}`), greeting);
-
-  // 모델이 인사말 앞에 뭔가를 붙여도 **인사말이 기점**이다. 앞머리는 도입에 함께 실린다.
-  const shifted = `엉뚱한 앞머리\n\n${greeting}\n\n후킹 문장\n\n도입 문단\n\n본문`;
-  assert.equal(extractBodyIntro(shifted), `엉뚱한 앞머리\n\n${greeting}\n\n후킹 문장\n\n도입 문단`);
+  assert.equal(intro, "후킹 문장\n\n도입 문단");
+  // 비교·저장용 정규화는 개행만 통일한다(잘라내는 것이 없다). 한쪽만 통일하면 같은 도입이
+  // 다르게 비교된다.
+  assert.equal(normalizeIntroForCompare(intro!), "후킹 문장\n\n도입 문단");
+  assert.equal(normalizeIntroForCompare("후킹 문장\r\n\r\n도입 문단\n"), "후킹 문장\n\n도입 문단");
 
   // fence 안쪽에는 빈 줄이 없으니 **한 덩이**로 센다. `##`을 소제목으로 오인하지 않는다.
-  const fenced = `${greeting}\n\n후킹 문장\n\n\`\`\`md\n## fence 내부\n\`\`\`\n\n본문`;
-  assert.equal(extractBodyIntro(fenced), `${greeting}\n\n후킹 문장\n\n\`\`\`md\n## fence 내부\n\`\`\``);
+  const fenced = "후킹 문장\n\n```md\n## fence 내부\n```\n\n본문";
+  assert.equal(extractBodyIntro(fenced), "후킹 문장\n\n```md\n## fence 내부\n```");
 
   // **본문이 비었을 때만 null이다.** 이전 구현은 "fence 밖 H2가 없으면 null"이었고, 소제목을
   // 쓰지 않는 새 골격에서는 그게 곧 모든 행 폐기였다(topic-universe-store.ts의 flatMap).
@@ -5078,10 +5083,10 @@ function testRecentTitleIntroSnapshots() {
       );
       INSERT INTO topic_blueprints VALUES (1, '질문형', '사건제시');
       INSERT INTO drafts VALUES
-        (1, 1, '  오래된 제목  ', '${GREETING}\n\n오래된 hook\n\n오래된 lead\n\n본문 문단', '2026-07-10', '2026-07-10'),
-        (2, 2, ' 최신 제목 ', '${GREETING}\n\n최신 hook\n\n최신 lead\n\n본문 문단', '2026-07-11', '2026-07-11'),
+        (1, 1, '  오래된 제목  ', '오래된 hook\n\n오래된 lead\n\n본문 문단', '2026-07-10', '2026-07-10'),
+        (2, 2, ' 최신 제목 ', '최신 hook\n\n최신 lead\n\n본문 문단', '2026-07-11', '2026-07-11'),
         (3, 3, '본문이 빈 행', '   ', '2026-07-12', '2026-07-12'),
-        (4, 4, 'placeholder', '${GREETING}\n\n도입\n\n본문 문단', NULL, '2026-07-13');
+        (4, 4, 'placeholder', '도입\n\n본문 문단', NULL, '2026-07-13');
     `);
     const snapshots = loadRecentDraftTitleIntroSnapshots(conn);
     assert.deepEqual(snapshots.map((snapshot) => snapshot.title), ["최신 제목", "오래된 제목"]);
@@ -5129,9 +5134,14 @@ function testContentStudioGenerationPrompt() {
   assert.match(prompt, /3~5개/);
   assert.match(prompt, /<candidates version="1">/);
   assert.match(prompt, /<hook>한 줄 hook<\/hook><lead>첫 문장\./);
-  // 줄 수는 `LEAD_LINE_MIN`/`MAX`에서 보간된다. 이전에는 프롬프트가 "정확히 4~6개"라고
+  // 문장 수는 `LEAD_SENTENCE_MIN`/`MAX`에서 보간된다. 이전에는 프롬프트가 "정확히 4~6개"라고
   // 말하고 채점기는 4~7을 봐서, 프롬프트를 지킨 후보가 감점되는 자리가 있었다.
-  assert.match(prompt, /lead는 3~5개의 문장을 각각 별도의 줄로 씁니다/);
+  //
+  // **`각각 별도의 줄로`가 사라졌다(2026-08-13).** lead는 이제 한 문단이라 줄바꿈이 없다.
+  // 문장 수 지시만 남기고 줄바꿈 금지를 빼면 모델은 다시 문장마다 줄을 바꾼다 — 두 문장을
+  // 함께 단정한다.
+  assert.match(prompt, /lead는 \*\*한 문단\*\*입니다\. 2~4개의 문장을 \*\*줄바꿈 없이 한 줄로 이어\*\* 쓰세요/);
+  assert.match(prompt, /문장마다 줄을 바꾸면 후보가 탈락합니다/);
   // 1인칭 금지와 평어체 지시가 프롬프트에 실제로 실려 있어야 한다 — 이번 리셋의 핵심이고,
   // 빠지면 채점기만 막고 생성기는 계속 1인칭을 만들어 후보가 전부 탈락한다.
   assert.match(prompt, /1인칭 경험 서술을 쓰지 마세요/);
@@ -6038,70 +6048,68 @@ function testJosaSelection() {
 }
 
 /**
- * 인사말 단일 출처.
+ * 인사말 부재 — **이 테스트의 방향이 뒤집혔다(2026-08-13).**
  *
- * 복제 원본에서는 3줄이 4곳에 복붙돼 있었고 한 곳의 2행 앞에 공백이 하나 더 붙어 있었다
- * (비교가 trim() 기반이라 우연히 작동했다). 인사말은 `naver-worker`가 **대표 이미지 삽입
- * 위치**를 정하는 기준이므로 기능적으로 하중을 받는다 — 드리프트가 생기면 이미지가
- * 엉뚱한 곳에 들어간다.
+ * 이전 판은 인사말 3줄이 4곳에서 같은지를 단정했다(복제 원본에 복붙 4벌 + 한 곳의 2행에
+ * 여분 공백이 있었고, 비교가 trim() 기반이라 우연히 작동했다). 지금은 인사말 자체를 없앴다 —
+ * 벤치마크 20편 중 인사말로 시작한 글은 0편이고(docs/benchmark-finance-blog.md §3-4),
+ * 그 세 줄이 모든 글의 첫 화면을 차지했다.
+ *
+ * 그래서 이제 단정하는 것은 **아무도 인사말을 되살리지 않았는지**다. 상수를 지우는 것만으로는
+ * 부족하다 — 프롬프트에 문구가 남으면 모델이 그대로 쓰고, 그러면 조립기·품질검사·발행기가
+ * 전부 통과한 채로 인사말이 발행된다. 실측으로 확인했다: §4-1로 금지한 뒤에도
+ * `안녕하세요, 오늘은`으로 시작하는 후보가 나왔다.
  */
-async function testGreetingSingleSource() {
-  // 3줄 구성이 `brand.ts` 안에서 자기모순이 없다.
-  assert.deepEqual([...GREETING_LINES], [GREETING_FIRST_LINE, GREETING_MIDDLE_LINE, GREETING_LAST_LINE]);
-  assert.equal(GREETING, GREETING_LINES.join("\n"));
-  assert.ok(GREETING_LAST_LINE.includes(BLOG_NAME));
+async function testNoGreeting() {
   assert.equal(PERSONA, BLOG_NAME);
-  assert.ok(GREETING_LINES.every((line) => line === line.trim()), "인사말 줄에 여백이 붙어 있다");
 
-  // 소비처 1 — 초안 프롬프트가 문구를 다시 적지 않는다.
-  assert.ok(DRAFT_SYSTEM_PROMPT.includes(GREETING), "프롬프트의 인사말이 brand.ts와 다르다");
+  // 1 — 초안 프롬프트가 인사말을 **금지 예시로만** 언급한다(§4-1). 규칙만 두고 예시를 빼면
+  // 모델이 다시 쓰므로 문구 자체는 남기고, 그 문구가 ❌ 줄 밖으로 나가지 않는지 본다.
+  for (const line of DRAFT_SYSTEM_PROMPT.split("\n")) {
+    if (!/안녕하[세십]/.test(line)) continue;
+    assert.ok(line.includes("❌"), `프롬프트가 인사말을 금지 예시 밖에서 언급한다: ${line.trim()}`);
+  }
 
-  // 소비처 2 — 콘텐츠 스튜디오의 조립·제거가 왕복한다.
-  //
-  // **인사말이 맨 앞이다.** 이전 골격은 후킹 문장을 인사말 위에 올렸는데, 새 골격은
-  // 인사말 3줄로 시작한다(`DRAFT_SYSTEM_PROMPT` §4-1: "글 맨 앞입니다. 앞에 아무것도
-  // 붙이지 않습니다"). 순서가 기능에 하중을 준다 — `naver-worker`의
-  // `splitIntroAfterGreeting()`이 인사말 덩이 뒤를 대표 이미지 자리로 쓰므로, 앞에
-  // 한 줄이라도 끼면 이미지가 글 첫머리로 밀려 올라간다.
-  const assembled = assembleCanonicalIntro("훅 문장입니다.", "리드1\n리드2");
-  assert.equal(assembled, `${GREETING}\n\n훅 문장입니다.\n\n리드1\n리드2`);
-  assert.equal(stripCanonicalGreeting(assembled), "훅 문장입니다.\n\n리드1\n리드2");
+  // 2 — 도입 조립은 hook · lead **두 덩이**다. 이전에는 인사말이 맨 앞 세 번째 덩이였다.
+  // 순서가 기능에 하중을 준다 — `naver-worker`의 `splitIntroAfterFirstBlock()`이 **첫 문단**
+  // 뒤를 대표 이미지 자리로 쓰므로, 앞에 한 덩이라도 끼면 이미지가 밀린다.
+  const assembled = assembleCanonicalIntro("훅 문장입니다.", "리드 문장입니다. 둘째 문장입니다.");
+  assert.equal(assembled, "훅 문장입니다.\n\n리드 문장입니다. 둘째 문장입니다.");
+  assert.equal(normalizeIntroForCompare(assembled), assembled);
   assert.equal(extractBodyIntro(`${assembled}\n\n## 소제목\n본문입니다.`), assembled);
-  // 후보에 인사말이 들어오면 거부한다(조립 단계에서 붙이므로 중복이 된다).
-  const withGreeting = scoreIntroCandidates(
-    [{
-      id: "greeting",
-      hook: `${GREETING_FIRST_LINE} 파킹통장 후기를 남기려고 가입 시점을 기록했어요.`,
-      lead: "처음 기준을 기록했어요.\n가입 시점에 직접 비교했습니다.\n며칠 동안 이자 지급일을 살펴봤어요.\n우대 조건도 남겼습니다.",
-      archetype: "구체적장면",
-    }],
-    contentStudioContext()
-  );
-  assert.equal(withGreeting[0].rejected, true);
-  assert.ok(
-    withGreeting[0].rejectionReasons.includes("intro contains greeting, H2, fence, or image syntax"),
-    `인사말 거부 사유가 없다: ${withGreeting[0].rejectionReasons.join(", ")}`
-  );
 
-  // 소비처 3 — 품질검사가 세 줄을 전부 도입부에서 걷어낸다. 한 줄이라도 남으면
-  // "첫 5줄"에 인사말이 차지해 실제 도입부가 짧은 걸 못 잡는다.
-  //
-  // 픽스처에 소제목을 두지 않는다. 도입 경계가 H2에서 **빈 줄로 갈린 앞 네 덩이**로
-  // 바뀌었으므로(`content-quality.ts`의 `intro`) 소제목 뒤 문장까지 도입에 들어와
-  // 줄 수가 3이 되고, 인사말을 걷어내지 않아도 통과해 버린다 — 이 단정이 보려는 것을 가린다.
-  // 지금 픽스처는 인사말 3줄 + 내용 2줄이라, 걷어내지 않으면 5줄로 세어 good이 된다.
+  // 3 — 인사말류로 시작하는 후보는 거부한다. 상수가 없어졌으므로 문구 대조가 아니라
+  // **인사말류 전반**(`INTRO_FORBIDDEN`)을 본다.
+  for (const hook of [
+    "안녕하세요, 오늘은 파킹통장 금리를 살펴본다.",
+    "반갑습니다. 파킹통장 금리를 살펴본다.",
+    "찾아주셔서 감사합니다. 파킹통장 금리를 살펴본다.",
+  ]) {
+    const scored = scoreIntroCandidates(
+      [{ id: "greeting", hook, lead: "기준일이 상품마다 다르다. 한도 구간도 갈라진다.", archetype: "사건제시" }],
+      contentStudioContext()
+    );
+    assert.equal(scored[0].rejected, true, `인사말 후보가 통과했다: ${hook}`);
+    assert.ok(
+      scored[0].rejectionReasons.includes("intro contains greeting, H2, fence, or image syntax"),
+      `인사말 거부 사유가 없다: ${scored[0].rejectionReasons.join(", ")}`
+    );
+  }
+
+  // 4 — 품질검사의 `첫 5줄 후킹`은 인사말 필터 없이도 짧은 도입을 잡는다. 필터가 있던 시절엔
+  // 인사말 3줄이 줄 수를 채워, 걷어내지 못하면 짧은 도입이 good으로 통과했다.
   const shortIntro = analyzeDraftQuality({
     title: SAMPLE_TITLE,
     keyword: SAMPLE_KEYWORD,
-    bodyMd: [...GREETING_LINES, "", "파킹통장 금리를 확인했습니다.", "조건을 비교했습니다."].join("\n"),
+    bodyMd: "파킹통장 금리를 확인했습니다.\n조건을 비교했습니다.",
   });
   assert.equal(shortIntro.checks.find((c) => c.label === "첫 5줄 후킹")?.status, "warn");
   assert.equal(shortIntro.checks.find((c) => c.label === "첫 5줄 후킹")?.message, "도입부가 짧음");
 
-  // 소비처 4 — 발행기가 인사말 뒤에서 본문을 잘라 대표 이미지를 끼운다.
-  // `splitIntroAfterGreeting()`은 비공개이므로 `buildBodyBlocks()`로 확인한다.
+  // 5 — 발행기가 **첫 문단 뒤**에서 본문을 잘라 대표 이미지를 끼운다.
+  // `splitIntroAfterFirstBlock()`은 비공개이므로 `buildBodyBlocks()`로 확인한다.
   // 소제목을 `## 마무리` 하나만 두는 이유: 마무리가 아닌 H2는 본문 이미지가 필수라
-  // (`buildBodyBlocks`가 없으면 던진다) 인사말 검증과 무관한 픽스처가 늘어난다.
+  // (`buildBodyBlocks`가 없으면 던진다) 이 검증과 무관한 픽스처가 늘어난다.
   const draftId = 999_123;
   const dir = dataPath("thumbnails", String(draftId));
   await fs.mkdir(dir, { recursive: true });
@@ -6119,29 +6127,38 @@ async function testGreetingSingleSource() {
       ],
     };
     const blocks = buildBodyBlocks(
-      [...GREETING_LINES, "", "도입 문장입니다.", "", "## 마무리", "정리합니다."].join("\n"),
+      "사건을 제시하는 첫 문단이다. 날짜와 주체가 들어간다.\n\n도입 문장입니다.\n\n## 마무리\n정리합니다.",
       JSON.stringify(payload)
     );
     assert.ok(blocks);
-    // 첫 블록은 인사말 3줄만 담고, 그 뒤에 대표 이미지가 붙는다.
-    assert.ok(blocks[0].html.includes(GREETING_LINES.join("<br>")), "첫 블록의 인사말 3줄이 깨졌다");
+    // 첫 블록은 **첫 문단 하나**만 담고, 그 뒤에 대표 이미지가 붙는다.
+    assert.match(blocks[0].html, /사건을 제시하는 첫 문단이다/);
     assert.deepEqual(blocks[0].after?.map((insert) => insert.type), ["image"]);
-    // 인사말 문구를 못 찾으면 도입부가 첫 블록에 합쳐져 대표 이미지가 도입부 **뒤**로 밀린다.
+    // 경계를 못 찾으면 도입부가 첫 블록에 합쳐져 대표 이미지가 도입부 **뒤**로 밀린다.
     assert.doesNotMatch(blocks[0].html, /도입 문장입니다/);
     assert.match(blocks[1].html, /도입 문장입니다/);
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
 
-  // 소스 텍스트 — 인사말 리터럴을 다시 적은 파일이 없어야 한다(brand.ts만 예외).
+  // 6 — 소스 텍스트. 인사말 문구가 남은 자리가 **금지·주석뿐인지** 본다.
+  //
+  // 문구를 통째로 금지하지는 못한다 — 프롬프트의 ❌ 예시(anthropic.ts §4-1,
+  // content-studio-generation.ts)와 `INTRO_FORBIDDEN` 정규식은 문구를 알아야 막을 수 있다.
+  // 그래서 "어디에도 없어야 한다"가 아니라 **"쓰라고 시키는 자리에는 없어야 한다"**를 본다.
+  // 이 검사가 잡는 사고는 인사말 상수의 부활이다 — `const GREETING = "안녕하세요..."` 한 줄이
+  // 되살아나면 프롬프트·조립기·발행기가 다시 그걸 붙이고 컴파일도 테스트도 통과한다.
+  const GREETING_ALLOWED = /^\s*(?:\/\/|\*|\/\*)|❌|쓰지 않|쓰지 마|탈락|String\.raw/;
   const src = path.join(process.cwd(), "src");
   for (const file of await collectSourceFiles(src)) {
-    if (file.endsWith(path.join("lib", "brand.ts"))) continue;
     const source = await fs.readFile(file, "utf8");
-    for (const line of GREETING_LINES) {
+    for (const [index, line] of source.split("\n").entries()) {
+      // `반갑습니다`는 보지 않는다 — 이웃 댓글 템플릿(`neighbors/page.tsx`)의 정상 문구다.
+      // 본문 도입에서의 금지는 `INTRO_FORBIDDEN`이 런타임에 막는다(위 3번 단정).
+      if (!/안녕하[세십]/.test(line)) continue;
       assert.ok(
-        !source.includes(`"${line}"`),
-        `${path.relative(src, file)}가 인사말을 다시 적었다 — brand.ts에서 import할 것: ${line}`
+        GREETING_ALLOWED.test(line),
+        `${path.relative(src, file)}:${index + 1}이 인사말을 금지·주석 밖에서 쓴다: ${line.trim()}`
       );
     }
   }

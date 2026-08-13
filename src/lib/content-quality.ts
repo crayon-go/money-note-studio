@@ -1,4 +1,3 @@
-import { GREETING_FIRST_LINE, GREETING_LAST_LINE, GREETING_LINES, GREETING_MIDDLE_LINE } from "./brand";
 import { CLOSING_COMMENT_RE } from "./markdown";
 import { inferTopicIntent } from "./topic-strategy";
 import {
@@ -182,18 +181,21 @@ function inspectMarkdownContract(body: string): {
   return { h2, quoteCount, validFences };
 }
 
-// 본문 문단의 평균 글자수. 벤치마크 실측은 48자/문단(중앙값, 범위 36~57)이다(§3-2).
+// 본문 문단의 평균 글자수.
+//
+// **하한이 42에서 100으로 올랐다(2026-08-13).** 42는 벤치마크 실측(48자/문단)에서 나온
+// 값이었고, 그 실측의 실제 의미는 "한 문단 = 한 문장"이었다. 그 모양으로 발행해 보니
+// 문장이 하나씩 떨어진 메모 목록으로 읽혔다(markdown.ts 위쪽 주석 참고). 지금 계약은
+// **한 문단 = 한 화제 = 2~4문장**이고(DRAFT_SYSTEM_PROMPT §3), 문장 하나가 40~60자이므로
+// 문단당 110~140자가 나온다.
+//
+// 하한 100은 목표 하한(110)보다 조금 낮게 뒀다 — 2문장으로 짧게 끝낸 문단을 정상으로
+// 인정하되, 한 문장만 있는 문단(40~60자)은 확실히 걸리게 하는 자리다.
 //
 // 셈에서 빼는 것들과 이유:
-//   - 인사말 3줄 — 브랜드 규약이라 길이가 고정이고, 3줄 전부 짧아서 평균을 끌어내린다.
 //   - 맺음(한줄 코멘트~면책) — 성격이 다른 블록이고 길이 규약도 다르다.
 //   - 소제목·펜스·구분선 — 문단이 아니다.
-// 이걸 안 빼면 정상 초안이 40자대로 나와 하한을 못 넘긴다.
-//
-// 하한 42는 실측 범위의 아래끝(36)과 목표(48) 사이에 둔 값이다. 36까지 허용하면
-// 벤치마크에서 가장 잘게 쓴 편을 정상으로 인정하는 셈이 되고, 48을 요구하면 중앙값을
-// 하한으로 쓰는 것이라 정상 초안 절반이 걸린다.
-const PARAGRAPH_CHARS_FLOOR = 42;
+const PARAGRAPH_CHARS_FLOOR = 100;
 
 function inspectParagraphDensity(body: string): { status: QualityCheck["status"]; message: string } {
   const lines: string[] = [];
@@ -211,7 +213,6 @@ function inspectParagraphDensity(body: string): { status: QualityCheck["status"]
     if (reachedClosing) continue;
     if (/^#{1,6}\s/.test(line)) continue;
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) continue;
-    if (GREETING_LINES.some((greet) => line === greet)) continue;
     lines.push(line);
   }
 
@@ -231,19 +232,13 @@ function inspectParagraphDensity(body: string): { status: QualityCheck["status"]
   return { status: "bad", message: detail };
 }
 
+// 도입부에서 실제 본문 줄만 뽑는다. 인사말 필터가 있었지만 인사말을 없앤 뒤
+// (brand.ts 참고) 필터링할 대상이 사라져 지웠다 — 이제 첫 줄이 곧 사건 제시다.
 function firstContentLines(md: string, limit: number): string[] {
   return md
     .split("\n")
     .map((line) => line.trim())
-    .filter(
-      (line) =>
-        line &&
-        !line.startsWith("#") &&
-        !line.startsWith(":::") &&
-        line !== GREETING_FIRST_LINE &&
-        line !== GREETING_MIDDLE_LINE &&
-        !line.includes(GREETING_LAST_LINE)
-    )
+    .filter((line) => line && !line.startsWith("#") && !line.startsWith(":::"))
     .slice(0, limit);
 }
 
@@ -265,7 +260,7 @@ function recommendationFor(check: QualityCheck): string | null {
     case "본문 분량":
       return "본문은 공백 제외 2,400~3,200자 안에서 근거를 붙여 채우세요.";
     case "문단 밀도":
-      return "문단 수를 늘리지 말고 한 문단에 담기는 정보를 늘리세요. 짧은 문단에는 수치·기준일·조건·출처 중 빠진 것을 채우고, 채울 게 없으면 앞 문단과 합칩니다.";
+      return "한 문단에 2~4문장을 담으세요. 문장마다 줄을 바꾸지 말고, 사실 → 수치·기준일 → 그래서 무슨 뜻인지를 한 문단 안에서 끝냅니다. 채울 게 없는 문단은 앞 문단과 합칩니다.";
     case "첫 5줄 후킹":
       return "첫 5줄 안에 검색 키워드, 독자 상황, 이 글에서 얻을 답을 넣으세요.";
     case "근거/안전":
@@ -381,9 +376,9 @@ export function analyzeDraftQuality(input: {
   const density = inspectParagraphDensity(body);
   checks.push({ label: "문단 밀도", status: density.status, message: density.message });
 
-  // 도입부. 소제목이 없으므로 H2로 자를 수 없다 — 빈 줄로 갈린 앞 네 덩이를 도입으로 본다
-  // (인사말 + 사건 제시 1~2문단 + 도입 문단).
-  const intro = body.split(/\n\s*\n/).slice(0, 4).join("\n\n");
+  // 도입부. 소제목이 없으므로 H2로 자를 수 없다 — 빈 줄로 갈린 앞 세 덩이를 도입으로 본다
+  // (사건 제시 1~2문단 + 도입 문단). 인사말을 없앤 만큼 하나 줄였다.
+  const intro = body.split(/\n\s*\n/).slice(0, 3).join("\n\n");
   const firstLines = firstContentLines(intro, 5);
   const firstFiveText = firstLines.join(" ");
   const firstKeyword = input.keyword?.split(" ")[0] ?? "";
