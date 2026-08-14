@@ -35,7 +35,6 @@ interface DraftFull {
   keyword: string | null;
   topic_category: string;
   topic_status: string;
-  quality_report: string | null;
   title_candidates: string | null;
   generation_choices: string | null;
   narrative_metadata: NarrativeMetadata | null;
@@ -67,17 +66,6 @@ interface TitleCandidate {
   title: string;
   score: number;
   reason: string;
-}
-
-interface QualityReport {
-  overallScore: number;
-  titleScore: number;
-  hookScore: number;
-  safetyScore: number;
-  readabilityScore: number;
-  titleCandidates: TitleCandidate[];
-  checks: { label: string; status: CheckStatus; message: string }[];
-  recommendations?: string[];
 }
 
 type CheckStatus = "good" | "warn" | "bad";
@@ -117,7 +105,7 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
   const [imgGenerating, setImgGenerating] = useState(false);
   const [imgRegen, setImgRegen] = useState<Set<number>>(new Set());
   const deferredBody = useDeferredValue(draft?.body_md ?? "");
-  const quality = parseQualityReport(draft?.quality_report);
+  const titleCandidates = parseTitleCandidates(draft?.title_candidates);
   const generationChoices = parseGenerationChoices(draft?.generation_choices);
 
   useEffect(() => {
@@ -232,10 +220,9 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
       });
       if (!res.ok) throw new Error(`저장 실패: HTTP ${res.status}`);
       const data = (await res.json().catch(() => ({}))) as Partial<DraftFull>;
-      if (data.quality_report || data.title_candidates || "narrative_metadata" in data) {
+      if (data.title_candidates || "narrative_metadata" in data) {
         setDraft((prev) => prev ? {
           ...prev,
-          quality_report: data.quality_report ?? prev.quality_report,
           title_candidates: data.title_candidates ?? prev.title_candidates,
           narrative_metadata: data.narrative_metadata === undefined ? prev.narrative_metadata : data.narrative_metadata,
         } : prev);
@@ -403,16 +390,15 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
               onZoom={(url) => setZoomUrl(url)}
             />
           </div>
-          {/* 품질 패널을 **맨 위로 올렸다** — 오른쪽 열에서 유일하게 조치가 필요한 패널이고
-              (출처 누락·과장 표현), 나머지 셋은 읽기 전용 기록이다. 복제 원본은 이걸 맨
-              아래에 둬서 스크롤해야 보였다. */}
+          {/* 제목 후보를 맨 위에 둔다 — 오른쪽 열에서 유일하게 **누를 수 있는** 패널이고,
+              나머지 셋은 읽기 전용 기록이다. (전에는 이 자리가 품질 체크 패널이었다.) */}
           <div className="space-y-4">
-            <QualityPanel
-              report={quality}
+            <TitleCandidatePanel
+              candidates={titleCandidates}
               onUseTitle={(title) => setDraft({ ...draft, title })}
             />
             <NarrativePlanPanel metadata={draft.narrative_metadata} />
-            <StructurePlanPanel plan={draft.narrative_metadata?.structure.sectionPlan} bodyMd={draft.body_md} />
+            <StructurePlanPanel plan={draft.narrative_metadata?.structure.sectionPlan} />
             <GenerationChoicesPanel choices={generationChoices} draft={draft} />
           </div>
           <ImageLightbox url={zoomUrl} onClose={() => setZoomUrl(null)} />
@@ -544,13 +530,17 @@ function SeoPanel({ draft, onChange }: { draft: DraftFull; onChange: (patch: Par
   );
 }
 
-function parseQualityReport(raw: string | null | undefined): QualityReport | null {
-  if (!raw) return null;
+function parseTitleCandidates(raw: string | null | undefined): TitleCandidate[] {
+  if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw) as QualityReport;
-    return parsed && Array.isArray(parsed.checks) ? parsed : null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is TitleCandidate =>
+        Boolean(item) && typeof (item as TitleCandidate).title === "string" && (item as TitleCandidate).title.length > 0
+    );
   } catch {
-    return null;
+    return [];
   }
 }
 
@@ -644,9 +634,9 @@ function NarrativePlanPanel({ metadata }: { metadata: NarrativeMetadata | null }
         <Badge>
           전개 <span className="tabular font-mono">{structure.stageCount}</span>단계
         </Badge>
-        <Badge>
-          목표 <span className="tabular font-mono">{structure.targetChars.toLocaleString()}</span>자
-        </Badge>
+        {/* `목표 N자` 배지를 지웠다(2026-08-14). `targetChars`는 이제 분량 계약이 아니라
+            본문 이미지 장수를 정하는 기준값이라(`topic-universe.ts` 위쪽 주석) 검수자에게
+            "이만큼 써야 한다"로 읽히면 없어진 제약을 되살린다. */}
         <Badge>
           인용 예산 <span className="tabular font-mono">{structure.quoteBudget}</span>개
         </Badge>
@@ -656,15 +646,12 @@ function NarrativePlanPanel({ metadata }: { metadata: NarrativeMetadata | null }
   );
 }
 
-function StructurePlanPanel({ plan, bodyMd }: { plan: SectionStructurePlan | undefined; bodyMd: string }) {
+// 문단 수 대조를 지웠다(2026-08-14). `plannedParagraphs` 대 `actualParagraphs`를 비교해
+// ±20% 밖이면 "문단 수 이탈" 배지를 띄웠는데, 계획에서 문단 수가 사라졌다
+// (`section-structure.ts` 위쪽 주석). 남은 것은 **단계별로 무엇을 확정할지**이고 그건
+// 세어서 판정할 대상이 아니라 읽고 확인할 목록이다. `bodyMd`를 더 받지 않는다.
+function StructurePlanPanel({ plan }: { plan: SectionStructurePlan | undefined }) {
   if (!plan) return null;
-  // 이전 버전은 본문의 `##`을 세어 계획과 대조했다. 소제목을 쓰지 않는 골격에서는 그 값이
-  // 항상 0이라 "구조 편집됨"이 영구히 켜져 있게 된다. 지금은 **문단 수**로 대조한다 —
-  // 계획이 정하는 것이 단계별 문단 수이기 때문이다(48자/문단, section-structure.ts).
-  const actualParagraphs = bodyMd.split(/\n\s*\n/).map((block) => block.trim()).filter(Boolean).length;
-  const plannedParagraphs = plan.sections.reduce((sum, section) => sum + section.paragraphCount, 0);
-  // ±20%는 `assertTopicBlueprint()`가 쓰는 허용 폭과 같다. 그 안이면 계획대로 쓰인 것이다.
-  const drifted = actualParagraphs < Math.floor(plannedParagraphs * 0.8) || actualParagraphs > Math.ceil(plannedParagraphs * 1.2);
   return (
     <aside className={PANEL}>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
@@ -674,10 +661,7 @@ function StructurePlanPanel({ plan, bodyMd }: { plan: SectionStructurePlan | und
             단계 이름은 발행되지 않습니다 — 문단 흐름 지시용 읽기 전용 계약입니다.
           </p>
         </div>
-        <div className="flex shrink-0 gap-1.5">
-          <Badge className="font-mono">{plan.archetypeId}</Badge>
-          {drifted && <Badge tone="warn">문단 수 이탈</Badge>}
-        </div>
+        <Badge className="shrink-0 font-mono">{plan.archetypeId}</Badge>
       </div>
       <ol className="space-y-2">
         {plan.sections.map((section) => (
@@ -691,23 +675,16 @@ function StructurePlanPanel({ plan, bodyMd }: { plan: SectionStructurePlan | und
                 <p className="mt-1 leading-relaxed text-ink-mid">{section.focus}</p>
               </div>
             </div>
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              <Badge>
-                문단 <span className="tabular font-mono">{section.paragraphCount}</span>개
-              </Badge>
-              {section.quoteBudget > 0 && (
+            {section.quoteBudget > 0 && (
+              <div className="mt-2 flex flex-wrap gap-1.5">
                 <Badge tone="info">
                   인용 <span className="tabular font-mono">{section.quoteBudget}</span>
                 </Badge>
-              )}
-            </div>
+              </div>
+            )}
           </li>
         ))}
       </ol>
-      <p className="mt-3 text-[11px] text-ink-mid">
-        계획 <span className="tabular font-mono">{plannedParagraphs}</span>문단 · 현재{" "}
-        <span className="tabular font-mono">{actualParagraphs}</span>문단
-      </p>
     </aside>
   );
 }
@@ -824,139 +801,48 @@ function GenerationChoicesPanel({ choices, draft }: { choices: ContentStudioSele
 }
 
 /**
- * 품질 패널.
+ * 제목 후보 패널.
  *
- * **금융 도메인에서 가장 중요한 두 항목을 칩 목록에서 끌어올려 전용 행으로 둔다.**
- * `근거/안전`은 공식 출처(한국은행·금감원·국세청 등) 표기 여부이고, `과장 표현`은
- * 원금보장류 단정 여부다 — 앞은 정보의 신뢰, 뒤는 유사투자자문 소지와 직결된다.
- * 나머지 열 개 체크와 같은 크기의 칩으로 줄바꿈에 섞여 있으면 실제로 아무도 안 본다.
+ * 여기 있던 **품질 체크 패널을 지웠다(2026-08-14).** 종합 점수 + 4개 하위 점수 +
+ * 13개 체크 칩 + 개선 제안이 이 자리에 있었고, `근거/안전`·`과장 표현` 두 항목은
+ * 전용 행으로 끌어올려 있었다. 채점 자체가 없어졌으므로(`content-quality.ts` 위쪽
+ * 주석) 표시할 것이 없다.
  *
- * 라벨 문자열로 골라내는 게 약해 보이지만 **못 찾으면 조용히 사라지지 않는다** —
- * 아래 칩 목록에 그대로 남는다. 강조를 위해 걸러내는 게 아니라 두 목록으로 나누기만
- * 하기 때문에, `content-quality.ts`에서 라벨이 바뀌면 강조만 잃고 정보는 유지된다.
+ * **제목 후보만 남긴다.** 이건 판정이 아니라 목록이다 — 눌러서 바꿀 수 있는 대안이고,
+ * 어떤 후보도 무언가를 막지 않는다. 그래서 점수 숫자도 함께 지웠다. 남겨두면 "27점
+ * 제목보다 31점 제목이 낫다"로 읽히는데 그 비교는 근거가 없다.
+ *
+ * 출처 표기·과장 표현은 이제 화면에 경고로 나오지 않는다. 과장 표현은 프롬프트에서
+ * 금지되고(`OVERCLAIM_RE`), 출처는 서술 계획 패널의 **근거 축**이 무엇을 확인해야
+ * 하는지 알려준다 — 점수를 깎는 대신 무엇을 쓸지를 알려주는 방향이다.
  */
-const CRITICAL_CHECK_LABELS = ["근거/안전", "과장 표현"] as const;
-
-const CRITICAL_HINTS: Record<string, string> = {
-  "근거/안전": "금리·세율·시세 같은 수치에는 조회 시점과 공식 출처(한국은행·금융감독원·국세청 등)를 본문에 남겨야 합니다.",
-  "과장 표현": "원금 보장·확실한 수익·무조건 같은 단정 표현은 유사투자자문 소지가 있어 그대로 발행하면 안 됩니다.",
-};
-
-const CRITICAL_ICONS: Record<CheckStatus, typeof ShieldCheck> = {
-  good: ShieldCheck,
-  warn: ShieldAlert,
-  bad: ShieldX,
-};
-
-function QualityPanel({ report, onUseTitle }: { report: QualityReport | null; onUseTitle: (title: string) => void }) {
-  if (!report) return null;
-  const critical = CRITICAL_CHECK_LABELS.map((label) => report.checks.find((c) => c.label === label)).filter(
-    (check): check is QualityReport["checks"][number] => Boolean(check)
-  );
-  const criticalLabels = new Set(critical.map((c) => c.label));
-  const rest = report.checks.filter((c) => !criticalLabels.has(c.label));
-  const overall = scoreTone(report.overallScore);
-
-  const subScores: { label: string; value: number; hint?: string }[] = [
-    { label: "제목", value: report.titleScore },
-    { label: "후킹", value: report.hookScore },
-    // 안전 점수는 출처 누락(-12)과 과장 표현(-45)에서만 깎인다. 100이면 둘 다 없다는 뜻.
-    { label: "안전", value: report.safetyScore, hint: "출처 누락 -12 · 과장 표현 -45" },
-    { label: "가독성", value: report.readabilityScore },
-  ];
-
+function TitleCandidatePanel({
+  candidates,
+  onUseTitle,
+}: {
+  candidates: TitleCandidate[];
+  onUseTitle: (title: string) => void;
+}) {
+  if (candidates.length === 0) return null;
   return (
     <aside className={PANEL}>
-      <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2 className="text-sm font-bold text-ink">품질 체크</h2>
-          <p className="mt-1 text-xs text-ink-mid">저장할 때마다 자동 갱신됩니다.</p>
-        </div>
-        <span className={cn("tabular rounded-full px-3 py-1 font-mono text-sm font-black", overall.chip)}>
-          종합 {report.overallScore}
-        </span>
+      <div className="mb-2">
+        <h2 className="text-sm font-bold text-ink">제목 후보</h2>
+        <p className="mt-1 text-xs text-ink-mid">누르면 제목에 적용됩니다. 지금 제목을 그대로 둬도 됩니다.</p>
       </div>
-
-      <div className="mb-3 grid grid-cols-4 gap-1.5 text-center">
-        {subScores.map((score) => (
-          <div key={score.label} className="rounded-lg bg-raised px-2 py-2" title={score.hint}>
-            <div className={cn("tabular font-mono text-sm font-black", scoreTone(score.value).text)}>
-              {score.value}
-            </div>
-            <div className="text-[11px] text-ink-mid">{score.label}</div>
-          </div>
+      <div className="flex flex-wrap gap-1.5">
+        {candidates.slice(0, 5).map((candidate) => (
+          <button
+            key={candidate.title}
+            type="button"
+            onClick={() => onUseTitle(candidate.title)}
+            className="cursor-pointer rounded-md border border-line-strong bg-raised px-2 py-1 text-left text-[11px] text-ink transition-colors duration-200 ease-out-expo hover:border-accent hover:bg-accent/15"
+            title={candidate.reason}
+          >
+            {candidate.title}
+          </button>
         ))}
       </div>
-
-      {/* 출처·과장 전용 행. 상태를 색만으로 전하지 않도록 방패 아이콘과 라벨을 함께 둔다. */}
-      {critical.length > 0 && (
-        <div className="mb-3 space-y-1.5">
-          {critical.map((check) => {
-            const Icon = CRITICAL_ICONS[check.status];
-            return (
-              <div
-                key={check.label}
-                className={cn("flex items-start gap-2 rounded-lg border px-3 py-2", CHECK_TONES[check.status])}
-                // 통과면 스스로 끝난 정보(`status`), 미달이면 본문을 고쳐야 하므로 `alert`.
-                role={check.status === "good" ? "status" : "alert"}
-              >
-                <Icon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <div className="min-w-0">
-                  <div className="text-xs font-bold">
-                    {check.label} — {check.message}
-                  </div>
-                  {check.status !== "good" && CRITICAL_HINTS[check.label] && (
-                    // 도움말을 `title`(호버)에 숨기지 않는다 — 조치가 필요한 항목의 근거가
-                    // 마우스를 올려야 보이면 터치 사용자에게는 아예 없는 정보다.
-                    <p className="mt-1 text-[11px] leading-relaxed text-ink-mid">
-                      {CRITICAL_HINTS[check.label]}
-                    </p>
-                  )}
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="mb-3 flex flex-wrap gap-1.5">
-        {rest.map((check) => (
-          <Badge key={check.label} tone={CHECK_BADGE_TONES[check.status]} title={check.message}>
-            {check.label}: {check.message}
-          </Badge>
-        ))}
-      </div>
-
-      {report.recommendations && report.recommendations.length > 0 && (
-        <div className="mb-2 rounded-md border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-relaxed text-warn-fg">
-          <div className="mb-1 font-bold">개선 제안</div>
-          <ul className="space-y-0.5">
-            {report.recommendations.map((item) => (
-              <li key={item}>· {item}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {report.titleCandidates.length > 0 && (
-        <div>
-          <div className="mb-1.5 text-[11px] font-semibold text-ink-mid">제목 후보 (누르면 적용)</div>
-          <div className="flex flex-wrap gap-1.5">
-            {report.titleCandidates.slice(0, 5).map((candidate) => (
-              <button
-                key={candidate.title}
-                type="button"
-                onClick={() => onUseTitle(candidate.title)}
-                className="cursor-pointer rounded-md border border-line-strong bg-raised px-2 py-1 text-left text-[11px] text-ink transition-colors duration-200 ease-out-expo hover:border-accent hover:bg-accent/15"
-                title={`${candidate.score}점 · ${candidate.reason}`}
-              >
-                {candidate.title}{" "}
-                <span className="tabular font-mono text-ink-mid">{candidate.score}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
     </aside>
   );
 }

@@ -82,25 +82,23 @@ function conciseSubject(value: string): string {
   return normalized.length > 18 ? normalized.slice(0, 18) : normalized || "이 주제";
 }
 
-// 목표 글자수를 문단 수로 환산하는 유일한 계수.
+// ── 문단 수·문단당 글자 수 계약을 없앴다 (2026-08-14) ─────────────────────────
 //
-// **48에서 125로 올렸다(2026-08-13).** 48은 벤치마크 실측이었고 그 실측의 실제 의미는
-// "한 문단 = 한 문장"이었다. 그 모양으로 발행해 보니 문장이 하나씩 떨어진 메모 목록으로
-// 읽혔다(markdown.ts 위쪽 주석). 지금 계약은 **한 문단 = 한 화제 = 2~4문장**이고
-// (DRAFT_SYSTEM_PROMPT §3) 문장 하나가 40~60자이므로 문단당 125자 안팎이 나온다.
-// 목표 2,600~3,000자면 21~24문단이 되어 프롬프트 §2의 20~26개 밴드와 맞는다.
-// **export한다.** `topic-universe-store.ts`의 blueprint 무결성 게이트가 같은 계수로 문단
-// 총합을 검산한다 — 계수를 그쪽에 다시 적으면 여기서 값을 올릴 때 저쪽만 남아, 저장된
-// 계획이 계약과 어긋난다고 **던져서** 초안 생성이 통째로 실패한다(실측: 48→125에서 그랬다).
-export const CHARS_PER_PARAGRAPH = 125;
-
-// 문단당 글자 수 밴드. **하한을 계수보다 낮게 주면 안 된다** — 문단 수는 목표 ÷ 계수로
-// 나오는데 하한이 계수 아래면 "문단 수도 지키고 하한도 지킨" 글이 목표에 못 미친다.
-// 그리고 모델은 실제로 하한에 붙어서 쓴다(48 시절 실측: 55문단 × 40.0자 = 2,198자).
-// 그래서 계수를 밴드 **안쪽**에 두고 하한을 계수 위로 올린다.
-const PARAGRAPH_CHARS_MIN = CHARS_PER_PARAGRAPH + 2;
-const PARAGRAPH_CHARS_MAX = CHARS_PER_PARAGRAPH + 12;
-
+// `CHARS_PER_PARAGRAPH`(125)와 `PARAGRAPH_CHARS_MIN/MAX`(127~137), 그리고 목표 글자수를
+// 문단 수로 나눠 단계에 배분하던 계산이 여기 있었다. 프롬프트가 단계마다 "문단 N개 ·
+// 약 M자"를 요구하고, 전체 문단 수를 상한으로 못 박고, 문단당 하한을 강제했다.
+//
+// 전부 지운 이유는 이 수치들이 **글을 좋게 만든 적이 없다**는 것이다. 이력이 그대로 남아
+// 있다 — 계수를 48로 뒀더니 모델이 문단 수를 맞추면서 문단당 30자대로 써서 분량이 3분의
+// 2로 내려앉았고, 하한을 붙였더니 하한에 정확히 붙어서 썼고, 총량까지 못 박았더니 문단을
+// 더 만들어 총량을 채웠다. 그때마다 지시를 하나 더 얹어 막았고, 마지막에는 산술 설명까지
+// 프롬프트에 들어갔다. 모델이 매번 찾아낸 것은 **글을 잘 쓰는 길이 아니라 계약을 통과하는
+// 길**이었고, 지시를 늘릴수록 그 길만 좁아졌다. 게다가 계수 48은 애초에 단위가 어긋난
+// 측정에서 나온 값이었다(docs/benchmark-finance-blog.md §3-2).
+//
+// 남은 것은 **단계별 지시(`STAGE_FOCUS`)와 화제 전환**이다. 한 문단이 무엇을 담아야
+// 하는지는 프롬프트 §3의 "한 문단 = 한 화제"로 충분하고, 그건 개수가 아니라 성질이다.
+//
 export function assembleSectionStructure(input: {
   structure: StructureArchetype;
   subject: string;
@@ -111,12 +109,6 @@ export function assembleSectionStructure(input: {
   const subject = conciseSubject(input.subject);
   const seed = stableHash(`${input.structure.id} ${input.subject}`);
 
-  // 목표 문단 수를 단계에 배분한다. 나머지는 앞 단계부터 하나씩 얹는다 — 사건·발표처럼
-  // 첫 단계가 사실을 확정하는 자리라 여기가 얇으면 글 전체가 근거 없이 흐른다.
-  const totalParagraphs = Math.max(stages.length, Math.round(input.structure.targetChars / CHARS_PER_PARAGRAPH));
-  const base = Math.floor(totalParagraphs / stages.length);
-  const remainder = totalParagraphs - base * stages.length;
-
   // 인용 예산은 한 단계에 몰아준다. 흩뿌리면 편당 인용구가 여러 개가 되고, 벤치마크는
   // 20편 전체에서 인용구 0건이었다(§3-1) — 있어도 원문 한 곳이다.
   const quoteStage = input.structure.quoteBudget > 0 ? seed % stages.length : -1;
@@ -125,7 +117,6 @@ export function assembleSectionStructure(input: {
     index,
     stage,
     focus: STAGE_FOCUS[stage]?.(subject) ?? `${stage} 단계의 핵심을 공식 자료 기준으로 정리한다.`,
-    paragraphCount: base + (index < remainder ? 1 : 0),
     quoteBudget: index === quoteStage ? input.structure.quoteBudget : 0,
   }));
 
@@ -139,36 +130,22 @@ export function assembleSectionStructure(input: {
   };
 }
 
+// 전개 순서만 준다. **개수를 주지 않는다** — 단계별 문단 수, 단계별 글자 수, 전체 문단
+// 상한, 문단당 하한·상한, 평균 목표치가 여기 있었고 전부 지웠다(위쪽 주석 참고).
+//
+// 남긴 것은 순서·각 단계에서 확정할 내용·인용 자리·마무리 블록이다. 이건 개수가 아니라
+// **무엇을 쓸지**에 대한 지시라 모델이 통과할 방법이 "그 내용을 쓰는 것"밖에 없다.
 export function buildSectionStructurePrompt(plan: SectionStructurePlan): string {
-  const totalParagraphs = plan.sections.reduce((sum, section) => sum + section.paragraphCount, 0);
   return [
     "[전개 순서 계약]",
     "아래 순서대로 씁니다. **단계 이름을 소제목으로 쓰지 않습니다** — 소제목 없이 문단의 흐름으로만 구분합니다.",
-    "각 단계는 문단 개수와 글자 수를 함께 맞추고, 단계가 바뀌는 자리에서 화제를 확실히 넘깁니다.",
+    "각 단계에서 아래 내용을 실제로 확정하고, 단계가 바뀌는 자리에서 화제를 확실히 넘깁니다.",
     ...plan.sections.map((section) => {
       const quote = section.quoteBudget > 0
         ? ` | 발표문·법 조항 원문이 있으면 이 단계에서 인용 ${section.quoteBudget}회`
         : "";
-      // 문단 수와 **글자 수를 함께** 준다. 문단 수만 주면 모델이 개수는 정확히 맞추면서
-      // 문단당 30자대로 짧게 써서 전체 분량이 3분의 2로 내려앉는다(실측: 67문단 맞추고
-      // 2,128자 — 목표의 66%). 글자 수가 붙으면 문단마다 무엇을 더 담아야 하는지가
-      // 국소적으로 확인 가능한 목표가 된다.
-      const chars = section.paragraphCount * CHARS_PER_PARAGRAPH;
-      return `${section.index + 1}. ${section.stage} — 문단 ${section.paragraphCount}개 · 공백 제외 약 ${chars.toLocaleString()}자\n   ${section.focus}${quote}`;
+      return `${section.index + 1}. ${section.stage}\n   ${section.focus}${quote}`;
     }),
-    // 문단 수는 **상한**이다. 총량·문단수·문단당 글자수 셋을 다 줬을 때 모델이 고르는
-    // 탈출구가 "문단을 더 만들어 총량을 채우는 것"이었다(실측: 63개 지시에 70개 작성,
-    // 문단당 38.6자, 총량은 2,958자로 밴드 통과). 총량만 맞고 밀도는 미달인 조합이라
-    // 분량 검사에 걸리지 않았다. 그래서 `내외`를 빼고 넘기지 말라고 못 박는다.
-    `전체 문단 ${totalParagraphs}개를 **넘기지 않습니다.** 공백 제외 약 ${(totalParagraphs * CHARS_PER_PARAGRAPH).toLocaleString()}자. 마지막 단계 뒤에 "한줄 코멘트."와 면책 문구를 붙입니다.`,
-    // 짧은 문단이 실제 실패 양상이므로 하한을 문단 단위로 못 박는다. 이 밴드는 §3의
-    // "한 문단 = 2~4문장"을 글자 수로 환산한 것이다 — 한 문장만 쓴 문단은 여기서 걸린다.
-    `문단당 ${PARAGRAPH_CHARS_MIN}~${PARAGRAPH_CHARS_MAX}자(문장 2~4개)를 지킵니다. **문장마다 줄을 바꾸지 않고 한 문단을 한 줄로 이어 씁니다.** ${PARAGRAPH_CHARS_MIN}자 미만으로 끝난 문단은 수치·기준일·조건·출처 중 빠진 것을 채워 늘리고, 그래도 채울 게 없으면 앞 문단과 합칩니다.`,
-    // 하한에 붙어서 쓰는 것이 실측된 실패 양상이라 **총량을 따로 못 박는다.** 문단당
-    // 하한만 주면 모델이 전부 하한으로 맞춰 전체가 목표 아래로 내려간다.
-    `문단당 글자 수를 하한에 맞추지 말고 ${CHARS_PER_PARAGRAPH + 5}자 안팎을 평균으로 삼아, 전체 합이 공백 제외 ${(totalParagraphs * CHARS_PER_PARAGRAPH).toLocaleString()}자를 넘도록 씁니다.`,
-    // 위 세 수치가 어떻게 맞물리는지 산술로 보여준다. 모델이 총량을 문단 수로 채우려 할 때
-    // 그것이 계약 위반임을 스스로 확인할 수 있는 유일한 방법이다.
-    `⚠️ 분량이 부족하면 **문단을 늘리지 말고 각 문단을 늘립니다.** 문단 ${totalParagraphs}개 × ${CHARS_PER_PARAGRAPH + 5}자가 목표 분량입니다. 문단을 더 만들어 총량을 채우면 한 문단이 나르는 정보가 줄어 해설이 아니라 파편이 됩니다.`,
+    '마지막 단계 뒤에 "한줄 코멘트."와 면책 문구를 붙입니다.',
   ].join("\n");
 }

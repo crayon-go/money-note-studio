@@ -40,10 +40,9 @@ This version has breaking changes — APIs, conventions, and file structure may 
 | 지점 | 실패 양상 |
 |---|---|
 | 네이버 카테고리 이름 불일치 | 예외 없이 **기본 카테고리로 발행**된다. `resolveNaverCategoryNo()`가 `matched: false`를 조용히 반환. 12/12 매칭을 눈으로 확인할 것 |
-| `content-quality.ts`의 도메인 정규식 | 금융 글에 매칭되지 않으면 감점이 영구히 발동하지 않아 `safetyScore`가 **100 고정** → 모든 글이 공짜로 25점을 얻는다. 출처 없는 초안이 100점 미만인지 단정하는 테스트로 고정 |
-| `PHASE_HEADINGS` 키 누락 | 크래시가 아니라 `${slot.phase}에서 확인한 핵심` 류 일반 문구로 폴백 → 이상한 소제목이 실제로 발행된다 |
+| `OVERCLAIM_RE`·`FABRICATED_EXPERIENCE_RE`·`IMAGE_POINTING_RE` | 세 정규식이 금융 문장을 못 알아보면 **금지가 조용히 통과된다**. 원금보장 표현·지어낸 1인칭 경험·없는 이미지 지시가 그대로 발행된다. 채점이 아니라 금지이므로 폴백 경로가 없어야 한다 |
+| `STAGE_FOCUS` 키 누락 | 크래시가 아니라 일반 문구로 폴백 → 그 전개 단계의 지시가 통째로 비어 LLM이 아무 내용이나 채운다 |
 | `CATEGORY_THEMES` 누락 | `theme-coverage.ts`가 `[]`를 반환해 **그 카테고리만** 테마 로테이션을 잃는다 |
-| `EXPERIENCE_MARKER` 정규식 | 금융 동사를 못 알아보면 모든 초안이 경험 검사에서 탈락해 품질 게이트가 전부 실패 |
 | `WEAK_TOKENS` 미교체 | 패턴어가 strong 토큰으로 남아 정상 주제가 중복으로 차단된다 |
 | 블로그 ID 빈 문자열 | `html.includes("blog.naver.com/")`가 아무 블로그에나 매칭돼 전부 "검색 노출됨"으로 기록. 관련글 링크는 `blog.naver.com//123`이 된다. 두 곳 모두 가드가 있으니 지우지 말 것 |
 | `naver-comment-ai.ts`의 SKIP 목록 | 금융 정상 주제(`분양`·`대출`)를 스팸으로 취급하면 정상 이웃 글을 스킵한다 |
@@ -54,7 +53,13 @@ This version has breaking changes — APIs, conventions, and file structure may 
 
 정보·해설형이다. 개별 종목 매수·매도 권유, 목표가·수익률 예측, "원금 보장"·"확실한 수익"·"무조건" 류 단정 표현을 금지한다(유사투자자문 소지 회피). 금리·조건은 조회 시점을, 세금·법령은 시행 시점과 개정 가능성을 밝힌다. 출처는 한국은행·금융감독원·금융위원회·국세청·통계청·기획재정부·국토교통부 등 공식 자료를 우선한다.
 
-인사말 3줄은 `brand.ts`가 유일한 출처고, 값 자체는 `NEXT_PUBLIC_BLOG_NAME`/`NEXT_PUBLIC_BLOG_TAGLINE`에서 온다(빌드 타임 치환이므로 바꾸면 재시작). 프롬프트·품질검사·발행기가 전부 여기서 import한다. `naver-worker.ts`의 `splitIntroAfterGreeting()`이 이 문구로 **대표 이미지 삽입 위치를 정하므로** 기능적으로 하중을 받는다 — 문구를 바꾸면 그 경로를 확인한다. 블로그 이름이 두 어절 이상이면 `markdown.ts`의 인사말 블록 보호(`isCanonicalGreetingBlock`)가 필요하다 — 없으면 어절 사이에서 줄이 잘린다.
+**인사말 3줄("안녕하세요 / ○○을 기록하는 / ○○입니다.")은 없다.** 벤치마크 20편 중 인사말로 시작한 글이 0편이고, 글은 첫 문장부터 사건이다. `brand.ts`에서 `GREETING*` 상수까지 지웠으니 되살리지 않는다 — 프롬프트·발행기·테스트가 인사말이 **다시 들어오는 것**을 막는 쪽으로 단정한다. 대표 이미지 삽입 위치는 인사말 대신 첫 문단 뒤다(`naver-worker.splitIntroAfterFirstBlock`).
+
+블로그 이름·태그라인은 `brand.ts`가 유일한 출처고, 값 자체는 `NEXT_PUBLIC_BLOG_NAME`/`NEXT_PUBLIC_BLOG_TAGLINE`에서 온다(빌드 타임 치환이므로 바꾸면 재시작). `NEXT_PUBLIC_` 접두사를 빼면 서버에서는 정상이고 브라우저에서만 빈 문자열이 된다.
+
+**분량·문단 수치 계약은 없다(2026-08-14).** 글자 수 목표, 문단 개수, 문단당 글자 수, 문단당 문장 수를 프롬프트에도 검사에도 두지 않는다. 네 번 고치는 동안 매번 모델이 숫자를 맞추려고 내용을 희생했다(전말: `docs/benchmark-finance-blog.md` §3-2·§4-2). 남은 계약은 형태뿐이다 — **한 문단 = 한 화제, 줄바꿈 없이 한 줄, 소제목 없음.** 분량은 소재가 정하고, 판단 기준은 "읽고 나서 남는 것이 있는가" 하나다. `scripts/test.ts`가 이 숫자들이 프롬프트에 다시 들어오면 실패한다.
+
+**초안을 채점하지 않는다.** 점수·등급·밴드로 초안을 판정하는 코드를 전부 지웠다(`analyzeDraftQuality()`, `inspectNarrativeComposition()`, 사이드 패널의 품질 점수). 점수가 막는 것은 없었고 숫자만 목표로 읽혔다. 남은 것은 **채점이 아니라 금지** 셋이고, 세 정규식 모두 콘텐츠 안전 사안이라 완화하지 않는다: `OVERCLAIM_RE`(원금보장류 — 유사투자자문 소지), `FABRICATED_EXPERIENCE_RE`(지어낸 1인칭 경험 — 금융에서는 허위 정보), `IMAGE_POINTING_RE`(없는 이미지 지시). 출처는 감점 항목이 아니라 각 서술 각도의 `sourceAxes`로 **무엇을 확인할지 알려주는** 방향이다. `drafts.quality_report` 컬럼은 스키마 계약으로 남아 있지만 항상 NULL이다.
 
 이미지 프롬프트는 **글자를 금지**한다(제목은 sharp 오버레이로 합성하고, AI가 만든 한글은 깨진다). 차트는 "숫자·라벨이 읽히지 않는 추상 형태"까지만 허용한다 — 실제 종목명·수치가 읽히는 차트는 허위 정보가 된다.
 

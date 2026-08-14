@@ -181,7 +181,13 @@ export function resolveNarrativePlan(input: {
   return { archetype: selected, profile: selectedProfile, stance: selectedProfile.stance };
 }
 
-export function buildNarrativePrompt(plan: NarrativePlan, contract: { targetChars: number; totalImages: number }): string {
+// `contract`에서 `targetChars`를 뺐다(2026-08-14). 여기서 `분량 계약: 본문 공백 제외
+// N자 내외(2,400~3,200자)`를 요구했는데, 그 숫자가 남아 있으면 시스템 프롬프트 §2
+// ("글자 수를 세지 않는다")와 정면으로 어긋나고 모델은 구체적인 숫자를 따른다.
+// `targetChars`는 이제 분량 계약이 아니라 본문 이미지 장수 산정용 기준값이라
+// (`topic-universe.ts` 위쪽 주석) 프롬프트에 들어갈 이유가 없다. 인자에서 아예
+// 지운 이유는, 남겨두면 다음 사람이 "받아놓고 안 쓰네"라며 줄을 되살리기 때문이다.
+export function buildNarrativePrompt(plan: NarrativePlan, contract: { totalImages: number }): string {
   return [
     "[서술 각도 필수 계약]",
     `서술 각도: ${plan.profile.label} (${plan.archetype})`,
@@ -195,7 +201,6 @@ export function buildNarrativePrompt(plan: NarrativePlan, contract: { targetChar
     `한줄 코멘트: ${plan.profile.commentDirection}`,
     `견해 위치: 판단은 "한줄 코멘트." 한 문장에만 담습니다. 본문은 사실과 근거로만 갑니다. 태도는 "${plan.stance}"입니다.`,
     `쓰지 않을 표현: ${plan.profile.avoidPhrases.join(" / ")}`,
-    `분량 계약: 본문 공백 제외 ${contract.targetChars.toLocaleString()}자 내외(2,400~3,200자).`,
     `이미지 계약: 발행 단계에서 분량에 맞춰 총 ${contract.totalImages}장(대표 1장 + 본문)이 자동으로 붙습니다. 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않습니다.`,
   ].join("\n");
 }
@@ -248,78 +253,23 @@ export const FABRICATED_EXPERIENCE_RE = new RegExp(
   ].join("|")
 );
 
-// 한줄 코멘트 블록. markdown.ts의 CLOSING_COMMENT_RE와 같은 형태를 본다 —
-// 그쪽은 이미지 배치, 이쪽은 채점이라 목적이 달라 각자 둔다.
-const COMMENT_BLOCK_RE = /^한\s?줄\s?코멘트\s*[.:·]/m;
-
 // 이미지를 말로 가리키는 표현(docs/benchmark-finance-blog.md §4-4). AI 생성 이미지에는
 // 읽을 수 있는 숫자가 없어서, 이 표현이 남으면 **없는 것을 가리키는 글**이 된다.
 export const IMAGE_POINTING_RE =
   /(아래 (?:표|그래프|차트|그림|사진|이미지)|위 (?:표|그래프|차트|그림|사진|이미지)|다음 (?:표|그래프|차트)|상단 (?:표|그래프|차트)|하단 (?:표|그래프|차트)|밑줄 그은|이미지에서 (?:확인|보)|그래프를 보면|표를 보(?:자|면))/;
 
-export function inspectNarrativeComposition(bodyMd: string, profile: NarrativeProfile): {
-  status: "good" | "warn" | "bad";
-  metrics: {
-    /** 지어낸 1인칭 경험 문장 수. 0이어야 한다. */
-    firstPersonSentences: number;
-    /** `한줄 코멘트.` 블록 존재 여부. */
-    hasComment: boolean;
-    /** 근거 축이 본문에 나타난 개수. */
-    sourceAxisHits: number;
-    /** 각도 표지가 나타난 개수. */
-    signalMatches: string[];
-    /** 이미지를 말로 가리킨 문장 수. 0이어야 한다. */
-    imagePointingSentences: number;
-    /** 본문 경어체(`~습니다`/`~입니다`) 문장 비율. 인사말·면책 제외 후 10% 이하가 목표. */
-    politeRatio: number;
-  };
-  message: string;
-} {
-  const comment = COMMENT_BLOCK_RE.exec(bodyMd);
-  const hasComment = comment != null;
-  // 면책은 경어체가 정상이므로 잘라낸다 — 면책은 `한줄 코멘트.` 뒤에 온다.
-  //
-  // **앞 3줄을 버리던 `.slice(3)`을 지웠다(2026-08-13).** 그건 인사말 3줄을 건너뛰기 위한
-  // 것이었는데 인사말이 사라져(brand.ts) 이제 본문 첫 문단을 그냥 버린다. 그러면 1인칭·
-  // 이미지 지시 문장이 도입에 있을 때 **검사에서 아예 빠져** good으로 통과한다.
-  const bodyOnly = bodyMd.slice(
-    0,
-    hasComment ? Math.max(0, (comment?.index ?? bodyMd.length) - 1) : undefined
-  );
-  const sentences = bodyOnly.split(/(?<=[.!?])\s+|\n+/).map((s) => s.trim()).filter(Boolean);
-  const firstPersonSentences = sentences.filter((s) => FABRICATED_EXPERIENCE_RE.test(s)).length;
-  const imagePointingSentences = sentences.filter((s) => IMAGE_POINTING_RE.test(s)).length;
-  const politeSentences = sentences.filter((s) => /(습니다|입니다|십니다)[.!?"'”’)\]]*$/.test(s)).length;
-  const politeRatio = sentences.length > 0 ? politeSentences / sentences.length : 0;
-  const sourceAxisHits = profile.sourceAxes.filter((axis) =>
-    axis.split(/[·\s]+/).some((token) => token.length >= 2 && bodyMd.includes(token))
-  ).length;
-  const signalMatches = profile.signals.filter((signal) => bodyMd.includes(signal));
-
-  const metrics = {
-    firstPersonSentences,
-    hasComment,
-    sourceAxisHits,
-    signalMatches: [...signalMatches],
-    imagePointingSentences,
-    politeRatio: Math.round(politeRatio * 100) / 100,
-  };
-
-  // 1인칭 경험은 단독으로 bad다. 이 하나가 이번 리셋의 이유다(지어낸 수치·허위 정보).
-  if (firstPersonSentences > 0) {
-    return { status: "bad", metrics, message: `1인칭 경험 서술이 ${firstPersonSentences}문장 있습니다. 해설자 시점으로 다시 씁니다.` };
-  }
-  if (imagePointingSentences > 0) {
-    return { status: "bad", metrics, message: `없는 이미지를 가리키는 표현이 ${imagePointingSentences}문장 있습니다.` };
-  }
-  if (!hasComment) {
-    return { status: "bad", metrics, message: "`한줄 코멘트.` 블록이 없습니다." };
-  }
-  if (politeRatio > 0.1) {
-    return { status: "warn", metrics, message: `본문 경어체 비율 ${Math.round(politeRatio * 100)}%입니다(10% 이하 목표).` };
-  }
-  if (sourceAxisHits >= 3 && signalMatches.length >= 2) {
-    return { status: "good", metrics, message: "서술 각도의 근거 축과 표지가 본문에서 확인됩니다." };
-  }
-  return { status: "warn", metrics, message: `근거 축 ${sourceAxisHits}/4, 각도 표지 ${signalMatches.length}개만 확인했습니다.` };
-}
+// ── 여기 있던 `inspectNarrativeComposition()`을 지웠다 (2026-08-14) ────────────────
+//
+// 본문을 받아 good/warn/bad를 돌려주는 판정 사다리였다. 1인칭 경험 문장 수, `한줄
+// 코멘트.` 블록 유무, 근거 축 적중 수(3/4 이상), 각도 표지 수(2개 이상), 경어체 비율
+// (10% 이하)을 세서 등급을 매겼다.
+//
+// 지운 이유는 `content-quality.ts`와 같다 — **점수가 초안을 밀었다.** 그리고 이 함수는
+// 이미 프로덕션에서 아무도 부르지 않았다(테스트만 호출). 즉 등급이 실제로 막는 것은
+// 없는데 "근거 축 2/4" 같은 숫자가 계속 목표로 읽혔다.
+//
+// 위의 두 정규식(`FABRICATED_EXPERIENCE_RE`·`IMAGE_POINTING_RE`)은 남긴다. 이건
+// **채점이 아니라 금지**다 — 지어낸 1인칭 경험과 없는 이미지를 가리키는 표현은 허위
+// 정보이고(이번 리셋의 출발점), 프롬프트가 같은 규칙을 명시한다(`anthropic.ts` §
+// "1인칭 경험을 쓰지 않는다"). 테스트가 프로필 문구·프롬프트 자체에 이 표현이 섞여
+// 들어가지 않는지 확인하는 데 쓴다.

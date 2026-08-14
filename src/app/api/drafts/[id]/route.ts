@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { analyzeDraftQuality } from "@/lib/content-quality";
+import { buildTitleCandidates } from "@/lib/content-quality";
 import { buildNarrativeMetadata, getNarrativeProfile, type NarrativeMetadata } from "@/lib/narrative-archetypes";
 import type { TopicBlueprintShadow } from "@/lib/topic-universe";
 import { loadTopicBlueprint } from "@/lib/topic-universe-store";
@@ -42,7 +42,7 @@ export async function PATCH(
   const conn = db();
   const fields: string[] = [];
   const values: (string | number)[] = [];
-  let qualityPayload: { quality_report: string; title_candidates: string } | null = null;
+  let titlePayload: { title_candidates: string } | null = null;
   for (const k of ["title", "body_md", "tags", "meta_description", "tistory_category"]) {
     if (k in body) {
       fields.push(`${k} = ?`);
@@ -72,20 +72,20 @@ export async function PATCH(
     const nextTitle = "title" in body ? String(body.title ?? "") : current.title ?? "";
     const nextBody = "body_md" in body ? String(body.body_md ?? "") : current.body_md ?? "";
     const nextMeta = "meta_description" in body ? String(body.meta_description ?? "") : current.meta_description ?? "";
-    const quality = analyzeDraftQuality({
-      title: nextTitle,
-      keyword: current.keyword,
-      topicTitle: current.topic_title,
-      bodyMd: nextBody,
-      metaDescription: nextMeta,
-      blueprint,
-    });
-    fields.push("quality_report = ?", "title_candidates = ?");
-    qualityPayload = {
-      quality_report: JSON.stringify(quality),
-      title_candidates: JSON.stringify(quality.titleCandidates),
+    // 저장할 때마다 제목 후보만 다시 만든다. 초안 채점은 없어졌다(content-quality.ts).
+    // 후보를 다시 만드는 이유는 제목을 고치면 그 제목이 후보 목록의 기준점이기 때문이다.
+    titlePayload = {
+      title_candidates: JSON.stringify(
+        buildTitleCandidates({
+          title: nextTitle,
+          keyword: current.keyword,
+          topicTitle: current.topic_title,
+          bodyMd: nextBody,
+        })
+      ),
     };
-    values.push(qualityPayload.quality_report, qualityPayload.title_candidates);
+    fields.push("title_candidates = ?");
+    values.push(titlePayload.title_candidates);
   }
   fields.push("updated_at = datetime('now')");
   values.push(Number(id));
@@ -95,5 +95,5 @@ export async function PATCH(
       conn.prepare("UPDATE topics SET status = 'review' WHERE id = ? AND status = 'review_done'").run(current.topic_id);
     }
   })();
-  return NextResponse.json({ ok: true, ...qualityPayload, narrative_metadata: narrativeMetadata });
+  return NextResponse.json({ ok: true, ...titlePayload, narrative_metadata: narrativeMetadata });
 }

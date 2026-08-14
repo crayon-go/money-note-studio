@@ -49,7 +49,6 @@ export interface AutopilotPreview {
   review: number;
   reviewDone: number;
   scheduled: number;
-  lowQualityReview: number;
   metricsCoverage: number;
   measuredPosts: number;
   publishedWithUrl: number;
@@ -98,14 +97,6 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
     .all() as { status: string; cnt: number }[];
   const count = (status: string) => counts.find((row) => row.status === status)?.cnt ?? 0;
   const publishCandidates = countPublishCandidates();
-  const qualityRows = conn
-    .prepare(
-      `SELECT d.quality_report AS qualityReport
-       FROM drafts d JOIN topics t ON t.id = d.topic_id
-       WHERE t.status = 'review' AND d.quality_report IS NOT NULL`
-    )
-    .all() as { qualityReport: string | null }[];
-  const lowQualityReview = qualityRows.filter((row) => isLowQualityReport(row.qualityReport)).length;
   const metrics = getMetricsSummary();
   const publishedWithUrl = metrics.collectionStatus.publishedWithUrl;
   const measuredPosts = metrics.measuredPosts;
@@ -116,7 +107,6 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
   if (isAutopilotRunning()) warnings.push("자동 실행이 이미 진행 중입니다.");
   if (runningPublishJob()) warnings.push("예약 등록 작업이 실행 중입니다.");
   if (runningNeighborJob()) warnings.push("이웃 자동화가 실행 중입니다.");
-  if (cfg.skipReview && lowQualityReview > 0) warnings.push(`검토 대기 글 중 품질 점검 낮음 ${lowQualityReview}건이 있습니다.`);
   if (publishedWithUrl > 0 && metricsCoverage < 30) warnings.push(`성과 수집 커버리지가 낮습니다(${metricsCoverage}%).`);
 
   const suggestNeed = Math.max(0, cfg.minCandidates - publishCandidates);
@@ -150,7 +140,7 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
     count: count("review"),
     enabled: cfg.skipReview && count("review") > 0,
     detail: cfg.skipReview ? "review 글을 review_done으로 승격" : "검토 스킵이 꺼져 있어 실행하지 않습니다.",
-    warnings: cfg.skipReview && lowQualityReview > 0 ? [`품질 점검 낮음 ${lowQualityReview}건 포함`] : [],
+    warnings: [],
   });
   const publishCount = count("review_done") + (cfg.skipReview ? count("review") : 0);
   plan.push({
@@ -179,7 +169,6 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
     review: count("review"),
     reviewDone: count("review_done"),
     scheduled: count("scheduled"),
-    lowQualityReview,
     metricsCoverage,
     measuredPosts,
     publishedWithUrl,
@@ -187,16 +176,6 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
     nextSteps,
     plan,
   };
-}
-
-function isLowQualityReport(raw: string | null): boolean {
-  if (!raw) return false;
-  try {
-    const parsed = JSON.parse(raw) as { overallScore?: number; checks?: { status?: string }[] };
-    return (parsed.overallScore ?? 100) < 60 || (parsed.checks ?? []).some((check) => check.status === "bad");
-  } catch {
-    return false;
-  }
 }
 
 export function startAutopilotRunInBackground(cfg: AutopilotConfig = getAutopilotConfig()): { started: boolean; message?: string } {

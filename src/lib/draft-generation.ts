@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import { anthropic, DRAFT_MODEL_ID, DRAFT_SYSTEM_PROMPT, categoryGuide } from "./anthropic";
-import { analyzeDraftQuality } from "./content-quality";
+import { buildTitleCandidates } from "./content-quality";
 import { generateContentStudioSelection } from "./content-studio-generation";
 import {
   replaceBodyIntro,
@@ -173,7 +173,6 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
   }
   insertTopicBlueprint(conn, topic.id, blueprint);
   const narrativePrompt = buildNarrativePrompt(narrativePlan, {
-    targetChars: blueprint.structureArchetype.targetChars,
     totalImages: blueprint.visualPlan.expectedTotalImages,
   });
   const narrativeProfile = getNarrativeProfile(narrativePlan.archetype);
@@ -351,13 +350,13 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     const bodyMd = studioSelection
       ? replaceBodyIntro(normalizedBodyMd, studioSelection.selectedIntro)
       : normalizedBodyMd;
-    const quality = analyzeDraftQuality({
+    // 초안 채점을 하지 않는다(content-quality.ts 위쪽 주석). 제목 후보만 만들어 편집
+    // 화면에 대안으로 띄운다 — 이건 판정이 아니라 목록이고, 낮은 점수가 아무것도 막지 않는다.
+    const titleCandidates = buildTitleCandidates({
       title: finalTitle,
       keyword: topic.keyword,
       topicTitle: topic.title,
       bodyMd,
-      metaDescription: parsed.meta_description,
-      blueprint,
     });
     const replaceDrafts = conn.transaction(() => {
       const oldDrafts = conn
@@ -368,8 +367,8 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
         .prepare(
            `INSERT INTO drafts (
              topic_id, title, body_md, tags, meta_description, tistory_category,
-             quality_report, title_candidates, generation_choices, generated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+             title_candidates, generation_choices, generated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
         )
         .run(
           topic.id,
@@ -378,8 +377,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
           normalizeNaverTags(parsed.tags).join(","),
           parsed.meta_description,
           topic.category,
-          JSON.stringify(quality),
-          JSON.stringify(quality.titleCandidates),
+          JSON.stringify(titleCandidates),
           studioSelection ? JSON.stringify(studioSelection) : null
         );
       // 주제 제목을 확정 제목으로 맞춘다. **여기가 없으면 대시보드 카드(`topics.title`)와
@@ -477,10 +475,11 @@ export function buildDraftUserPrompt(
     `상황: ${situation}`,
     `계절·시기: ${season}`,
     `구조 유형: ${structure.label} (${structure.id})`,
-    // 구조 계약이 **소제목 수에서 분량·문단 수로 바뀌었다.** 이전 문구는 "H2 4개,
-    // :::quote 3개, 마지막 H2 직전 체크리스트"를 요구했고 그게 벤치마크와 정반대였다
-    // (docs/benchmark-finance-blog.md §3-1: 20편 중 소제목 0 · 인용구 0 · 체크리스트 0).
-    `정확한 구조 수량: 본문 공백 제외 ${structure.targetChars.toLocaleString()}자 내외, 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 ${structure.quoteBudget}회. 발행 단계에서 이미지 ${blueprint.visualPlan.expectedTotalImages}장이 분량에 맞춰 자동 배치되므로 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다.`,
+    // **글자 수 목표를 이 줄에서 지웠다(2026-08-14).** 전에는 `본문 공백 제외 N자
+    // 내외`를 요구했는데, 그 숫자가 남아 있으면 프롬프트 §2("글자 수를 세지 않는다")와
+    // 정면으로 어긋나고 모델은 구체적인 숫자를 따른다. `targetChars`는 이제 이미지
+    // 장수를 정하는 데만 쓴다(`topic-universe.ts` 위쪽 주석).
+    `정확한 구조 계약: 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 ${structure.quoteBudget}회. 발행 단계에서 이미지 ${blueprint.visualPlan.expectedTotalImages}장이 본문 길이에 맞춰 자동 배치되므로 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다.`,
     "Blueprint 구조 계약은 아래 일반 카테고리 가이드보다 우선합니다.",
     ...(structure.sectionPlan ? ["", buildSectionStructurePrompt(structure.sectionPlan)] : []),
     "",

@@ -28,7 +28,7 @@ import {
   selectTopicPortfolio,
 } from "../src/lib/topic-strategy";
 import { extractBlogSearchTitles, scoreBlogCompetition } from "../src/lib/naver-blog-competition";
-import { analyzeDraftQuality, buildTitleCandidates } from "../src/lib/content-quality";
+import { OVERCLAIM_RE, buildTitleCandidates } from "../src/lib/content-quality";
 import { SHOT_TYPE_GUIDE, buildBodyImagePrompt, buildRepresentativePrompt } from "../src/lib/thumbnails";
 import { loadSceneRoleResolver } from "../src/lib/image-scene-roles";
 import { analyzeTemplateRisk, safeCommentTemplates, summarizeTemplateRisks } from "../src/lib/neighbor-template-quality";
@@ -117,12 +117,12 @@ import {
 } from "../src/lib/topic-universe-store";
 import {
   FABRICATED_EXPERIENCE_RE,
+  IMAGE_POINTING_RE,
   NARRATIVE_INTENT_COMPATIBILITY,
   NARRATIVE_PROFILES,
   buildNarrativeMetadata,
   buildNarrativePrompt,
   getNarrativeProfile,
-  inspectNarrativeComposition,
   isNarrativeArchetypeCompatible,
   resolveNarrativePlan,
 } from "../src/lib/narrative-archetypes";
@@ -288,8 +288,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "topic-strategy: selects a mixed recommendation portfolio", fn: testTopicPortfolioSelection },
   { name: "categories: allocates suggestion counts and enforces weekly caps", fn: testCategoryAllocation },
   { name: "categories: keeps options, guides, themes, and styles in sync", fn: testCategoryDefinitionsConsistent },
-  { name: "content-quality: creates title candidates and quality checks", fn: testContentQuality },
-  { name: "content-quality: enforces blueprint and fallback composition contracts", fn: testBlueprintContentQuality },
+  { name: "content-quality: creates title candidates", fn: testTitleCandidates },
   { name: "thumbnail: prompt uses body and section context", fn: testImagePrompts },
   { name: "thumbnail: blueprint scene roles reach the body image prompt", fn: testSceneRoleWiring },
   { name: "thumbnail: both image generators resolve scene roles", fn: testSceneRoleConsumersWired },
@@ -322,7 +321,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "draft-generation: connects content studio selection through writer and persistence", fn: testDraftContentStudioSourceContract },
   { name: "draft UI: renders generation choices without adding them to PATCH", fn: testDraftGenerationChoicesUiContract },
   { name: "draft prompt: bans first person and pins tone, length, heading, and image contracts", fn: testDraftSystemPromptContract },
-  { name: "narrative-archetypes: rejects first-person, image pointing, and missing comment", fn: testExperienceCompositionInspection },
+  { name: "narrative-archetypes: guards fabricated experience and image pointing", fn: testFabricatedExperienceGuard },
   { name: "topic-universe-store: merges entities and stores blueprint shadows", fn: testTopicUniverseStore },
   { name: "topic-universe-store: reads valid blueprints and draft narrative history", fn: testTopicUniverseReadHelpers },
   { name: "draft route: returns blueprint metadata and keeps PATCH quality context", fn: testDraftRouteExperienceMetadata },
@@ -1169,7 +1168,7 @@ function testNaverTags() {
  * 조각을 나눴는데, 새 골격에는 소제목이 없다(docs/benchmark-finance-blog.md §3-1).
  * 지금은 `splitBodyForImages()`가 550자마다 자르고 `한줄 코멘트.`에서 맺음을 뗀다.
  *
- * 그래서 픽스처를 **실제 분량의 본문**(`SAMPLE_BODY_MD`, 공백 제외 2,400~3,200자)으로 쓴다.
+ * 그래서 픽스처를 **실제 분량의 본문**(`SAMPLE_BODY_MD`)으로 쓴다.
  * 짧은 가짜 본문을 쓰면 조각이 1~2개만 나와서 "이미지가 조각마다 붙는가"라는 이 테스트의
  * 질문 자체가 성립하지 않는다.
  */
@@ -1444,8 +1443,8 @@ async function testReviewCompletionGate() {
     topicId = Number(topic.lastInsertRowid);
     const draft = conn
       .prepare(
-        `INSERT INTO drafts (topic_id, title, body_md, tags, meta_description, tistory_category, quality_report, generated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+        `INSERT INTO drafts (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`
       )
       .run(
         topicId,
@@ -1453,8 +1452,7 @@ async function testReviewCompletionGate() {
         "충분한 본문입니다.",
         "검토조건",
         "검토 조건 설명",
-        SAMPLE_CATEGORY,
-        JSON.stringify({ overallScore: 55, safetyScore: 70, checks: [{ status: "bad" }] })
+        SAMPLE_CATEGORY
       );
     const draftId = Number(draft.lastInsertRowid);
     const reviewImageDir = dataPath("thumbnails", String(draftId));
@@ -1469,8 +1467,9 @@ async function testReviewCompletionGate() {
       }),
       { params: Promise.resolve({ id: String(topicId) }) }
     );
-    // 품질·안전 점수는 게이트에서 제외됐다. 낮은 품질이어도 품질 사유로는 막지 않고,
-    // 발행이 깨지는 조건(여기서는 대표 이미지 없음)만 막는다.
+    // 초안 채점 자체가 없어졌다(content-quality.ts). 그래도 아래 두 부정 단정을 남긴다 —
+    // 검토 완료 게이트에 점수 사유가 **다시 들어오는 것**을 막는 자리이기 때문이다.
+    // 막는 것은 발행이 실제로 깨지는 조건(여기서는 대표 이미지 없음)뿐이어야 한다.
     assert.equal(blocked.status, 422);
     const blockedBody = await blocked.json() as { reasons?: string[] };
     assert.ok(!blockedBody.reasons?.some((reason) => reason.includes("품질 점수")));
@@ -1503,11 +1502,6 @@ async function testReviewCompletionGate() {
     const row = conn.prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string };
     assert.equal(row.status, "review_done");
 
-    // 품질·안전 점수를 낮춰도 게이트에서 제외됐으므로 review_done 유지가 막히지 않는다.
-    conn.prepare("UPDATE drafts SET quality_report = ? WHERE id = ?").run(
-      JSON.stringify({ overallScore: 40, safetyScore: 50, checks: [{ status: "bad" }] }),
-      draftId
-    );
     const sameStateAllowed = await patchTopic(
       new Request(`http://localhost/api/topics/${topicId}`, {
         method: "PATCH",
@@ -1535,11 +1529,7 @@ async function testReviewCompletionGate() {
     // **본문이 길어지면 이미지 슬롯이 늘어난다.** 슬롯 경계는 소제목이 아니라 분량(550자)이라
     // 소제목을 쓰지 않는 새 골격에서도 이 게이트가 작동해야 한다 — 짧은 본문에 대표 이미지만
     // 붙여 두고 나중에 본문을 2,700자로 채우면 본문 이미지가 3장 비게 된다.
-    conn.prepare("UPDATE drafts SET body_md = ?, quality_report = ? WHERE id = ?").run(
-      SAMPLE_BODY_MD,
-      JSON.stringify({ overallScore: 75, safetyScore: 90, checks: [{ status: "good" }] }),
-      draftId
-    );
+    conn.prepare("UPDATE drafts SET body_md = ? WHERE id = ?").run(SAMPLE_BODY_MD, draftId);
     assert.ok(reviewCompletionIssues(topicId).some((reason) => /본문 이미지 \d+개가 없습니다/.test(reason)));
 
     conn.prepare("UPDATE topics SET status = 'scheduled' WHERE id = ?").run(topicId);
@@ -2414,216 +2404,39 @@ function testCategoryDefinitionsConsistent() {
   assert.equal(categoryStyle("알 수 없는 카테고리").label, "기타");
 }
 
-function testContentQuality() {
+function testTitleCandidates() {
   const body = SAMPLE_BODY_MD;
 
   const candidates = buildTitleCandidates({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: body });
-  assert.ok(candidates.length >= 3);
+  assert.ok(candidates.length >= 3, "제목 후보가 3개 미만이다");
+  // 후보 목록은 점수 내림차순으로 나온다. **이 순서가 무언가를 막지는 않는다** — 편집
+  // 화면에서 위쪽 후보를 먼저 보게 하는 정렬일 뿐이다(content-quality.ts 위쪽 주석).
   assert.ok(candidates[0].score >= candidates[candidates.length - 1].score);
-
-  const report = analyzeDraftQuality({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: body });
-  assert.ok(report.overallScore >= 60);
-  assert.ok(Array.isArray(report.recommendations));
-  // 출처를 인용한 금융 본문은 근거 검사를 통과한다.
-  assert.equal(report.checks.find((c) => c.label === "근거/안전")?.status, "good");
-
-  // ⚠️ **`safetyScore`가 100에 고정되지 않는지 확인하는 단정.** `FINANCE_RE`가 금융 본문에
-  // 매칭되지 않으면 `financial && !hasSource` 감점(-12)이 영구히 발동하지 않아 모든 초안이
-  // 100점을 받고, `overallScore`의 25%를 공짜로 얻는다. 컴파일도 테스트도 통과하는 채로
-  // 품질 게이트만 죽는 실패 양상이라 이 단정 하나가 그걸 붙잡는다.
-  const sourceless = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: SOURCELESS_BODY_MD,
-  });
-  assert.ok(
-    sourceless.safetyScore < 100,
-    "출처 없는 금융 초안이 100점이면 FINANCE_RE가 본문을 못 알아본 것이다"
-  );
-  assert.equal(sourceless.checks.find((c) => c.label === "근거/안전")?.status, "warn");
-  assert.ok(report.safetyScore > sourceless.safetyScore, "출처를 인용한 글이 더 높아야 한다");
-
-  // 유사투자자문 소지 표현은 -45로 가장 무겁게 깎는다.
-  const overclaim = analyzeDraftQuality({
-    title: "원금 보장되는 파킹통장 고르는 법",
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: body,
-  });
-  assert.equal(overclaim.checks.find((c) => c.label === "과장 표현")?.status, "bad");
-  assert.ok(overclaim.safetyScore <= 55, `과장 표현 감점이 약하다: ${overclaim.safetyScore}`);
-
-  // AI 티 패턴 검사 — 구어 어미 남발 + 첫째/둘째 나열이 bad로 잡혀야 한다
-  const aiTellBody = body + "\n\n좋더라고요.\n편하더라고요.\n낫더라고요.\n싸더라고요.\n**첫째, 금리.** 조건이 중요합니다. 둘째, 한도입니다.";
-  const aiTellReport = analyzeDraftQuality({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: aiTellBody });
-  const aiTellCheck = aiTellReport.checks.find((c) => c.label === "AI 티 패턴");
-  assert.ok(aiTellCheck && aiTellCheck.status === "bad", "AI tell patterns must be flagged");
-  assert.equal(report.checks.find((c) => c.label === "AI 티 패턴")?.status, "good");
+  for (const candidate of candidates) {
+    assert.ok(candidate.title.length > 0);
+    assert.ok(candidate.reason.length > 0, "후보에 이유 문구가 없다");
+    // ⚠️ **과장 표현이 후보에 섞이면 안 된다.** 제목 후보는 눌러서 그대로 적용되므로
+    // 여기서 걸러지지 않으면 유사투자자문 소지 문구가 발행 제목이 된다.
+    assert.doesNotMatch(candidate.title, OVERCLAIM_RE, `과장 표현이 제목 후보에 들어갔다: ${candidate.title}`);
+  }
 }
 
 /**
- * Blueprint를 낀 채점 경로용 본문. `SAMPLE_BODY_MD`를 그대로 쓴다.
+ * ⚠️ **초안 채점 테스트를 지웠다 (2026-08-14).**
  *
- * 예전에는 여기 별도 본문이 있었다 — 소제목 5개 + `:::quote` 4개 + 1인칭 경험 + 체크리스트
- * 목록의 건강 리뷰 골격이고, 그때는 그게 **계약을 만족하는 형태**였다. 새 계약에서는 같은
- * 본문이 `소제목 절제`·`인용 절제`·`서술 각도`·`본문 분량`을 한꺼번에 어긴다.
+ * 여기 있던 `testContentQuality`·`testBlueprintContentQuality`는 `analyzeDraftQuality()`의
+ * 13개 체크와 4개 하위 점수를 단정했다 — 출처 유무로 `safetyScore < 100`, 과장 표현
+ * `<= 55`, 소제목 0/1~2/3+ 삼단, 인용 예산 초과, 면책 문구, 1인칭 경험, 문단 밀도 하한.
  *
- * 두 벌을 유지하지 않는 이유: 계약이 바뀔 때마다 두 곳을 같이 고쳐야 하고, 한쪽만 고치면
- * **Blueprint 경로만 낡은 골격으로 채점**되는 상태가 조용히 생긴다(양쪽 다 통과하므로
- * 테스트로는 안 보인다). 픽스처 파일이 도메인 어휘의 단일 출처라는 원칙과 같은 이유다.
+ * 채점기 자체가 없어졌으므로(`content-quality.ts` 위쪽 주석) 단정할 대상이 없다. 다만
+ * 그 테스트들이 지키던 것 중 **금지 규칙 두 개는 다른 자리로 옮겼다**:
+ *
+ * - 과장 표현 → 위 `testTitleCandidates()`의 `OVERCLAIM_RE` 단정 + 프롬프트 테스트
+ * - 1인칭 경험 → `testFabricatedExperienceGuard()`의 정규식 경계 단정
+ *
+ * 옮긴 이유: 이 둘은 점수를 깎는 항목이 아니라 **넘으면 안 되는 선**이다. 채점을 지우면서
+ * 함께 지우면 지어낸 경험·원금보장 문구를 막는 자리가 코드 어디에도 남지 않는다.
  */
-function blueprintQualityBody(): string {
-  return SAMPLE_BODY_MD;
-}
-
-function testBlueprintContentQuality() {
-  // 픽스처의 각도·골격과 짝을 맞춘다. 짝이 어긋나면 `근거 축`이 본문에서 확인되지 않아
-  // `서술 각도`가 warn으로 떨어지고, 그게 이 테스트가 보려던 것을 가린다.
-  const structure = STRUCTURE_ARCHETYPES.find((item) => item.label === SAMPLE_ARCHETYPES.structure);
-  assert.ok(structure, `SAMPLE_ARCHETYPES.structure가 STRUCTURE_ARCHETYPES에 없다: ${SAMPLE_ARCHETYPES.structure}`);
-  const blueprint = { narrativeArchetype: SAMPLE_ARCHETYPES.narrative, structureArchetype: structure };
-  const goodBody = blueprintQualityBody();
-  const good = analyzeDraftQuality({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: goodBody, blueprint });
-  // 새 계약을 만족하는 본문은 **11개 항목 전부 good**이어야 한다. 하나라도 warn이면
-  // 프롬프트가 요구하는 형태와 채점기가 요구하는 형태가 어긋난 것이다 — 그 어긋남이
-  // 이번 리셋 전의 상태였다(프롬프트를 정확히 따른 초안이 4~7개 소제목을 요구하는
-  // 채점기에서 bad를 받았다).
-  for (const check of good.checks) {
-    assert.equal(check.status, "good", `${check.label}이 good이 아니다: ${check.message}`);
-  }
-
-  // 1인칭 경험 서술 — 단독으로 bad다. 이 검사가 이번 리셋의 이유다(지어낸 수치).
-  const firstPerson = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: goodBody.replace(
-      "1,000만 원을 연 3.0%로 1년 둔다고 가정하면",
-      "제가 1,000만 원을 연 3.0%로 1년 넣어 계산해보니"
-    ),
-    blueprint,
-  });
-  assert.equal(firstPerson.checks.find((check) => check.label === "서술 각도")?.status, "bad");
-  assert.match(firstPerson.checks.find((check) => check.label === "서술 각도")!.message, /1인칭/);
-
-  // 없는 이미지를 말로 가리키는 표현 — AI 이미지에는 읽을 수 있는 숫자가 없다.
-  const pointing = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: goodBody.replace("숫자로 놓고 보면 차이가 눈에 들어온다.", "아래 표를 보면 차이가 눈에 들어온다."),
-    blueprint,
-  });
-  assert.equal(pointing.checks.find((check) => check.label === "서술 각도")?.status, "bad");
-
-  // 한줄 코멘트 — 없으면 견해가 놓일 자리가 사라지고, 여러 개면 본문에 흩어진다.
-  const noComment = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: goodBody.replace(/^한줄 코멘트\..*$/m, "표면 금리만 보고 옮기는 방식은 순서가 아니다."),
-    blueprint,
-  });
-  assert.equal(noComment.checks.find((check) => check.label === "한줄 코멘트")?.status, "bad");
-  const twoComments = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: `${goodBody}\n\n한줄 코멘트. 하나 더 붙였다.`,
-    blueprint,
-  });
-  assert.equal(twoComments.checks.find((check) => check.label === "한줄 코멘트")?.status, "warn");
-
-  // 소제목 — 0개가 기본이고 1~2개는 warn, 3개 이상은 bad다(벤치마크 20편 소제목 0건).
-  const twoHeadings = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: goodBody.replace("먼저 배경이다.", "## 배경\n\n먼저 배경이다.").replace("제도 이름부터 갈라진다.", "## 제도 차이\n\n제도 이름부터 갈라진다."),
-    blueprint,
-  });
-  assert.equal(twoHeadings.checks.find((check) => check.label === "소제목 절제")?.status, "warn");
-  const manyHeadings = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: `${goodBody}\n\n## 하나\n\n내용이다.\n\n## 둘\n\n내용이다.\n\n## 셋\n\n내용이다.`,
-    blueprint,
-  });
-  assert.equal(manyHeadings.checks.find((check) => check.label === "소제목 절제")?.status, "bad");
-
-  // 인용 — 골격의 `quoteBudget`을 상한으로 본다. **초과만** 감점하고 미달은 감점하지 않는다
-  // (인용할 원문이 없는 주제가 정상이다).
-  assert.equal(structure.quoteBudget, 1, "제도-대상-절차-주의 골격의 인용 예산이 1이어야 이 단정이 성립한다");
-  const overQuote = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: `${goodBody}\n\n:::quote\n원문 하나.\n:::\n\n:::quote\n원문 둘.\n:::`,
-    blueprint,
-  });
-  assert.equal(overQuote.checks.find((check) => check.label === "인용 절제")?.status, "warn");
-  const wayOverQuote = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: `${goodBody}\n\n:::quote\n하나.\n:::\n\n:::quote\n둘.\n:::\n\n:::quote\n셋.\n:::`,
-    blueprint,
-  });
-  assert.equal(wayOverQuote.checks.find((check) => check.label === "인용 절제")?.status, "bad");
-
-  // 닫히지 않은 강조 블록 — 발행 시 본문이 통째로 인용 안에 들어간다.
-  const unclosedQuote = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: `${goodBody}\n\n:::quote\n닫지 않았다.`,
-    blueprint,
-  });
-  assert.equal(unclosedQuote.checks.find((check) => check.label === "마크다운 블록")?.status, "bad");
-
-  // 면책 — 금리·세법은 조회·시행 시점이 지나면 틀린 글이 된다.
-  const noDisclaimer = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    // **문장 단위 리터럴 치환이다.** 한 문단이 여러 문장을 한 줄에 담게 되면서
-    // `^…$` 앵커가 더는 문장에 맞지 않는다(문장이 줄을 혼자 쓰지 않는다). 앵커를 남겨두면
-    // 치환이 조용히 0건이 되어 면책 문구가 그대로 남고, 이 단정이 통과해 버린다.
-    bodyMd: goodBody
-      .replace("본문의 수치는 모두 글 작성 시점 기준이고 금리와 요건은 은행별·시점별로 변동될 수 있습니다.", "여기까지가 정리다.")
-      .replace("개인 상황에 따라 달라지는 부분은 해당 금융회사나 전문가에게 확인하시는 것이 좋습니다.", "이상이다.")
-      .replace("금리는 조회 시점마다 달라진다.", "금리는 상품마다 다르다.")
-      .replace("예금자보호 적용 여부는 예금보험공사 조회 화면에서 상품 단위로 확인된다.", "예금자보호 적용 여부는 상품마다 갈린다.")
-      .replace("출금 제한 조항은 확인이 필요한 자리다.", "출금 제한 조항도 갈라진다.")
-      .replace("제도의 시행 시점도 확인할 항목이다.", "제도의 시행 시점도 갈린다."),
-    blueprint,
-  });
-  assert.equal(noDisclaimer.checks.find((check) => check.label === "면책 문구")?.status, "bad");
-
-  // Blueprint 없는 경로(수동 초안·과거 데이터). 각도 이행은 볼 수 없으니 warn이 정상이고,
-  // **1인칭 금지는 각도와 무관한 전역 규칙**이라 Blueprint가 없어도 bad여야 한다.
-  const noBlueprint = analyzeDraftQuality({ title: SAMPLE_TITLE, keyword: SAMPLE_KEYWORD, bodyMd: goodBody });
-  assert.equal(noBlueprint.checks.find((check) => check.label === "서술 각도")?.status, "warn");
-  const noBlueprintFirstPerson = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: goodBody.replace("숫자로 놓고 보면 차이가 눈에 들어온다.", "제가 조회해보니 차이가 있었다."),
-  });
-  assert.equal(noBlueprintFirstPerson.checks.find((check) => check.label === "서술 각도")?.status, "bad");
-
-  // ⚠️ 1인칭 정규식의 낱말 경계 가드. `경제가`·`나타나는`·`안내가`에 걸리면 **모든 초안이**
-  // `서술 각도` bad가 되어 품질 게이트가 반대 방향으로 죽는다(1인칭 없는 글까지 막는다).
-  // 실측으로 확인한 오탐이라 픽스처가 아니라 여기 직접 적는다.
-  for (const line of [
-    "한국 경제가 회복 국면에 들어섰다.",
-    "격차가 그대로 나타나는 셈이다.",
-    "안내가 은행 앱에 올라와 있다.",
-    "청약 통장에 가입해야 대상이 된다.",
-    "2008년 금융위기를 겪었던 투자자들은 다르게 반응했다.",
-  ]) {
-    const probe = analyzeDraftQuality({
-      title: SAMPLE_TITLE,
-      keyword: SAMPLE_KEYWORD,
-      bodyMd: `${goodBody}\n\n${line}`,
-      blueprint,
-    });
-    assert.equal(
-      probe.checks.find((check) => check.label === "서술 각도")?.status,
-      "good",
-      `1인칭 정규식이 정상 문장에 오탐했다: ${line}`
-    );
-  }
-}
 
 function testImagePrompts() {
   const ctx = {
@@ -3349,16 +3162,17 @@ function testTopicUniverseBlueprintContracts() {
     // 단계 수는 라벨에서 **파생**한다. 따로 적으면 둘이 어긋나 빈 단계가 생기고, 그 단계의
     // 지시문이 통째로 비어 LLM이 아무 내용이나 채운다.
     assert.equal(structure.stageCount, structure.label.split("-").length);
-    // 벤치마크 실측 중앙값 2,747자 → §4-2의 밴드. 밖으로 나가면 `본문 분량` 검사가 bad가
-    // 되어, 골격을 정확히 따른 초안이 그 때문에 감점된다.
+    // `targetChars`는 **더 이상 분량 계약이 아니다**(2026-08-14). 프롬프트도 품질 검사도
+    // 이 숫자를 요구하지 않는다. 남은 용도는 하나 — `markdown.ts`의 `plannedImageCount()`가
+    // 본문 이미지를 몇 장 만들지 정할 때 쓰는 기준값이다. 이미지는 초안 텍스트가 나오기
+    // **전에** 생성되므로 실제 글자 수를 셀 수 없고, 이 값이 유일한 예상치다.
     //
-    // **밴드 끝(2,400·3,200)을 목표로 쓰지 않는다.** 목표를 문단 수로 환산(÷125)한 뒤 문단당
-    // 글자 수를 범위로 주면 모델은 그 범위 아래쪽에 붙어서 쓴다(실측: 55문단 · 2,198자).
-    // 목표가 밴드 끝에 있으면 그 방향으로 오차 허용이 0이라 프롬프트를 어떻게 고쳐도
-    // 산술적으로 밴드를 벗어난다. 안쪽으로 200자씩 물려 여유를 남긴다.
+    // 그래서 범위 검사는 남기되 의미가 바뀌었다: 벗어나면 초안이 감점되는 게 아니라
+    // **이미지 장수가 본문 길이와 어긋난다**(0장 또는 과다). 벤치마크 실측 중앙값
+    // 2,747자를 기준으로 상식 범위만 잡는다.
     assert.ok(
       structure.targetChars >= 2600 && structure.targetChars <= 3000,
-      `${structure.label}의 목표 분량이 밴드 안쪽 여유 구간(2,600~3,000) 밖이다: ${structure.targetChars}`
+      `${structure.label}의 이미지 산정 기준값이 상식 범위(2,600~3,000) 밖이다: ${structure.targetChars}`
     );
     // 인용은 발표문·법 조항 원문이 있는 골격에만 1. 벤치마크 20편의 인용구는 0건이다(§4-3).
     assert.ok(structure.quoteBudget >= 0 && structure.quoteBudget <= 1);
@@ -3514,13 +3328,7 @@ function testSectionStructureAssembler() {
         !section.focus.includes("단계의 핵심을 공식 자료 기준으로 정리한다"),
         `STAGE_FOCUS에 "${section.stage}" 키가 없어 일반 문구로 폴백했다`
       );
-      assert.ok(section.paragraphCount >= 1);
     }
-
-    // 문단 수는 목표 분량에서 파생된다(125자/문단). 합이 어긋나면 프롬프트가 요구하는 분량과
-    // 채점기의 `본문 분량` 밴드가 서로 다른 값을 보게 된다.
-    const totalParagraphs = first.sections.reduce((sum, section) => sum + section.paragraphCount, 0);
-    assert.equal(totalParagraphs, Math.max(stages.length, Math.round(structure.targetChars / 125)));
 
     // 인용 예산은 **한 단계에 몰아준다.** 흩뿌리면 편당 인용구가 여러 개가 된다.
     assert.equal(first.sections.reduce((sum, section) => sum + section.quoteBudget, 0), structure.quoteBudget);
@@ -3538,52 +3346,15 @@ function testSectionStructureAssembler() {
       assert.ok(prompt.includes(section.stage), `프롬프트에 단계 "${section.stage}"가 없다`);
       assert.ok(prompt.includes(section.focus), `프롬프트에 "${section.stage}"의 지시문이 없다`);
     }
-    assert.ok(prompt.includes(`전체 문단 ${totalParagraphs}개`));
-    // 문단 수와 **글자 수를 함께** 줘야 한다. 문단 수만 주면 모델이 개수는 맞추면서 문단당
-    // 30자대로 짧게 써서 전체가 목표의 3분의 2로 내려앉는다(실측: 67문단 · 2,128자).
-    // 채점기의 `본문 분량` 밴드(2,400~3,200)와 프롬프트가 서로 다른 값을 요구하지 않도록 고정한다.
-    assert.ok(
-      prompt.includes(`공백 제외 약 ${(totalParagraphs * 125).toLocaleString()}자`),
-      `프롬프트에 전체 목표 글자 수가 없다:\n${prompt}`
-    );
-    for (const section of first.sections) {
-      assert.ok(
-        prompt.includes(`공백 제외 약 ${(section.paragraphCount * 125).toLocaleString()}자`),
-        `"${section.stage}" 단계에 목표 글자 수가 없다`
-      );
-    }
-    // 문단당 하한이 **환산 계수(125)보다 낮으면 안 된다.** 낮으면 "문단 수도 지키고 하한도
-    // 지킨" 글이 목표 미달로 끝나고, 모델은 실제로 하한에 붙어서 쓴다.
-    const band = prompt.match(/문단당 (\d+)~(\d+)자\(문장 2~4개\)를 지킵니다/);
-    assert.ok(band, `프롬프트에 문단당 글자 수 밴드가 없다:\n${prompt}`);
-    const [, bandMin, bandMax] = band;
-    assert.ok(
-      Number(bandMin) > 125,
-      `문단당 하한(${bandMin})이 환산 계수 125 이하다 — 하한을 지켜도 목표 분량에 못 미친다`
-    );
-    assert.ok(Number(bandMax) > Number(bandMin));
-    // 밴드 하한만 주면 전부 하한으로 맞춘다. 총량을 따로 못 박아야 한다.
-    assert.ok(
-      prompt.includes(`전체 합이 공백 제외 ${(totalParagraphs * 125).toLocaleString()}자를 넘도록`),
-      `프롬프트에 총량 하한 지시가 없다:\n${prompt}`
-    );
-    // 문단 수 × 하한이 채점기 밴드의 하한(2,400)을 실제로 넘는지 — 산술로 확인한다.
-    assert.ok(
-      totalParagraphs * Number(bandMin) >= 2400,
-      `문단 ${totalParagraphs}개 × 하한 ${bandMin}자 = ${totalParagraphs * Number(bandMin)}자로 밴드 하한 미달이다`
-    );
-    // 문단 수를 **상한**으로 못 박는지. `내외`로 열어두면 모델이 총량을 문단 수로 채운다
-    // (실측: 63개 지시에 70문단 · 문단당 38.6자 — 총량은 밴드를 통과했고 밀도만 미달이라
-    // `본문 분량` 검사에 걸리지 않았다). 이 단정이 그 탈출구를 막는다.
-    assert.ok(
-      prompt.includes(`전체 문단 ${totalParagraphs}개를 **넘기지 않습니다.**`),
-      `프롬프트가 문단 수를 상한으로 못 박지 않았다:\n${prompt}`
-    );
-    assert.ok(!prompt.includes("개 내외"), `프롬프트에 문단 수를 여는 "내외"가 남아 있다:\n${prompt}`);
-    assert.ok(
-      prompt.includes("문단을 늘리지 말고 각 문단을 늘립니다"),
-      `분량 부족 시 대응 지시가 없다 — 모델이 문단 수를 늘리는 쪽을 고른다:\n${prompt}`
-    );
+    // ⚠️ **수치 지시가 다시 들어오는 것을 막는다(2026-08-14).** 여기 있던 단정들은
+    // `전체 문단 N개`·`공백 제외 약 N자`·`문단당 N~M자`·`총량 하한`을 프롬프트에서
+    // 찾았다. 그 수치들이 호두방정(생활건강 블로그)에서 온 값이었고, 하나 넣을 때마다
+    // 모델이 그 수치를 **최소로 맞추는 방향**으로만 움직였다(실측: 55문단 2,198자 →
+    // 하한을 올리면 67문단 2,128자 → 상한을 박으면 70문단 문단당 38.6자). 지금은 계획이
+    // 개수를 정하지 않으므로, 개수가 프롬프트에 **없는지**를 반대로 단정한다.
+    assert.ok(!/문단\s*\d+개/.test(prompt), `지시문에 문단 개수가 남아 있다:\n${prompt}`);
+    assert.ok(!/문단당\s*\d+/.test(prompt), `지시문에 문단당 글자 수가 남아 있다:\n${prompt}`);
+    assert.ok(!/공백 제외/.test(prompt), `지시문에 글자 수 목표가 남아 있다:\n${prompt}`);
   }
 
   // 인용 예산이 있는 골격과 없는 골격이 실제로 갈리는지. 둘 다 0이면 위 합계 단정이 공회전한다.
@@ -3634,8 +3405,8 @@ function testNarrativeArchetypeProfiles() {
     assert.ok(narrativeProfile.introDirection.trim());
     assert.ok(narrativeProfile.bodyAngles.length >= 2);
     assert.ok(narrativeProfile.commentDirection.trim());
-    // 근거 축이 4개 미만이면 `inspectNarrativeComposition()`의 `sourceAxisHits >= 3` 조건이
-    // 사실상 전부를 요구하게 되어 정상 초안도 good을 못 받는다.
+    // 근거 축 4개는 프롬프트가 "각 항목을 자료 이름·기관·시점과 함께 밝힌다"고 요구하는
+    // 목록이다. 3개 이하면 해설이 한 기관 자료에만 기대게 되어 각도가 얕아진다.
     assert.ok(narrativeProfile.sourceAxes.length >= 4);
     assert.ok(narrativeProfile.avoidPhrases.length >= 2);
     assert.ok(narrativeProfile.signals.length >= 2);
@@ -3707,7 +3478,7 @@ function testNarrativePromptContract() {
   const plan = resolveNarrativePlan({ requestedArchetype: "제도비교", title: "제도끼리 나란히", recentArchetypes: [] });
   const snapshot = JSON.stringify(plan);
   const structure = STRUCTURE_ARCHETYPES[2];
-  const prompt = buildNarrativePrompt(plan, { targetChars: structure.targetChars, totalImages: 5 });
+  const prompt = buildNarrativePrompt(plan, { totalImages: 5 });
   const metadata = buildNarrativeMetadata(plan, structure);
   assert.match(prompt, /서술 각도 필수 계약/);
   assert.match(prompt, /본문 논지 1:/);
@@ -3718,10 +3489,14 @@ function testNarrativePromptContract() {
   assert.match(prompt, /1인칭 경험 서술을 쓰지 않습니다/);
   assert.match(prompt, /근거 축\(필수\)/);
   assert.ok(prompt.includes(plan.profile.sourceAxes.join(", ")));
-  // 분량·이미지 계약은 골격에서 파생된 값이 그대로 들어가야 한다. 하드코딩되면 골격을 바꿔도
-  // 프롬프트가 옛 숫자를 요구한다.
-  assert.match(prompt, /분량 계약: 본문 공백 제외 2,600자 내외\(2,400~3,200자\)/);
+  // 이미지 계약은 visualPlan에서 파생된 값이 그대로 들어가야 한다. 하드코딩되면 골격을
+  // 바꿔도 프롬프트가 옛 숫자를 요구한다.
   assert.match(prompt, /이미지 계약: 발행 단계에서 분량에 맞춰 총 5장/);
+  // **분량 계약이 되살아나는 것을 막는 자리다(2026-08-14).** 전에 이 프롬프트는 `분량 계약:
+  // 본문 공백 제외 2,600자 내외(2,400~3,200자)`를 요구했다. 시스템 프롬프트가 "글자 수를
+  // 세지 않는다"로 바뀐 뒤에도 이 줄이 남아 있으면 모델은 둘 중 구체적인 숫자를 따른다.
+  assert.ok(!prompt.includes("분량 계약"), `프롬프트에 분량 계약이 남아 있다:\n${prompt}`);
+  assert.ok(!/공백 제외/.test(prompt), `프롬프트에 글자 수 목표가 남아 있다:\n${prompt}`);
   // 이미지 개수를 소제목에서 파생시키던 표현이 남아 있으면 안 된다.
   assert.ok(!prompt.includes("H2"), `프롬프트에 소제목 계약이 남아 있다:\n${prompt}`);
   assert.ok(!prompt.includes("체크리스트"));
@@ -3777,11 +3552,9 @@ function testDraftUserPromptContract() {
     ...baseBlueprint,
     structureArchetype: { ...structure, sectionPlan },
   };
-  // 인자 구성을 `draft-generation.ts`의 호출부와 똑같이 맞춘다 — 분량은 골격에서,
-  // 이미지 장수는 visualPlan에서 온다. 여기서 숫자를 손으로 적으면 두 곳이 어긋난 채
-  // 테스트만 통과한다.
+  // 인자 구성을 `draft-generation.ts`의 호출부와 똑같이 맞춘다 — 이미지 장수는
+  // visualPlan에서 온다. 여기서 숫자를 손으로 적으면 두 곳이 어긋난 채 테스트만 통과한다.
   const narrativePrompt = buildNarrativePrompt(plan, {
-    targetChars: blueprint.structureArchetype.targetChars,
     totalImages: blueprint.visualPlan.expectedTotalImages,
   });
   const promptTopic = {
@@ -3801,15 +3574,17 @@ function testDraftUserPromptContract() {
   assert.match(prompt, new RegExp(plan.profile.bodyAngles[0].replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.ok(prompt.includes(plan.profile.sourceAxes.join(", ")), "근거 축이 프롬프트에 없다");
   assert.match(prompt, /최근 실제 초안 서술 각도[\s\S]*발표해설, 배경추적/);
-  // 구조 계약이 **소제목·인용 개수에서 분량·인용 상한으로 바뀌었다.** 이전 단정은
-  // `/H2 5개, :::quote 4개/`와 `/비마무리 H2마다 이미지 4개가 자동 배치/`였고, 둘 다
-  // 벤치마크와 정반대다(§3-1: 20편 중 소제목 0 · 인용구 0).
+  // 구조 계약에서 **글자 수 목표가 빠졌다(2026-08-14).** 이전 단정은
+  // `본문 공백 제외 3,000자 내외, 소제목 없음, …`이었다. 남는 것은 소제목 없음과 인용
+  // 상한 — 둘 다 개수가 아니라 **형태**이고 벤치마크 실측이 근거다(§3-1: 20편 중
+  // 소제목 0 · 인용구 0).
   assert.ok(
-    prompt.includes(`정확한 구조 수량: 본문 공백 제외 3,000자 내외, 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 1회.`),
-    `구조 수량 계약이 골격에서 파생되지 않았다:\n${prompt}`
+    prompt.includes(`정확한 구조 계약: 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 1회.`),
+    `구조 계약이 골격에서 파생되지 않았다:\n${prompt}`
   );
+  assert.ok(!/공백 제외/.test(prompt), `사용자 프롬프트에 글자 수 목표가 남아 있다:\n${prompt}`);
   assert.ok(
-    prompt.includes(`이미지 ${blueprint.visualPlan.expectedTotalImages}장이 분량에 맞춰 자동 배치`),
+    prompt.includes(`이미지 ${blueprint.visualPlan.expectedTotalImages}장이 본문 길이에 맞춰 자동 배치`),
     "이미지 장수가 visualPlan에서 오지 않는다"
   );
   assert.match(prompt, /본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다/);
@@ -3878,11 +3653,18 @@ async function testDraftContentStudioSourceContract() {
   assert.match(source, /studioSelection = null/);
   assert.match(source, /const finalTitle = studioSelection\?\.selectedTitle \?\? parsed\.title/);
   assert.match(source, /replaceBodyIntro\(normalizedBodyMd, studioSelection\.selectedIntro\)/);
+  // 선택된 도입이 본문에 박힌 뒤에 제목 후보를 만들어야 한다 —
+  // `buildTitleCandidates()`가 `bodyMd`를 읽어 후보 문구를 뽑기 때문이다. 순서가 뒤집히면
+  // 후보가 **교체 전 도입**을 근거로 만들어져 조용히 어긋난다.
+  // (전에는 이 자리가 `analyzeDraftQuality` 호출 순서 검사였다. 채점기를 지웠다.)
   assert.ok(
-    source.indexOf("replaceBodyIntro(normalizedBodyMd, studioSelection.selectedIntro)") < source.indexOf("const quality = analyzeDraftQuality"),
-    "selected intro must be installed before quality analysis"
+    source.indexOf("replaceBodyIntro(normalizedBodyMd, studioSelection.selectedIntro)") < source.indexOf("buildTitleCandidates({"),
+    "selected intro must be installed before title candidates are built"
   );
-  assert.match(source, /quality_report, title_candidates, generation_choices, generated_at/);
+  assert.match(source, /title_candidates, generation_choices, generated_at/);
+  // 채점 리포트가 INSERT에 **다시 들어오는 것**을 막는다. 컬럼 자체는 스키마 계약으로
+  // 남아 있어(`migrations.ts`) 값을 넣는 코드를 되살리는 것이 컴파일로는 막히지 않는다.
+  assert.ok(!source.includes("quality_report"), "초안 INSERT에 품질 리포트가 다시 들어왔다");
   assert.match(source, /studioSelection \? JSON\.stringify\(studioSelection\) : null/);
   assert.match(source, /studioModel:[\s\S]*studioFallback:[\s\S]*studioTitleArchetype:[\s\S]*studioIntroArchetype:[\s\S]*writerTitleOverridden:/);
   assert.match(source, /sectionSourceKey[\s\S]*sectionPlan\.sourceKey !== sectionSourceKey/);
@@ -3915,9 +3697,15 @@ async function testDraftGenerationChoicesUiContract() {
   assert.match(page, /전체 제목 후보/);
   assert.match(page, /전체 도입 후보/);
   assert.match(page, /<StructurePlanPanel plan=\{draft\.narrative_metadata\?\.structure\.sectionPlan\}/);
-  // 소제목이 없어졌으므로 패널이 보여 주는 것도 H2가 아니라 **전개 단계와 문단 수**다.
+  // 소제목이 없어졌으므로 패널이 보여 주는 것은 H2가 아니라 **전개 단계**다.
   assert.match(page, /전개 단계 계획/);
-  assert.match(page, /구조 편집됨/);
+  // **`구조 편집됨` 배지를 지웠다(2026-08-14).** 계획 문단 수와 실제 문단 수를 세어 ±20%
+  // 밖이면 띄우던 배지였는데, 계획에서 문단 수가 사라졌다. 되살아나는 것을 막는다 —
+  // 검수자에게 "문단 수를 맞춰야 한다"로 읽히면 없어진 제약이 사람 손으로 복원된다.
+  // 배지 문구로 검사한다 — 변수 이름(`plannedParagraphs`)으로 검사하면 **그것을 지웠다고
+  // 설명하는 주석**에 걸린다.
+  assert.ok(!page.includes("구조 편집됨"), "문단 수 대조 배지가 다시 들어왔다");
+  assert.ok(!/계획 \{/.test(page), "문단 수 대조 표시가 다시 들어왔다");
   assert.match(page, /fetch\(`\/api\/drafts\/\$\{id\}\/body-images`/);
   const patchPayload = page.match(/body: JSON\.stringify\(\{([\s\S]*?)\}\),/)?.[1] ?? "";
   assert.ok(patchPayload);
@@ -3932,27 +3720,38 @@ async function testDraftGenerationChoicesUiContract() {
 }
 
 function testDraftSystemPromptContract() {
-  // **1인칭 금지가 이 프롬프트의 첫 계약이다.** `content-quality.ts`의
-  // `FABRICATED_EXPERIENCE_RE`가 같은 기준으로 채점하고, 하나라도 걸리면 `서술 각도`가
-  // bad다. 프롬프트에서 이 조항이 빠지면 LLM은 체험담을 쓰고 채점기는 전부 폐기한다 —
-  // "생성은 되는데 전부 탈락"이라는 조용한 실패가 된다(anthropic.ts 상단 주석의 경고).
+  // **1인칭 금지가 이 프롬프트의 첫 계약이다.** 이번 콘텐츠 리셋의 출발점이 지어낸 1인칭
+  // 경험이었다 — 금융에서 겪은 척은 과장이 아니라 허위 정보가 된다. `narrative-archetypes.ts`의
+  // `FABRICATED_EXPERIENCE_RE`가 같은 표지 목록을 갖는다.
   assert.match(DRAFT_SYSTEM_PROMPT, /## 1인칭 경험을 쓰지 않는다/);
   assert.match(DRAFT_SYSTEM_PROMPT, /겪은 척하면 금융에서는 과장이 아니라 \*\*허위 정보\*\*가 됩니다/);
   assert.match(DRAFT_SYSTEM_PROMPT, /견해는 마지막 "한줄 코멘트\."에서 유보 어법으로만 냅니다/);
 
-  // 문체·분량·문단 계약. 세 값이 `content-quality.ts`의 밴드와 같아야 한다
-  // (2,400~3,200자 · 한 문단 2~4문장 · 평어체).
+  // 문체 계약.
   assert.match(DRAFT_SYSTEM_PROMPT, /본문에 "~습니다\/~입니다"를 쓰지 않습니다/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /본문 \*\*2,400~3,200자\*\*/);
-  // **문단 계약이 뒤집혔다(2026-08-13).** 이전 판은 `모든 문단은 한 문장입니다`를 단정했다 —
-  // 그 형태로 발행해 보니 문장이 하나씩 떨어진 메모 목록으로 읽혔다. 두 줄을 함께 단정한다:
-  // 문장 수 계약과 **줄바꿈 금지**가 갈라지면 모델은 2~4문장을 쓰면서 문장마다 줄을 바꾼다.
-  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*한 문단은 2~4문장입니다\.\*\*/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*문장마다 줄을 바꾸지 않습니다\.\*\*/);
-  assert.match(DRAFT_SYSTEM_PROMPT, /문단 \*\*20~26개\*\*, 문단당 \*\*110~140자\*\*/);
 
-  // **소제목 절제.** 기본이 0개이고 예외에서만 2개까지다. `content-quality.ts`의
-  // `소제목 절제`(0 good / ≤2 warn / 그 이상 bad)와 같은 상한을 말해야 한다.
+  // **분량·문단 수치 계약을 지웠다(2026-08-14).** 전에는 `본문 2,400~3,200자` ·
+  // `문단 20~26개, 문단당 110~140자` · `한 문단은 2~4문장입니다`를 단정했다. 그 숫자들은
+  // 생활건강 리뷰 블로그에서 온 기준이었고, 실제로 한 일은 **모델이 화제를 다 설명하기
+  // 전에 문단을 끊게 만드는 것**이었다(글자 수를 맞추려고 문단을 쪼갠다).
+  //
+  // 그래서 아래 세 줄은 **되살아나는 것을 막는 자리**다. 숫자가 다시 들어오면 §2의
+  // "글자 수·문단 수를 세지 않습니다"와 정면으로 어긋나고, 모델은 둘 중 구체적인
+  // 숫자를 따른다 — 지시가 모순되면 조용히 옛 동작으로 돌아간다.
+  assert.doesNotMatch(DRAFT_SYSTEM_PROMPT, /\d{1,2},\d{3}자/, "프롬프트에 글자 수 목표가 남아 있다");
+  assert.doesNotMatch(DRAFT_SYSTEM_PROMPT, /문단 \*\*\d+~\d+개\*\*/, "프롬프트에 문단 개수 목표가 남아 있다");
+  assert.doesNotMatch(DRAFT_SYSTEM_PROMPT, /문단당 \*\*\d+~\d+자\*\*/, "프롬프트에 문단당 글자 수가 남아 있다");
+
+  // 숫자를 지운 자리에 남는 계약은 **화제 단위**다. 이 두 줄이 빠지면 분량 지시가 통째로
+  // 사라져 모델이 사실 하나만 던지고 끝낸다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*글자 수·문단 수를 세지 않습니다\.\*\*/);
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*문단을 나누는 기준은 문장 수가 아니라 화제입니다\.\*\*/);
+  // 줄바꿈 금지는 따로 단정한다 — 화제 단위 계약만 있으면 모델은 한 화제를 쓰면서도
+  // 문장마다 줄을 바꾼다(실제로 그렇게 발행됐다).
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*문장마다 줄을 바꾸지 않습니다\.\*\*/);
+
+  // **소제목 절제.** 기본이 0개이고 예외에서만 2개까지다. 벤치마크 실측에서 소제목으로
+  // 구조를 만든 글이 없었다(docs/benchmark-finance-blog.md §3-1).
   assert.match(DRAFT_SYSTEM_PROMPT, /\*\*소제목으로 구조를 만들지 않습니다\.\*\*/);
   assert.match(DRAFT_SYSTEM_PROMPT, /기본은 \*\*쓰지 않습니다\.\*\*[^|]*최대 2개/);
 
@@ -3960,8 +3759,8 @@ function testDraftSystemPromptContract() {
   // 초안에 `![](...)`가 들어가고 발행기가 이미지를 이중으로 넣는다.
   assert.match(DRAFT_SYSTEM_PROMPT, /이미지 마크다운\(`!\[\.\.\.\]\(\.\.\.\)`\)을 쓰지 않습니다/);
 
-  // 없는 이미지를 말로 가리키는 표현 금지 — `inspectNarrativeComposition()`의
-  // `imagePointingSentences`가 같은 표현을 잡아 bad를 준다.
+  // 없는 이미지를 말로 가리키는 표현 금지 — `narrative-archetypes.ts`의
+  // `IMAGE_POINTING_RE`가 같은 표현 목록을 갖는다(채점이 아니라 금지다).
   assert.match(DRAFT_SYSTEM_PROMPT, /### \d+\. 이미지를 말로 가리키지 않습니다/);
   assert.match(DRAFT_SYSTEM_PROMPT, /아래 표를 보자/);
 
@@ -4007,91 +3806,19 @@ function testDraftSystemPromptContract() {
 }
 
 /**
- * 서술 각도 채점.
+ * 지어낸 경험 정규식(`FABRICATED_EXPERIENCE_RE`)의 경계.
  *
- * **판정이 뒤집혔다.** 이전 버전(`inspectExperienceComposition`)은 1인칭 경험이 **있으면**
- * good이었다. 지금은 1인칭 경험이 **하나라도 있으면** bad다 — 금융에서 겪지 않은 일을
- * 겪은 것처럼 쓰면 그건 곧 지어낸 수치이고 허위 정보다(docs/benchmark-finance-blog.md §4-1).
- * 그래서 아래 세 픽스처는 이전 세 개를 그대로 뒤집은 것이다.
+ * 여기 있던 `testExperienceCompositionInspection`을 지웠다(2026-08-14) —
+ * `inspectNarrativeComposition()`이 없어졌다(`narrative-archetypes.ts` 아래쪽 주석).
+ * good/warn/bad 등급과 `sourceAxisHits >= 3`·`politeRatio <= 0.1` 단정이 여기 있었다.
  *
- * 각 픽스처가 태우는 경로가 겹치지 않게 짠다 — 한 픽스처가 두 실패를 동시에 물면 어느
- * 가드가 작동해서 bad가 됐는지 구별할 수 없다.
+ * **정규식 단정만 남긴다.** 이건 등급이 아니라 금지다 — 지어낸 1인칭 경험은 곧 지어낸
+ * 수치이고 허위 정보다(이번 콘텐츠 리셋의 출발점). 그리고 이 정규식은 **양방향으로 틀릴
+ * 수 있어서** 테스트가 필요하다: 못 잡으면 허위 경험이 발행되고, 과하게 잡으면
+ * `경제가`·`나타나는`·`안내가`가 걸려 정상 문장이 1인칭으로 오인된다(실측 근거는
+ * `narrative-archetypes.ts`의 정규식 위 주석).
  */
-function testExperienceCompositionInspection() {
-  const narrativeProfile = NARRATIVE_PROFILES.제도비교;
-  // 3인칭 해설 + 근거 축 3개 이상 + 표지 2개 이상 → good.
-  // `제도 이름`·`시행 시점`·`적용 대상`이 실제 낱말로 들어 있고 표지 `대상`·`요건`·`차이`도 있다.
-  const good = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
-
-시행 시점이 서로 달라 적용되는 규정도 갈린다.
-
-적용 대상이 신규 고객으로 한정되는 상품이 있다.
-
-우대 요건을 채우는 기준일도 상품마다 다르다.
-
-두 제도의 차이는 한도 구간에서 가장 크게 벌어진다.
-
-한줄 코멘트. 표면 금리보다 기준일을 먼저 맞춰 보는 게 순서가 아닌가 싶다.
-
-금리와 요건은 시점별로 변동될 수 있으니 가입 전 확인하시는 것이 좋습니다.`, narrativeProfile);
-  assert.equal(good.status, "good");
-  assert.equal(good.metrics.firstPersonSentences, 0);
-  assert.equal(good.metrics.hasComment, true);
-  assert.ok(good.metrics.sourceAxisHits >= 3);
-  assert.ok(good.metrics.signalMatches.length >= 2);
-  assert.equal(good.metrics.imagePointingSentences, 0);
-
-  // 같은 골격에 1인칭 한 문장만 섞는다 → **그 하나로 bad.** 근거 축·표지는 그대로 통과하므로
-  // 이 픽스처가 bad가 되는 이유는 1인칭뿐이다.
-  const firstPerson = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
-
-저는 지난달에 직접 가입해봤습니다.
-
-적용 대상이 신규 고객으로 한정되는 상품이 있다.
-
-우대 요건을 채우는 기준일도 상품마다 다르다.
-
-두 제도의 차이는 한도 구간에서 가장 크게 벌어진다.
-
-한줄 코멘트. 표면 금리보다 기준일을 먼저 맞춰 보는 게 순서가 아닌가 싶다.`, narrativeProfile);
-  assert.equal(firstPerson.status, "bad");
-  assert.ok(firstPerson.metrics.firstPersonSentences > 0);
-  assert.match(firstPerson.message, /1인칭 경험 서술/);
-
-  // 없는 이미지를 말로 가리키는 표현. AI 이미지에는 읽을 수 있는 숫자가 없으므로 §4-4가
-  // 금지한다. 1인칭은 0이어야 이 가드만 태운다.
-  const imagePointing = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
-
-아래 표에서 적용 대상과 우대 요건의 차이를 확인할 수 있다.
-
-시행 시점이 서로 달라 적용되는 규정도 갈린다.
-
-한줄 코멘트. 표면 금리보다 기준일을 먼저 맞춰 보는 게 순서가 아닌가 싶다.`, narrativeProfile);
-  assert.equal(imagePointing.status, "bad");
-  assert.equal(imagePointing.metrics.firstPersonSentences, 0);
-  assert.ok(imagePointing.metrics.imagePointingSentences > 0);
-
-  // `한줄 코멘트.`가 없으면 견해를 놓을 자리가 사라진다(§4-4: 판단은 그 한 문장에만).
-  const noComment = inspectNarrativeComposition(`파킹통장과 정기예금은 제도 이름부터 다르다.
-
-시행 시점이 서로 달라 적용되는 규정도 갈린다.
-
-적용 대상이 신규 고객으로 한정되는 상품이 있다.`, narrativeProfile);
-  assert.equal(noComment.status, "bad");
-  assert.equal(noComment.metrics.hasComment, false);
-
-  // 근거 축도 표지도 못 채우면 warn이다 — 각도를 이행하지 않았을 뿐 폐기 사유는 아니다.
-  const warn = inspectNarrativeComposition(`무언가가 달라졌다는 이야기가 돌고 있다.
-
-정확히 무엇이 달라졌는지는 아직 정리되지 않았다.
-
-한줄 코멘트. 지금은 판단을 미루는 편이 낫지 않나 싶다.`, narrativeProfile);
-  assert.equal(warn.status, "warn");
-  assert.ok(warn.metrics.sourceAxisHits < 3 || warn.metrics.signalMatches.length < 2);
-
-  // 픽스처가 아니라 규칙 자체를 고정한다: 1인칭 정규식은 낱말 경계를 지켜야 한다.
-  // `경제가`·`실제가`·`나타나는`이 걸리면 이 검사가 **1인칭 없는 글까지 전부 bad로** 떨어뜨려
-  // 품질 게이트가 반대 방향으로 죽는다(narrative-archetypes.ts:231-238의 실측 근거).
+function testFabricatedExperienceGuard() {
   for (const safe of ["경제가 움직였다.", "실제가 다르다.", "지표가 나타나는 시점이다.", "안내가 붙어 있다.", "어긋나는 부분이 있다."]) {
     assert.doesNotMatch(safe, FABRICATED_EXPERIENCE_RE, `정상 문장이 1인칭으로 잡혔다: ${safe}`);
   }
@@ -4100,6 +3827,13 @@ function testExperienceCompositionInspection() {
   }
   // `겪었`·`겪어 온`은 잡지 않는다 — `과거사례` 각도의 권장 서술이다.
   assert.doesNotMatch("2008년 위기를 겪었던 투자자들이 있다.", FABRICATED_EXPERIENCE_RE);
+
+  // 없는 이미지를 말로 가리키는 표현도 같은 성질의 금지다(§4-4). AI 생성 이미지에는 읽을
+  // 수 있는 숫자가 없어서, 이 표현이 남으면 없는 것을 가리키는 글이 된다.
+  for (const pointing of ["아래 표에서 확인할 수 있다.", "위 그래프를 보면 흐름이 보인다.", "그래프를 보면 방향이 갈린다."]) {
+    assert.match(pointing, IMAGE_POINTING_RE, `이미지 지시 표현을 놓쳤다: ${pointing}`);
+  }
+  assert.doesNotMatch("아래에서 조건을 하나씩 짚는다.", IMAGE_POINTING_RE);
 }
 
 function testTopicUniverseStore() {
@@ -4153,21 +3887,18 @@ function testTopicUniverseStore() {
     const insertTopic = conn.prepare("INSERT INTO topics (title, category) VALUES (?, '금융·재테크::예적금·파킹통장')");
     const topicOne = Number(insertTopic.run("shadow one").lastInsertRowid);
     const topicTwo = Number(insertTopic.run("shadow two").lastInsertRowid);
-    // 분량 계약. 2,400~3,200자 밴드 밖은 벤치마크 실측(중앙값 2,747자, §4-2)에서 벗어난다.
-    assert.throws(
-      () => insertTopicBlueprint(conn, topicOne, {
-        ...blueprint,
-        structureArchetype: { ...blueprint.structureArchetype, targetChars: 1800 },
-      }),
-      /전개 단계·분량·인용 예산/
-    );
+    // **분량 계약 검사를 지웠다(2026-08-14).** 전에는 `targetChars`가 2,400~3,200 밖이면
+    // 여기서 던졌다. `targetChars`는 이제 이미지 장수 산정용 기준값이라(`topic-universe.ts`
+    // 위쪽 주석) 저장을 막을 이유가 없다. 단계 수·인용 예산은 계속 막는다 — 그건 분량이
+    // 아니라 **구조**이고, 어긋나면 빈 전개 단계가 프롬프트에 들어간다.
+    //
     // 인용 예산 상한. `quoteBudget`이 커지면 편당 인용구가 여러 개가 된다(§3-1: 실측 0건).
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
         ...blueprint,
         structureArchetype: { ...blueprint.structureArchetype, quoteBudget: 5 },
       }),
-      /전개 단계·분량·인용 예산/
+      /전개 단계·인용 예산/
     );
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
@@ -4218,20 +3949,9 @@ function testTopicUniverseStore() {
       }),
       /전개 단계 계획/
     );
-    // 문단 0개 단계. 크래시가 아니라 그 단계가 프롬프트에서 조용히 사라지는 실패다.
-    assert.throws(
-      () => insertTopicBlueprint(conn, topicOne, {
-        ...plannedBlueprint,
-        structureArchetype: {
-          ...plannedBlueprint.structureArchetype,
-          sectionPlan: {
-            ...sectionPlan,
-            sections: sectionPlan.sections.map((section, index) => index === 0 ? { ...section, paragraphCount: 0 } : section),
-          },
-        },
-      }),
-      /전개 단계 계획/
-    );
+    // **문단 0개 검사를 지웠다(2026-08-14).** `paragraphCount`가 `SectionStructureItem`에서
+    // 사라졌으므로(`topic-universe.ts`) 0이 될 수 있는 필드 자체가 없다. 단계가 프롬프트에서
+    // 조용히 사라지는 실패는 위의 **단계 이름·단계 수 대조**가 계속 막는다.
     assert.throws(
       () => insertTopicBlueprint(conn, topicOne, {
         ...blueprint,
@@ -4361,7 +4081,7 @@ async function testDraftRouteExperienceMetadata() {
     const draft = conn.prepare(
       `INSERT INTO drafts (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at)
        VALUES (?, ?, ?, '', '', ?, datetime('now'))`
-    ).run(topicId, SAMPLE_TITLE, blueprintQualityBody(), SAMPLE_CATEGORY);
+    ).run(topicId, SAMPLE_TITLE, SAMPLE_BODY_MD, SAMPLE_CATEGORY);
     const draftId = Number(draft.lastInsertRowid);
 
     const getResponse = await getDraft(new Request(`http://localhost/api/drafts/${draftId}`), {
@@ -4378,17 +4098,17 @@ async function testDraftRouteExperienceMetadata() {
     const patchResponse = await patchDraft(new Request(`http://localhost/api/drafts/${draftId}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ body_md: blueprintQualityBody(), narrative_metadata: { archetype: "숫자검증" } }),
+      body: JSON.stringify({ body_md: SAMPLE_BODY_MD, narrative_metadata: { archetype: "숫자검증" } }),
     }), { params: Promise.resolve({ id: String(draftId) }) });
     const patchPayload = await patchResponse.json() as {
-      quality_report: string;
+      title_candidates: string;
       narrative_metadata: ReturnType<typeof buildNarrativeMetadata> | null;
     };
     assert.equal(patchPayload.narrative_metadata?.archetype, SAMPLE_ARCHETYPES.narrative);
-    const quality = JSON.parse(patchPayload.quality_report) as ReturnType<typeof analyzeDraftQuality>;
-    // 새 골격의 정상값 — 소제목 0개, 인용 예산 안, 각도 이행 확인.
-    assert.equal(quality.checks.find((check) => check.label === "소제목 절제")?.message, "소제목 없음(기본 골격)");
-    assert.equal(quality.checks.find((check) => check.label === "서술 각도")?.status, "good");
+    // 채점 결과 대신 **제목 후보만** 돌아온다(content-quality.ts 위쪽 주석). 저장할 때마다
+    // 다시 만드는 이유는 제목을 고치면 그 제목이 후보 목록의 기준점이기 때문이다.
+    const candidates = JSON.parse(patchPayload.title_candidates) as { title: string }[];
+    assert.ok(Array.isArray(candidates) && candidates.length > 0, "PATCH가 제목 후보를 돌려주지 않았다");
 
     // 본문 없이 metadata만 보내는 요청은 DB를 건드리지 않고 metadata만 돌려준다.
     const metadataOnlyResponse = await patchDraft(new Request(`http://localhost/api/drafts/${draftId}`, {
@@ -5569,7 +5289,7 @@ function testDraftPromptCarriesEvidence() {
       recentArchetypes: [],
       intent: baseBlueprint.intent,
     }),
-    { targetChars: structure.targetChars, totalImages: blueprint.visualPlan.expectedTotalImages }
+    { totalImages: blueprint.visualPlan.expectedTotalImages }
   );
   const topic = {
     id: 1,
@@ -5902,7 +5622,6 @@ function testPhaseHeadingCoverage() {
         !section.focus.includes("단계의 핵심을"),
         `${structure.label}의 ${section.stage} 단계가 폴백 지시문을 받았다: ${section.focus}`
       );
-      assert.ok(section.paragraphCount > 0, `${structure.label}의 ${section.stage} 단계에 문단이 배정되지 않았다`);
     }
     // 인용 예산은 **한 단계에만** 몰린다(§3-1: 벤치마크 20편 인용구 0건, 있어도 원문 한 곳).
     assert.equal(
@@ -6096,15 +5815,8 @@ async function testNoGreeting() {
     );
   }
 
-  // 4 — 품질검사의 `첫 5줄 후킹`은 인사말 필터 없이도 짧은 도입을 잡는다. 필터가 있던 시절엔
-  // 인사말 3줄이 줄 수를 채워, 걷어내지 못하면 짧은 도입이 good으로 통과했다.
-  const shortIntro = analyzeDraftQuality({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    bodyMd: "파킹통장 금리를 확인했습니다.\n조건을 비교했습니다.",
-  });
-  assert.equal(shortIntro.checks.find((c) => c.label === "첫 5줄 후킹")?.status, "warn");
-  assert.equal(shortIntro.checks.find((c) => c.label === "첫 5줄 후킹")?.message, "도입부가 짧음");
+  // 4 — 여기 있던 `첫 5줄 후킹` 단정을 지웠다(2026-08-14). 초안 채점이 없어졌다
+  // (content-quality.ts 위쪽 주석). 도입이 짧은지는 이제 사람이 미리보기에서 본다.
 
   // 5 — 발행기가 **첫 문단 뒤**에서 본문을 잘라 대표 이미지를 끼운다.
   // `splitIntroAfterFirstBlock()`은 비공개이므로 `buildBodyBlocks()`로 확인한다.

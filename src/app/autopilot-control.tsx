@@ -24,7 +24,6 @@ interface AutopilotPreview {
   review: number;
   reviewDone: number;
   scheduled: number;
-  lowQualityReview: number;
   metricsCoverage: number;
   measuredPosts: number;
   publishedWithUrl: number;

@@ -4,7 +4,6 @@ import {
   normalizeIntroForCompare,
   type RecentTitleIntroSnapshot,
 } from "./content-studio";
-import { CHARS_PER_PARAGRAPH } from "./section-structure";
 import {
   NARRATIVE_ARCHETYPES,
   INTRO_ARCHETYPES,
@@ -321,25 +320,25 @@ function assertTopicBlueprint(blueprint: TopicBlueprintShadow): void {
   if (blueprint.schemaVersion !== 1 || requiredStrings.some((value) => !value.trim())) {
     throw new Error("토픽 Blueprint 필수 metadata가 비어 있거나 지원하지 않는 schema version입니다.");
   }
+  // **분량·문단 수 검사를 지웠다(2026-08-14).** `targetChars`가 2,400~3,200 밖이면
+  // 던지던 조건과, 단계별 `paragraphCount` 합이 `targetChars ÷ 125`의 ±20% 밖이면 던지던
+  // 조건이 여기 있었다. 두 밴드 자체가 없어졌으므로(`section-structure.ts` 위쪽 주석) 검산할
+  // 대상이 없다. 남은 것은 **구조 무결성**이다 — 저장된 계획이 실제 골격과 같은 단계를
+  // 갖는지, 인용 예산 합이 맞는지. 이건 콘텐츠 제한이 아니라 데이터가 깨졌는지 보는 것이고,
+  // 어긋나면 프롬프트에 빈 단계가 들어가므로 조용히 폴백시킬 수 없다.
   const structure = blueprint.structureArchetype;
   if (
     !Number.isInteger(structure.stageCount) ||
     !Number.isInteger(structure.targetChars) ||
     !Number.isInteger(structure.quoteBudget) ||
     structure.stageCount < 3 || structure.stageCount > 6 ||
-    structure.targetChars < 2400 || structure.targetChars > 3200 ||
     structure.quoteBudget < 0 || structure.quoteBudget > 2
   ) {
-    throw new Error("토픽 Blueprint가 전개 단계·분량·인용 예산 계약을 충족하지 않습니다.");
+    throw new Error("토픽 Blueprint가 전개 단계·인용 예산 계약을 충족하지 않습니다.");
   }
   const sectionPlan = structure.sectionPlan;
   if (sectionPlan) {
     const sections = sectionPlan.sections;
-    // 문단 총합이 목표 분량과 맞는지 본다. 계수는 `section-structure.ts`에서 가져온다 —
-    // 숫자를 여기 다시 적으면 계수를 올릴 때 이 게이트만 옛 값에 남아, 정상적으로 만든
-    // 계획이 계약 위반으로 던져진다. 반올림 오차와 단계 수 하한 보정이 있으므로 ±20% 폭을 준다.
-    const totalParagraphs = sections.reduce((sum, section) => sum + section.paragraphCount, 0);
-    const expectedParagraphs = Math.round(structure.targetChars / CHARS_PER_PARAGRAPH);
     if (
       sectionPlan.schemaVersion !== 1 ||
       sectionPlan.archetypeId !== structure.id ||
@@ -351,11 +350,8 @@ function assertTopicBlueprint(blueprint: TopicBlueprintShadow): void {
         section.index !== index ||
         !section.stage.trim() ||
         !section.focus.trim() ||
-        !Number.isInteger(section.paragraphCount) || section.paragraphCount < 1 ||
         !Number.isInteger(section.quoteBudget) || section.quoteBudget < 0) ||
-      sections.reduce((sum, section) => sum + section.quoteBudget, 0) !== structure.quoteBudget ||
-      totalParagraphs < Math.floor(expectedParagraphs * 0.8) ||
-      totalParagraphs > Math.ceil(expectedParagraphs * 1.2)
+      sections.reduce((sum, section) => sum + section.quoteBudget, 0) !== structure.quoteBudget
     ) {
       throw new Error("토픽 Blueprint의 전개 단계 계획이 구조 계약과 일치하지 않습니다.");
     }
