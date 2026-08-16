@@ -252,6 +252,25 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
       studioSelection = null;
     }
+    // **폴백을 화면에 띄운다.** 스튜디오가 폴백하면 제목과 도입 두 문단이 통째로
+    // `buildFallbackStudioCandidates()`의 조립 문장이 된다 — `○○은 조건과 기준이 자료마다
+    // 다르게 정리돼 있다` + `구성 요소는 자료마다 기준이 다르다…`. 정보가 0인 문단이고
+    // 사건도 날짜도 없는데, **형태 검사는 전부 통과한다**(인사말·소제목·경어체·이미지
+    // 지시가 없으므로). 그래서 지금까지 `detail.studioFallback`에만 남고 발행 직전까지
+    // 아무도 몰랐다(draft 8). 초안 생성은 계속하되 검수자가 알고 보게 만든다.
+    if (studioSelection == null || studioSelection.fallback) {
+      const reason = studioSelection?.fallbackReason ?? "스튜디오 호출 자체가 실패";
+      emitProgress(job, "notice", {
+        message: `⚠️ 제목·도입 후보 생성 실패 → 폴백 문구로 씁니다 (${reason}). 도입 두 문단을 직접 고쳐야 합니다.`,
+      });
+      logOperation({
+        kind: "draft",
+        status: "warn",
+        message: "제목·도입 스튜디오 폴백",
+        topicId: topic.id,
+        detail: { reason },
+      });
+    }
 
     const userPrompt = buildDraftUserPrompt(
       topic,

@@ -709,9 +709,17 @@ function GenerationChoicesPanel({ choices, draft }: { choices: ContentStudioSele
           {editedAfterGeneration && <Badge tone="info">생성 후 편집됨</Badge>}
         </div>
       </div>
-      {choices.fallback && choices.fallbackReason && (
-        <p className="mb-3 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-relaxed text-warn-fg">
-          fallback 사유: {choices.fallbackReason}
+      {/* 폴백은 **읽고 나서 뭘 해야 하는지**까지 적는다. 이전에는 사유 문자열만 띄웠는데,
+          그 문자열이 `root는 version="1"인 candidates여야 합니다` 류의 파서 메시지라
+          검수자가 자기 할 일로 읽지 못했다. 폴백일 때 제목과 도입 두 문단은 소재와 무관한
+          조립 문장이고(`buildFallbackStudioCandidates()`), 형태 검사는 전부 통과하므로
+          여기서 말해주지 않으면 그대로 발행된다(draft 8). */}
+      {choices.fallback && (
+        <p role="alert" className="mb-3 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-relaxed text-warn-fg">
+          <span className="font-bold">제목·도입을 직접 고쳐야 합니다.</span> 후보 생성이 실패해
+          제목과 첫 두 문단이 소재와 무관한 기본 문구로 채워졌습니다. 사건(날짜·주체·무슨 일)이
+          빠져 있으니 본문 앞부분을 보고 다시 쓰세요.
+          {choices.fallbackReason && <span className="mt-1 block font-mono opacity-80">{choices.fallbackReason}</span>}
         </p>
       )}
       <div className="grid gap-3 text-xs">

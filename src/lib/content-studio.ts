@@ -1,6 +1,9 @@
 import { OVERCLAIM_RE } from "./content-quality";
 import { withJosa } from "./josa";
 import { INTRO_ARCHETYPES, TITLE_ARCHETYPES } from "./topic-universe";
+// 패턴어 목록. `topic-dedupe.ts`는 import가 없는 순수 모듈이라 클라이언트 번들
+// 경계(edit/[id]/page.tsx → content-studio.ts)를 넘지 않는다.
+import { WEAK_TOKENS } from "./topic-dedupe";
 
 export interface RecentTitleIntroSnapshot {
   title: string;
@@ -415,6 +418,24 @@ function entityNames(context: ContentStudioContext): string[] {
     : [context.entity.canonicalName, ...(context.entity.aliases ?? [])];
 }
 
+/**
+ * 후보 문장이 이 글의 실체를 가리키는가.
+ *
+ * ⚠️ **패턴어를 뺀 뒤에 비율을 잰다.** 실체 이름에는 `금통위 일정`·`전세대출 조건`처럼
+ * 뒤에 패턴어(`일정`·`조건`·`방법`)가 붙어 오는 경우가 많다. 그걸 소재 토큰으로 세면
+ * 2토큰 실체에서 임계 0.6이 **양쪽 다 있어야 참**이 되고, 실체의 알맹이를 정확히 집은
+ * 후보가 패턴어 한 개 때문에 탈락한다.
+ *
+ * 실측(2026-08-16, topic 7 `금통위 일정`): 모델이 낸 도입 5개가 전부
+ * `hook must contain the entity or keyword tokens`로 탈락했다. 탈락한 hook은
+ * `8월 13일 한은 금통위 본회의가 비통방으로 열렸다.` — **§4-2가 요구하는 날짜+주체+무슨 일**
+ * 그 자체였고, `일정` 대신 `본회의`라고 썼다는 것이 유일한 차이였다. 제목 12개 중 8개도
+ * 같은 이유로 `entity is required`였다. 그래서 폴백 템플릿이 선택되고, 정보가 0인 도입
+ * 두 문단이 형태 검사를 모두 통과한 채 발행 직전까지 갔다(draft 8·10).
+ *
+ * 패턴어 판정은 `topic-dedupe.ts`의 `WEAK_TOKENS`를 그대로 쓴다. 목록을 여기 복제하면
+ * 두 판단이 갈라지고, 갈라진 쪽이 바로 이 버그다.
+ */
 function containsEntity(value: string, context: ContentStudioContext): boolean {
   const valueCompact = normalizedDuplicateKey(value);
   const valueTokens = tokens(value);
@@ -423,9 +444,15 @@ function containsEntity(value: string, context: ContentStudioContext): boolean {
     if (!entityCompact) return false;
     if (valueCompact.includes(entityCompact)) return true;
     const entityTokens = tokens(name);
-    if (entityTokens.length > 1) {
-      const matched = entityTokens.filter((token) => valueTokens.includes(token)).length;
-      if (matched / entityTokens.length >= 0.6) return true;
+    // 패턴어만으로 이뤄진 실체(`금리`, `조건`)는 소재 토큰이 남지 않으므로 원래 목록을
+    // 그대로 쓴다 — 그때는 패턴어가 그 실체의 알맹이다.
+    const strongTokens = entityTokens.filter((token) => !WEAK_TOKENS.has(token));
+    const judged = strongTokens.length > 0 ? strongTokens : entityTokens;
+    if (judged.length > 1) {
+      const matched = judged.filter((token) => valueTokens.includes(token)).length;
+      if (matched / judged.length >= 0.6) return true;
+    } else if (judged.length === 1) {
+      if (valueTokens.includes(judged[0])) return true;
     }
     return valueTokens.some((token) => token.length >= 4 && entityCompact.startsWith(normalizedDuplicateKey(token)));
   });

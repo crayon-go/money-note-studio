@@ -105,12 +105,35 @@ intro ${INTRO_ARCHETYPES.length}개: ${INTRO_ARCHETYPES.join(", ")}
 }
 
 async function defaultGenerate(request: CandidateGenerationRequest): Promise<string> {
-  const response = await anthropic().messages.create({
+  // **`messages.stream`을 쓴다(`create`가 아니다).** `max_tokens`를 32,000으로 올린 뒤
+  // non-streaming `create`가 SDK 단계에서 사전 거부됐다 —
+  // `Streaming is required for operations that may take longer than 10 minutes`.
+  // SDK가 max_tokens로 소요 시간을 추정해 던지는 것이라 응답을 기다리지도 않는다.
+  // 그 예외는 다시 폴백으로 흘러서, 상한을 올린 조치가 **폴백률을 100%로 만들었다**.
+  // 본문 작가(`draft-generation.ts`)가 이미 stream을 쓰는 것과 같은 이유다.
+  const stream = anthropic().messages.stream({
     model: request.model,
     max_tokens: request.maxTokens,
     system: request.system,
     messages: [{ role: "user", content: request.prompt }],
   }, { signal: request.signal });
+  const response = await stream.finalMessage();
+  // **`max_tokens`에 걸려 잘린 응답을 XML 파서에게 넘기지 않는다.** 잘리면 파서는
+  // `root는 version="1"인 candidates여야 합니다`로 실패하는데(앵커가 `$`라
+  // `</candidates>`가 없으면 매칭이 안 된다), 그 메시지는 **XML 형식이 틀렸다는 뜻으로
+  // 읽힌다.** 실제 원인은 형식이 아니라 길이이므로 다음 사람이 프롬프트의 schema 예시를
+  // 들여다보게 되고, 거기엔 고칠 것이 없다.
+  //
+  // 실측(2026-08-16): 같은 프롬프트로 6회 호출했을 때 XML 본문은 1,586~3,124자로 거의
+  // 일정한데 출력 토큰이 3,864~10,658로 3배 요동쳤다. 차이는 전부 thinking이고,
+  // `max_tokens`는 thinking+텍스트 **합계** 상한이라 thinking이 길게 도는 회차만 잘린다.
+  // 즉 **간헐적으로만** 폴백하고, 폴백한 초안은 형태 검사를 다 통과하므로 눈에 띄지 않는다.
+  // draft 8이 그렇게 나왔다 — 제목과 도입 두 문단이 통째로 폴백 템플릿이었다.
+  if (response.stop_reason === "max_tokens") {
+    throw new Error(
+      `후보 응답이 max_tokens(${request.maxTokens})에 걸려 잘렸습니다 — 출력 ${response.usage.output_tokens}토큰.`
+    );
+  }
   return response.content
     .filter((block) => block.type === "text")
     .map((block) => (block as { text: string }).text)
@@ -141,9 +164,11 @@ export async function generateContentStudioSelection({
       prompt: buildContentStudioCandidatePrompt(context, evidencePrompt),
       model: CONTENT_STUDIO_MODEL_ID,
       // Sonnet 5는 thinking이 기본 on이고 max_tokens가 thinking+텍스트 합계 상한이다.
-      // 후보 XML 자체는 ~2000토큰인데 thinking까지 합치면 4000을 거의 다 쓴다(실측 3499).
-      // 잘리면 XML 파싱 실패 → fallback으로 새므로 여유를 크게 둔다(상한이라 미사용분 과금 ❌).
-      maxTokens: 12000,
+      // 후보 XML 자체는 ~2000토큰인데 thinking 몫이 회차마다 크게 흔들린다 —
+      // 같은 프롬프트 6회에서 출력 총량이 3,864~10,658토큰이었다(2026-08-16 실측).
+      // 12,000은 그 최댓값과 12%밖에 안 떨어져 있어서 **간헐적으로 잘렸다**.
+      // 여유를 3배로 둔다(상한이라 미사용분 과금 ❌).
+      maxTokens: 32000,
       signal,
     });
     return createContentStudioSelection(

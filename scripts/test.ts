@@ -4638,6 +4638,54 @@ function testContentStudioScoring() {
   // 지금은 서술 각도의 표지·근거 축이 도입에 나타났는지를 본다(narrative-archetypes.ts).
   assert.ok(intros.find((item) => item.id === "assigned")!.reasons.some((reason) => reason.includes("narrative signal")));
   assert.ok(intros.find((item) => item.id === "recent")!.reasons.some((reason) => reason.includes("recent similarity")));
+
+  // **실체 이름 뒤의 패턴어를 소재로 세지 않는다.** `금통위 일정`처럼 실체가
+  // `소재 + 패턴어` 2토큰이면, 이전 판정은 임계 0.6에서 **양쪽 다** 있어야 참이었다.
+  // 그래서 `일정`을 `본회의`라고 쓴 후보가 전부 탈락했다 — 실측(2026-08-16, topic 7)에서
+  // 모델이 낸 제목 12개 중 8개가 `entity is required`, 도입 5개는 전부
+  // `hook must contain the entity or keyword tokens`였고, 탈락한 hook은
+  // `8월13일 한국은행 금통위 본회의가 비통방으로 열렸다.` — §4-2가 요구하는
+  // 날짜+주체+무슨 일 그 자체였다. 그러면 폴백 템플릿이 선택되고, **정보가 0인 도입
+  // 두 문단이 형태 검사를 전부 통과한 채** 발행 직전까지 간다(draft 8·10이 그랬다).
+  const weakTailContext = contentStudioContext({
+    primaryQuery: "금통위 일정",
+    entity: "금통위 일정",
+    assignedIntroArchetype: "사건제시",
+  });
+  const weakTailTitles = scoreTitleCandidates([
+    { id: "synonym-tail", text: "8월13일 금통위 본회의 이후 남은 회의는 언제", archetype: "질문형" },
+    { id: "unrelated", text: "광복절 연휴 앞둔 채권시장 전강후약 흐름 정리", archetype: "질문형" },
+  ], weakTailContext);
+  assert.equal(
+    weakTailTitles.find((item) => item.id === "synonym-tail")!.rejected,
+    false,
+    "실체의 패턴어 꼬리(`일정`)를 다른 말로 쓴 제목이 탈락하면 폴백 제목이 발행된다"
+  );
+  // 소재 토큰(`금통위`)이 아예 없는 후보는 계속 탈락해야 한다 — 완화가 아니라 교정이다.
+  assert.equal(weakTailTitles.find((item) => item.id === "unrelated")!.rejected, true);
+  const weakTailIntros = scoreIntroCandidates([
+    {
+      id: "event-hook",
+      hook: "8월13일 한국은행 금통위 본회의가 비통방으로 열렸다.",
+      lead: "이번 회의 이후 채권시장은 다음 회의를 향한 경계감을 이어갔다. 시장에서는 8월 경제전망의 조정 폭을 관건으로 봤다. 남은 회의 일정은 기준금리 경로를 가늠하는 기준이 된다.",
+      archetype: "사건제시",
+    },
+  ], weakTailContext);
+  assert.equal(
+    weakTailIntros[0].rejected,
+    false,
+    "날짜+주체+무슨 일을 담은 hook이 패턴어 하나 때문에 탈락하면 정보가 0인 폴백 도입이 발행된다"
+  );
+
+  // 패턴어**만**으로 된 실체(`금리`)는 그 패턴어가 알맹이다. 완화가 여기까지 번지면
+  // 아무 금융 문장이나 실체를 담은 것으로 통과한다.
+  const weakOnlyContext = contentStudioContext({ primaryQuery: "금리", entity: "금리" });
+  const weakOnly = scoreTitleCandidates([
+    { id: "has", text: "금리 결정 구조를 단계별로 짚어보면 무엇이 남는가", archetype: "질문형" },
+    { id: "hasnt", text: "청약 가점 계산 방식을 단계별로 짚어보면 어떻게 되나", archetype: "질문형" },
+  ], weakOnlyContext);
+  assert.equal(weakOnly.find((item) => item.id === "has")!.rejected, false);
+  assert.equal(weakOnly.find((item) => item.id === "hasnt")!.rejected, true);
 }
 
 function testContentStudioSelection() {
@@ -4896,7 +4944,15 @@ async function testContentStudioGenerationAdapter() {
     generate: async (request) => {
       requests++;
       assert.equal(request.model, CONTENT_STUDIO_MODEL_ID);
-      assert.ok(request.maxTokens <= 12000);
+      // **하한을 단정한다(상한이 아니다).** 이전에는 `<= 12000`이었는데, 그 12,000이
+      // 실제로 잘림을 냈다 — Sonnet 5의 thinking이 회차마다 흔들려서 출력 총량이
+      // 3,864~10,658토큰까지 갔고(2026-08-16 실측), 상한과 12%밖에 안 떨어져 있어
+      // 간헐적으로 XML이 `</candidates>` 없이 끊겼다. 그때 폴백한 초안은 형태 검사를
+      // 전부 통과하므로 발행 직전까지 안 보인다. 여유를 좁히는 방향을 이 단정이 막는다.
+      assert.ok(
+        request.maxTokens >= 24000,
+        `후보 생성 max_tokens가 ${request.maxTokens}로 좁다 — thinking 몫까지 합친 상한이라 잘림이 폴백으로 새어 나간다`
+      );
       return contentStudioXml();
     },
   });
@@ -4917,6 +4973,33 @@ async function testContentStudioGenerationAdapter() {
   });
   assert.equal(invalid.fallback, true);
   assert.match(invalid.fallbackReason ?? "", /root/);
+
+  // **`stop_reason === "max_tokens"`를 파서에 넘기지 않는다.** 잘린 XML은 파서에서
+  // `root는 version="1"인 candidates여야 합니다`로 실패하는데(앵커가 `$`다), 그 메시지는
+  // 형식 오류로 읽혀서 프롬프트의 schema 예시를 들여다보게 만든다 — 거기엔 고칠 것이
+  // 없고 실제 원인은 길이다. `defaultGenerate`는 export하지 않으므로 소스로 단정한다.
+  const generationSource = await fs.readFile(path.join(process.cwd(), "src/lib/content-studio-generation.ts"), "utf8");
+  assert.match(
+    generationSource,
+    /stop_reason === "max_tokens"[\s\S]{0,400}?throw new Error/,
+    "후보 응답이 max_tokens로 잘렸을 때 던지지 않으면 폴백 사유가 형식 오류로 위장된다"
+  );
+
+  // 폴백이 화면에 보여야 한다. 폴백하면 제목과 도입 두 문단이 소재와 무관한 조립 문장이
+  // 되는데 형태 검사(인사말·소제목·경어체·이미지 지시)는 전부 통과하므로, 알려주지
+  // 않으면 그대로 발행된다 — draft 8이 그랬다.
+  const draftSource = await fs.readFile(path.join(process.cwd(), "src/lib/draft-generation.ts"), "utf8");
+  assert.match(
+    draftSource,
+    /studioSelection == null \|\| studioSelection\.fallback[\s\S]{0,600}?emitProgress\(job, "notice"/,
+    "스튜디오 폴백을 SSE notice로 알리지 않으면 검수자가 폴백 문구를 그대로 발행한다"
+  );
+  const editSource = await fs.readFile(path.join(process.cwd(), "src/app/edit/[id]/page.tsx"), "utf8");
+  assert.match(
+    editSource,
+    /choices\.fallback && \([\s\S]{0,400}?role="alert"/,
+    "편집 화면의 폴백 경고에 role=\"alert\"가 없으면 스크린 리더에 전달되지 않는다"
+  );
 }
 
 async function testContentStudioGenerationAbort() {
