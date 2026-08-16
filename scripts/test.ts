@@ -5059,9 +5059,83 @@ function testTrendsNewsPhrases() {
   assert.ok(newsTitlePhrases("금리·환율 동반 상승").includes("금리 환율"));
   assert.ok(newsTitlePhrases("예금·적금 금리 비교").includes("예금 적금"));
 
+  // ── 잘린 제목의 마지막 토큰 (2026-08-16, 실측 97건 중 29건이 잘려 왔다) ──
+  //
+  // 뉴스 API가 길이 제한으로 자르므로 **낱말 중간에서 끊긴다.** 벽 규칙으로는 못 잡는다 —
+  // `갈아치`는 조사도 어미도 아니어서 문법적으로 깨끗하다.
+  for (const [title, fragment] of [
+    ["美증시 사상 최고가 갈아치...", "갈아치"],
+    ["청년 금융 핀셋지원, 시장선 ‘반신반의...", "반신반의"],
+    ["노후 준비 어쩌...", "어쩌"],
+    ["주식 열풍에 무시당했는데, 알고 보니 돈 몰리고...", "몰리고"],
+  ] as [string, string][]) {
+    assert.ok(
+      newsTitlePhrases(title).every((p) => !p.includes(fragment)),
+      `잘린 낱말이 구절로 나왔다: ${title} → ${fragment} (${JSON.stringify(newsTitlePhrases(title))})`
+    );
+  }
+
+  // 잘림표 처리는 **마지막 절까지만** 되짚는다. 제목 전체의 마지막 공백 토큰을 지우면
+  // 공백 없이 붙은 `박스권[주간외환전망`이 통째로 날아가 소재어 `박스권`까지 잃는다.
+  assert.ok(
+    newsTitlePhrases("환율 1400원 초반 박스권[주간외환전망...").some((p) => p.includes("박스권")),
+    "잘림표 처리가 앞 절의 소재어까지 먹었다"
+  );
+
+  // ── 따옴표로 감싼 개별 상품명 (콘텐츠 방침 사안 — 소음이 아니다) ──
+  //
+  // 주간 상품 소개 코너가 매주 같은 형식으로 올라온다. 이 구절이 주제 후보가 되면
+  // 그 글은 특정 상품 소개가 되고, 초안 금지 정규식들은 주제 단계를 보지 않는다.
+  for (const [title, product] of [
+    ["24개월 최고 연 4.01%…OK저축은행 'OK e-안심정기예금' 출시", "안심정기예금"],
+    ["12개월 최고 연 4.10%…대백저축은행 '애플정기예금' 판매", "애플정기예금"],
+    ["엠에스저축은행 '아이사랑 정기적금' 금리 인상", "아이사랑"],
+    ["한투운용 '한국투자법인용달러MMF', 설정액 증가", "달러MMF"],
+  ] as [string, string][]) {
+    assert.ok(
+      newsTitlePhrases(title).every((p) => !p.includes(product)),
+      `개별 상품명이 구절로 나왔다: ${title} → ${product} (${JSON.stringify(newsTitlePhrases(title))})`
+    );
+  }
+
+  // 따옴표 **밖**의 같은 말은 남는다 — `특판 정기예금`은 상품 종류를 가리키는 일반명사다.
+  // 상품명 규칙이 어미로 판정하므로 이 경계가 깨지기 쉽다.
+  assert.ok(newsTitlePhrases("특판 정기예금 출시").includes("특판 정기예금"));
+  assert.ok(newsTitlePhrases("파킹통장 금리 비교").includes("파킹통장 금리"));
+
+  // 상품명 자리는 공백이 아니라 **벽**이 된다 — 지우면 앞뒤가 이어붙어 원문에 없는
+  // 조합이 생긴다(`저축은행 출시`).
+  assert.ok(
+    newsTitlePhrases("OK저축은행 'OK e-안심정기예금' 출시").every(
+      (p) => !p.includes("저축은행 출시")
+    ),
+    "상품명을 지워서 앞뒤 토큰이 이어붙었다"
+  );
+
   // 금융 기사 판정. 이 게이트가 뒤집히면 정치·연예 제목이 트렌드 풀로 들어온다.
   assert.equal(isFinanceHeadline("한국은행 기준금리 동결"), true);
   assert.equal(isFinanceHeadline("아이돌 신곡 발표 무대"), false);
+
+  // 금융 어휘가 있어도 **기사 단위로 배제**할 것. 셋 다 실측에서 게이트를 통과했고
+  // 그 구절(`관리실 직원`·`직원 살린`)이 상위 120칸에 들어와 있었다.
+  for (const title of [
+    "'1600만원 성금' 관리실 직원 살린 '용산 50억 아파트' 근황",
+    "지상렬 사는 인천 ‘오션뷰’ 아파트는 어디[누구집]",
+    "이혼 소송 중 재산분할 대상 아파트",
+  ]) {
+    assert.equal(isFinanceHeadline(title), false, `사연·연예 기사가 통과했다: ${title}`);
+  }
+
+  // ⚠️ **여기가 배제 목록의 상한선이다.** `유류분`·`증여`·`상속`·`이혼`을 넣으면
+  // 부동산 세금·정책 카테고리의 정상 소재부터 죽는다. 목록을 넓힐 때 이 넷을 먼저 볼 것.
+  for (const title of [
+    "아들만 15억 아파트 증여, 유류분 소송 가능할까",
+    "부부 공동명의 종부세 절세 방법",
+    "상속세 개편 논의 본격화",
+    "이혼 시 국민연금 분할 청구 요건",
+  ]) {
+    assert.equal(isFinanceHeadline(title), true, `정상 금융 주제가 배제됐다: ${title}`);
+  }
 }
 
 /**
