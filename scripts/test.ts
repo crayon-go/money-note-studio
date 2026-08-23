@@ -13,7 +13,7 @@ import {
 import { buildBodyBlocks } from "../src/lib/naver-worker";
 import type { BodyImagesPayload } from "../src/lib/db";
 import { db } from "../src/lib/db";
-import { buildThumbnailTitleLines } from "../src/lib/thumbnail-overlay";
+import { buildThumbnailTitleLines, coverKickerLabel } from "../src/lib/thumbnail-overlay";
 import { normalizeNaverTags } from "../src/lib/tags";
 import { emitFinal, emitProgress, getOrCreateJob, jobKey, removeJob, subscribe, waitForJobFinal } from "../src/lib/job-registry";
 import { PATCH as patchTopic } from "../src/app/api/topics/[id]/route";
@@ -29,7 +29,7 @@ import {
 } from "../src/lib/topic-strategy";
 import { extractBlogSearchTitles, scoreBlogCompetition } from "../src/lib/naver-blog-competition";
 import { OVERCLAIM_RE, buildTitleCandidates } from "../src/lib/content-quality";
-import { SHOT_TYPE_GUIDE, buildBodyImagePrompt, buildRepresentativePrompt } from "../src/lib/thumbnails";
+import { SHOT_TYPE_GUIDE, buildBodyImagePrompt, buildRepresentativePrompt, imageSizeFor } from "../src/lib/thumbnails";
 import { loadSceneRoleResolver } from "../src/lib/image-scene-roles";
 import { analyzeTemplateRisk, safeCommentTemplates, summarizeTemplateRisks } from "../src/lib/neighbor-template-quality";
 import { isAccountLevelCommentBlock, pickCommentTemplate } from "../src/lib/naver-neighbor-comment";
@@ -250,6 +250,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "markdown: normalizes generated draft markdown", fn: testMarkdownNormalize },
   { name: "markdown: detects replacement chars without repairing them", fn: testReplacementCharDetection },
   { name: "thumbnail: creates stable title lines", fn: testThumbnailTitleLines },
+  { name: "thumbnail: cover caption stays editorial", fn: testCoverCaptionStyle },
   { name: "tags: removes spaces for naver tags", fn: testNaverTags },
   { name: "naver-worker: builds body blocks with image inserts and no stickers", fn: testBodyBlocks },
   { name: "naver-publisher: treats required image insertion as blocking", fn: testPublisherImageContract },
@@ -1109,31 +1110,50 @@ function testReplacementCharDetection() {
   assert.equal(findReplacementChars(normalized).length, 1, "정규화가 깨진 문자를 조용히 지웠다");
 }
 
+/**
+ * 자막 줄 나누기.
+ *
+ * **2026-08-23부터 짧은 제목은 2줄이다.** 이전에는 모든 제목이 3줄이었는데, 그건 하단 50%를
+ * 덮는 검정 박스를 글자로 꽉 채우려던 선택의 부산물이었다. 그라디언트 스크림에는 그 압박이
+ * 없고, 줄이 적을수록 표지처럼 읽힌다(`TWO_LINE_MAX_UNITS = 24`).
+ */
 function testThumbnailTitleLines() {
+  // 시각폭 24 이하 → 2줄.
   assert.deepEqual(
     buildThumbnailTitleLines("파킹통장 금리와 이자 지급일, 세금까지 알아봐요"),
-    ["파킹통장 금리와", "이자 지급일,", "세금까지 알아봐요"]
-  );
-  assert.deepEqual(
-    buildThumbnailTitleLines("청년도약계좌 조건과 신청 방법, 소득 기준 걱정되는 분들께"),
-    ["청년도약계좌 조건과", "신청 방법, 소득 기준", "걱정되는 분들께"]
+    ["파킹통장 금리와 이자", "지급일, 세금까지 알아봐요"]
   );
   assert.deepEqual(
     buildThumbnailTitleLines("전세대출 금리 고르는 법, 변동형 고정형 비교"),
-    ["전세대출 금리", "고르는 법, 변동형", "고정형 비교"]
+    ["전세대출 금리 고르는", "법, 변동형 고정형 비교"]
   );
   assert.deepEqual(
     buildThumbnailTitleLines("ISA 계좌 추천, 수수료 낮은 증권사 고르는 법"),
-    ["ISA 계좌 추천,", "수수료 낮은", "증권사 고르는 법"]
+    ["ISA 계좌 추천, 수수료", "낮은 증권사 고르는 법"]
+  );
+  assert.deepEqual(
+    buildThumbnailTitleLines("연말정산 환급금과 신청방법, 놓친 공제 챙겨도 될까"),
+    ["연말정산 환급금과 신청방법,", "놓친 공제 챙겨도 될까"]
+  );
+  assert.deepEqual(
+    buildThumbnailTitleLines("월급 통장 잔액과 이자, 파킹통장 신호일 수 있어요"),
+    ["월급 통장 잔액과 이자,", "파킹통장 신호일 수 있어요"]
+  );
+  // 쉼표가 없는 짧은 제목 — 어절 단위로만 나뉜다.
+  assert.deepEqual(
+    buildThumbnailTitleLines("주택담보대출 중도상환 수수료 계산법"),
+    ["주택담보대출 중도상환", "수수료 계산법"]
+  );
+
+  // 시각폭 24 초과 → 3줄.
+  assert.deepEqual(
+    buildThumbnailTitleLines("청년도약계좌 조건과 신청 방법, 소득 기준 걱정되는 분들께"),
+    ["청년도약계좌 조건과", "신청 방법, 소득 기준", "걱정되는 분들께"]
   );
   // 가운뎃점이 든 긴 어절 — 첫 줄이 목표 길이를 넘겨도 어절을 쪼개지 않는다.
   assert.deepEqual(
     buildThumbnailTitleLines("건강보험 자격득실확인서 발급방법, 인터넷·주민센터 총정리"),
     ["건강보험 자격득실확인서", "발급방법, 인터넷", "주민센터 총정리"]
-  );
-  assert.deepEqual(
-    buildThumbnailTitleLines("연말정산 환급금과 신청방법, 놓친 공제 챙겨도 될까"),
-    ["연말정산 환급금과", "신청방법, 놓친", "공제 챙겨도 될까"]
   );
   assert.deepEqual(
     buildThumbnailTitleLines("은퇴 후 연금, 국민연금만으로 부족할 때 준비하는 법"),
@@ -1143,15 +1163,44 @@ function testThumbnailTitleLines() {
     buildThumbnailTitleLines("금리 인하기에 예금 만기가 올 때, 갈아타기 판단하는 법"),
     ["금리 인하기에", "예금 만기가 올 때,", "갈아타기 판단하는 법"]
   );
-  assert.deepEqual(
-    buildThumbnailTitleLines("월급 통장 잔액과 이자, 파킹통장 신호일 수 있어요"),
-    ["월급 통장 잔액과", "이자, 파킹통장", "신호일 수 있어요"]
+
+  // 카테고리 키커는 자식 이름만 쓴다. 부모까지 붙이면 키커가 제목만큼 길어져 위계가 무너진다.
+  assert.equal(coverKickerLabel("금융·재테크::절세·연말정산"), "절세·연말정산");
+  assert.equal(coverKickerLabel("경제이슈"), "경제이슈");
+  // 카테고리 없는 초안(수동 작성)도 대표 이미지가 필요하다. 빈 라벨이면 규칙선까지 그리지 않는다.
+  assert.equal(coverKickerLabel(null), "");
+  assert.equal(coverKickerLabel("   "), "");
+}
+
+/**
+ * 자막이 생활정보 블로그 어법으로 되돌아가지 않는지.
+ *
+ * `thumbnail-overlay.ts`는 2026-08-23까지 복제 원본(생활건강 블로그 스튜디오)의 파일과
+ * **바이트 단위로 같았다** — 형광 녹색 가운데 줄, 글자마다 두꺼운 검정 외곽선, 하단 50%를
+ * 덮는 불투명 검정 박스. 그 조합이 "정보 나열 블로그"의 표식이라 경제·금융 글에 얹으면
+ * 내용과 무관하게 그렇게 읽힌다.
+ *
+ * 되돌아가도 컴파일과 렌더는 통과하므로(글자는 나온다) 소스 텍스트로 고정한다.
+ */
+async function testCoverCaptionStyle() {
+  const code = stripComments(
+    await fs.readFile(path.join(process.cwd(), "src/lib/thumbnail-overlay.ts"), "utf8")
   );
-  // 쉼표가 없는 짧은 제목 — 어절 단위로만 나뉜다.
-  assert.deepEqual(
-    buildThumbnailTitleLines("주택담보대출 중도상환 수수료 계산법"),
-    ["주택담보대출", "중도상환", "수수료 계산법"]
-  );
+  assert.doesNotMatch(code, /7CFF1E/i, "형광 녹색 강조가 되살아났다");
+  assert.doesNotMatch(code, /\bstroke\b/i, "글자 외곽선이 되살아났다");
+  // 불투명 검정 박스 ❌ — 스크림은 그라디언트여야 하고 딥네이비여야 한다.
+  assert.match(code, /linearGradient/, "스크림이 그라디언트가 아니다");
+  assert.match(code, /stop-opacity="0"/, "스크림 상단이 0으로 사라지지 않는다 — 경계선이 보인다");
+  assert.doesNotMatch(code, /rgba\(0,\s*0,\s*0/, "검정 박스가 되살아났다");
+  // Black은 자획이 뭉쳐 편집 사진 위에서 무겁다. Bold + SemiBold 두 벌로 위계를 만든다.
+  assert.match(code, /Pretendard-Bold\.otf/, "제목 웨이트가 Bold가 아니다");
+  assert.match(code, /Pretendard-SemiBold\.otf/, "키커 웨이트가 없다 — 한 벌이면 키커가 제목 축소판이 된다");
+  assert.doesNotMatch(code, /Pretendard-Black\.otf/, "Black 웨이트가 되살아났다");
+  // 폰트 파일이 실제로 있어야 한다. 없으면 던지지 않고 시스템 폰트로 렌더돼(굵기만 어긋난다)
+  // 눈으로만 잡히는 실패가 된다.
+  for (const file of ["Pretendard-Bold.otf", "Pretendard-SemiBold.otf"]) {
+    await fs.access(path.join(process.cwd(), "assets", "fonts", file));
+  }
 }
 
 function testNaverTags() {
@@ -2462,12 +2511,32 @@ function testImagePrompts() {
   assert.match(cover, /허위 정보가 되므로/);
   // 과열 자극 소재 금지 — 유사투자자문 소지를 피하는 톤이 이미지에도 걸린다.
   assert.match(cover, /돈다발·금괴/);
+  // ⚠️ **되돌아가기 금지 목록**. 이 줄이 없으면 모델은 "경제·금융 블로그"라는 말만 보고
+  // 학습 분포의 중앙값(따뜻한 원목 책상 위 생활 소품)으로 돌아간다 — 실측한 실패 양상이
+  // 정확히 그것이었다. 카테고리 문구를 아무리 다듬어도 이 줄 없이는 되돌아간다.
+  assert.match(cover, /원목 책상/);
+  assert.match(cover, /머그컵과 커피/);
+  assert.match(cover, /돼지 저금통/);
 
-  // `categoryVisualGuide()`가 **대분류 폴백이 아니라 카테고리별 분기**로 들어갔는지 본다.
+  // 시각 정체성은 대표·본문이 **같은 상수**를 받아야 한다. 한쪽만 바뀌면 한 글 안에서
+  // 대표와 본문이 다른 블로그 사진처럼 보인다.
+  assert.match(cover, /시각 정체성\(모든 컷 공통\):/);
+  assert.match(cover, /editorial finance photography/);
+  assert.match(cover, /밝고 친근한 생활정보 스톡사진 ❌/);
+
+  // ⚠️ **자막 자리를 비우라는 요구**. 이전 프롬프트는 정반대를 지시했다("하단에 빈 단색
+  // 영역이나 자막용 여백을 만들지 마") — 하단 절반을 불투명 검정 박스로 덮었으니 사진이
+  // 무엇이든 상관없었다. 새 자막은 그라디언트 스크림이라 사진이 그대로 비치고, 아래가
+  // 복잡하면 흰 글자가 디테일에 섞여 읽히지 않는다. 이 조항이 빠지면 조용히 그렇게 된다.
+  assert.match(cover, /화면 아래 1\/3은 조용하게 비워 둔다/);
+  assert.match(cover, /정사각 구도/);
+
+  // `categoryVisual()`이 **대분류 폴백이 아니라 카테고리별 분기**로 들어갔는지 본다.
   // 폴백으로 새면 12개 카테고리가 전부 같은 장면 지시를 받는데, 크래시가 없어서 눈에 안 띈다.
-  assert.match(cover, /시각 방향: /);
-  assert.match(cover, /창가의 커피와 노트/);
-  assert.doesNotMatch(cover, /돈과 계획을 떠올리게 하는/);
+  // (SAMPLE_CATEGORY = 경제이슈::금리·환율 → 금리 분기)
+  assert.match(cover, /이 컷의 방향\(컨셉추얼 스틸라이프\): /);
+  assert.match(cover, /기울어진 면 위에서 균형을 잡는 금속 구/);
+  assert.doesNotMatch(cover, /기하 오브제 한두 개와 방향광이 만든 긴 그림자/);
 
   const body = buildBodyImagePrompt(
     ctx,
@@ -2476,11 +2545,30 @@ function testImagePrompts() {
   );
   assert.match(body, /섹션 내용 요약/);
   assert.match(body, /이자 지급 주기/);
-  assert.match(body, /대표 이미지와 똑같은 구도/);
+  // ⚠️ **대표와 본문은 장르가 다르다**(정물 vs 현장). 같은 장르면 한 글의 사진 여섯 장이
+  // 다시 한 덩어리로 보인다 — 결을 바꾸는 데 소재 선택보다 크게 작용한다.
+  assert.match(body, /이 컷의 방향\(현장 다큐멘터리\): /);
+  assert.match(body, /중앙은행과 금융가의 건축/);
+  assert.match(body, /대표 이미지의 스튜디오 정물과 같은 결이 되면 안 된다/);
+  assert.doesNotMatch(body, /컨셉추얼 스틸라이프/);
+  // 본문만 와이드다. 대표는 네이버 정사각 크롭 때문에 정사각으로 남긴다.
+  assert.match(body, /가로로 넓은 3:2 프레임을 꽉 쓴다/);
+  assert.doesNotMatch(body, /화면 아래 1\/3/);
   // 공통 조항은 두 빌더가 같은 상수를 공유해야 한다 — 한쪽만 바뀌면 본문 이미지에만
   // 글자가 들어가는 식으로 어긋난다.
   assert.match(body, /글자·숫자·로고·워터마크는 절대 넣지 마/);
   assert.match(body, /읽히지 않는 추상적인 선·막대의 실루엣/);
+  assert.match(body, /돈다발·금괴/);
+  assert.match(body, /원목 책상/);
+  assert.match(body, /editorial finance photography/);
+
+  // ⚠️ **크기 계약**. 대표만 정사각인 이유는 네이버 대표이미지·검색 썸네일이 정사각으로
+  // 센터 크롭되는 것이다 — 와이드로 만들면 좌우가 잘려 자막의 첫 글자·끝 글자가 사라진다.
+  // 반대로 본문을 정사각으로 되돌리면 정사각 다섯 장이 연달아 오는 배치 자체가 생활정보
+  // 블로그의 표식이 된다. 둘 다 조용한 실패라 값으로 고정한다.
+  assert.equal(imageSizeFor(-1), "1024x1024");
+  assert.equal(imageSizeFor(0), "1536x1024");
+  assert.equal(imageSizeFor(4), "1536x1024");
 
   // ⚠️ **촬영 지시가 없으면 본문 사진이 전부 같아진다** — 실측했다(창가 책상 + 신문 +
   // 안경 + 커피 + 노트 + 펜 × 5장). 카테고리 가이드는 섹션 5개에 같은 문장을 주고,

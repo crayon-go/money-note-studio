@@ -11,9 +11,9 @@ import "./globals.css";
 // MASTER.md가 권고한 Fira Sans에는 한글 글리프가 아예 없어서 UI가 전부 한국어인 이
 // 프로젝트에는 쓸 수 없다(globals.css 폰트 주석 참고).
 //
-// `assets/fonts/Pretendard-Black.otf`가 이미 번들에 있지만 그건 **썸네일 제목 오버레이
-// 전용**(sharp가 읽는다)이고 Black(900) 단일 웨이트라 본문에 못 쓴다. 서로 다른 용도의
-// 파일이므로 둘 다 유지한다.
+// `assets/fonts/Pretendard-Bold.otf`·`-SemiBold.otf`가 이미 번들에 있지만 그건 **대표
+// 이미지 자막 전용**(sharp가 읽는다)이고 단일 웨이트 OTF라 본문에 못 쓴다. 서로 다른
+// 용도의 파일이므로 양쪽을 따로 유지한다.
 const pretendard = localFont({
   src: "../../public/fonts/PretendardVariable.woff2",
   variable: "--font-pretendard",

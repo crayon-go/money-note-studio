@@ -42,6 +42,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 | 네이버 카테고리 이름 불일치 | 예외 없이 **기본 카테고리로 발행**된다. `resolveNaverCategoryNo()`가 `matched: false`를 조용히 반환. 12/12 매칭을 눈으로 확인할 것 |
 | `OVERCLAIM_RE`·`FABRICATED_EXPERIENCE_RE`·`IMAGE_POINTING_RE` | 세 정규식이 금융 문장을 못 알아보면 **금지가 조용히 통과된다**. 원금보장 표현·지어낸 1인칭 경험·없는 이미지 지시가 그대로 발행된다. 채점이 아니라 금지이므로 폴백 경로가 없어야 한다 |
 | `STAGE_FOCUS` 키 누락 | 크래시가 아니라 일반 문구로 폴백 → 그 전개 단계의 지시가 통째로 비어 LLM이 아무 내용이나 채운다 |
+| `SHOT_TYPE_GUIDE` 키 누락 | 사진은 나오고 로그도 조용한데 **그 컷만** 일반 구도로 폴백해 본문 사진이 서로 닮는다. DB에 이미 저장된 구버전 청사진이 만든 토큰(`close-up`·`overhead`…)까지 남겨 둔 이유가 이것이다 |
 | `CATEGORY_THEMES` 누락 | `theme-coverage.ts`가 `[]`를 반환해 **그 카테고리만** 테마 로테이션을 잃는다 |
 | `WEAK_TOKENS` 미교체 | 패턴어가 strong 토큰으로 남아 정상 주제가 중복으로 차단된다 |
 | 블로그 ID 빈 문자열 | `html.includes("blog.naver.com/")`가 아무 블로그에나 매칭돼 전부 "검색 노출됨"으로 기록. 관련글 링크는 `blog.naver.com//123`이 된다. 두 곳 모두 가드가 있으니 지우지 말 것 |
@@ -62,6 +63,8 @@ This version has breaking changes — APIs, conventions, and file structure may 
 **초안을 채점하지 않는다.** 점수·등급·밴드로 초안을 판정하는 코드를 전부 지웠다(`analyzeDraftQuality()`, `inspectNarrativeComposition()`, 사이드 패널의 품질 점수). 점수가 막는 것은 없었고 숫자만 목표로 읽혔다. 남은 것은 **채점이 아니라 금지** 셋이고, 세 정규식 모두 콘텐츠 안전 사안이라 완화하지 않는다: `OVERCLAIM_RE`(원금보장류 — 유사투자자문 소지), `FABRICATED_EXPERIENCE_RE`(지어낸 1인칭 경험 — 금융에서는 허위 정보), `IMAGE_POINTING_RE`(없는 이미지 지시). 출처는 감점 항목이 아니라 각 서술 각도의 `sourceAxes`로 **무엇을 확인할지 알려주는** 방향이다. `drafts.quality_report` 컬럼은 스키마 계약으로 남아 있지만 항상 NULL이다.
 
 이미지 프롬프트는 **글자를 금지**한다(제목은 sharp 오버레이로 합성하고, AI가 만든 한글은 깨진다). 차트는 "숫자·라벨이 읽히지 않는 추상 형태"까지만 허용한다 — 실제 종목명·수치가 읽히는 차트는 허위 정보가 된다.
+
+**이미지 결은 경제지 편집 사진이다(2026-08-23 전면 교체).** 복제 원본의 프롬프트 골격에 카테고리 문구만 갈아 끼웠더니 실제 결과가 생활정보 블로그 스톡사진이었다(초안 46 실측). 되돌아가지 않게 다음 넷을 유지한다: ①`VISUAL_IDENTITY` 여섯 줄(룩·색·빛·렌즈·질감·사람)을 대표·본문이 **함께** 받는다 ②장르를 나눈다 — 대표는 컨셉추얼 정물(정사각 1024²), 본문은 현장 다큐멘터리(와이드 3:2) ③`IMAGE_CLICHE_RULE`의 금지 목록(원목 책상·머그컵·화분·돼지 저금통…). **이 줄이 없으면 모델은 "경제·금융 블로그"라는 말만 보고 학습 분포의 중앙값으로 되돌아간다** ④대표 프롬프트의 "화면 아래 1/3은 조용하게 비워 둔다" — 자막이 불투명 박스에서 그라디언트 스크림으로 바뀌어서 사진이 그대로 비친다. 넷 다 빠져도 사진은 나오므로 `scripts/test.ts`가 문구로 고정한다.
 
 ## 대시보드
 

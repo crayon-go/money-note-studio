@@ -422,22 +422,29 @@ function stablePick<T>(items: readonly T[], seed: string, recent: readonly strin
 }
 
 // 장면 역할 풀 — 금융 글에는 접사로 찍을 실물이 없다(기준금리·연말정산에 "핵심 소재 접사"가
-// 성립하지 않는다). 그래서 소재를 **서류·화면·공간**으로 잡는다. 이미지 프롬프트 쪽에서
+// 성립하지 않는다). 그래서 소재를 **장소·구조물·질감**으로 잡는다. 이미지 프롬프트 쪽에서
 // 글자와 읽히는 수치를 금지하므로(thumbnails.ts) 여기 subject도 "내용이 읽히지 않는" 전제다.
+//
+// **2026-08-23 전면 교체.** 이전 풀은 subject가 전부 집 안의 책상 위였다(책상·서류와 계산기·
+// 노트와 펜·스마트폰 화면·서류 더미). 역할 이름은 일곱 가지로 달랐지만 소재가 한 방 안에
+// 있어서, 다른 촬영 지시를 받은 다섯 장이 같은 사진처럼 나왔다(초안 46 실측). 다양성 지시가
+// **장르 안에 갇혀 있으면** 무력하다 — 그래서 장소 자체를 흩어 놓는다.
 //
 // 이미지 개수는 **분량이 정한다**(plannedImageCount → markdown.ts의 550자/장). 소제목이
 // 없어졌으므로 H2 개수에서 파생시킬 수 없고, 애초에 벤치마크도 문단 수로 배치한다
 // (docs/benchmark-finance-blog.md §3-4: 문단 5~10개마다 1장, 중앙값 5장).
 function buildVisualPlan(structure: StructureArchetype): VisualPlan {
-  const representative = { role: "representative", shotType: "hero-wide", subject: "주제를 상징하는 장면", action: "주제를 한 장면으로 제시" };
+  // 대표는 본문과 결을 나눈다 — 표지는 스튜디오 정물, 본문은 현장 컷
+  // (thumbnails.ts의 categoryVisual 주석).
+  const representative = { role: "representative", shotType: "hero-still-life", subject: "주제를 압축한 오브제", action: "주제를 한 형태로 제시" };
   const sceneRolePool: VisualSceneRole[] = [
-    { role: "context", shotType: "environment-wide", subject: "일상 공간의 책상", action: "상황 보여주기" },
-    { role: "detail", shotType: "close-up", subject: "서류와 계산기", action: "조건 살펴보기" },
-    { role: "process", shotType: "overhead", subject: "노트와 펜", action: "단계 정리하기" },
-    { role: "comparison", shotType: "split-view", subject: "두 선택지", action: "차이 비교하기" },
-    { role: "result", shotType: "medium", subject: "추상적인 그래프 화면", action: "흐름 확인하기" },
-    { role: "caution", shotType: "medium-close", subject: "스마트폰 앱 화면", action: "주의 지점 짚기" },
-    { role: "scale", shotType: "top-down", subject: "겹쳐 놓은 서류 더미", action: "규모 가늠하기" },
+    { role: "context", shotType: "environment-wide", subject: "사건이 벌어지는 건축·공공 공간", action: "상황이 놓인 자리를 넓게 보여주기" },
+    { role: "detail", shotType: "macro-texture", subject: "인쇄물·금속·유리의 표면", action: "조건 하나를 바짝 들여다보기" },
+    { role: "process", shotType: "over-shoulder", subject: "창구·단말 앞의 어깨와 손", action: "절차가 진행되는 순간" },
+    { role: "comparison", shotType: "split-view", subject: "나란히 놓인 두 구조물", action: "차이를 대조하기" },
+    { role: "result", shotType: "reflection", subject: "유리에 반사된 도심과 불빛", action: "흐름이 남긴 결과를 비추기" },
+    { role: "caution", shotType: "low-key", subject: "그림자가 깊은 복도와 모퉁이", action: "주의 지점을 어둡게 짚기" },
+    { role: "scale", shotType: "low-angle", subject: "올려다본 고층 건물·단지의 아랫선", action: "규모를 가늠하기" },
   ];
   const planned = plannedImageCount(structure.targetChars);
   return {

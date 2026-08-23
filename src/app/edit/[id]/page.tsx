@@ -926,9 +926,13 @@ function ImagePanel({
               <div key={s.sectionIndex} className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-line bg-raised p-2">
                 <div
                   className={cn(
-                    "relative aspect-square overflow-hidden rounded-md border bg-raised",
+                    "relative overflow-hidden rounded-md border bg-raised",
                     // 대표는 발행 시 맨 앞에 들어가는 유일한 필수 이미지라 테두리로 구분한다.
-                    isRep ? "border-accent" : "border-line"
+                    // 비율도 실제 파일과 맞춘다 — 대표는 정사각(네이버 썸네일 크롭),
+                    // 본문은 와이드 3:2다(thumbnails.ts의 IMAGE_SIZE 주석). 여기를 전부
+                    // 정사각으로 두면 `object-cover`가 본문 사진의 좌우를 잘라내 **실제
+                    // 발행되는 구도와 다른 것을 보고 검토하게 된다**.
+                    isRep ? "aspect-square border-accent" : "aspect-[3/2] border-line"
                   )}
                 >
                   {s.imageUrl && s.status === "done" ? (
