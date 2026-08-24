@@ -19,12 +19,20 @@ export interface CredentialStatus {
 }
 
 // GET /api/naver-login 응답 — 자동 로그인 가능 여부 판단용.
-//   cooldownMs: 백오프 잔여 시간(>0이면 대기 중, Infinity는 잠김).
+//   locked: 연속 실패 상한 도달. **버튼을 막는 것은 이것뿐이다**(계정 잠금 방지).
+//   waitMs: 자동 경로의 다음 시도까지 남은 간격. 사람이 누르는 시도는 이 대기를 건너뛰므로
+//           버튼을 막지 않는다 — 안내만 한다(naver-auto-login.ts의 AutoLoginGate 주석).
+//   failures/maxFailures: 연속 실패 횟수와 잠금 상한. 대기가 버튼을 막지 않게 되면서
+//           "몇 번 더 눌러도 되는가"가 사용자가 실제로 알아야 하는 값이 됐다. 상한은
+//           **서버가 내려보낸 값을 쓴다** — 화면에 3을 박으면 엔진 값을 바꿨을 때 안내만 낡는다.
 //   running: 다른 로그인 작업이 진행 중(동시 1개 가드).
 //   blockedBy: 로그인이 아닌 다른 네이버 작업이 락을 점유 중일 때 그 정체(없으면 null).
 export interface LoginStatus {
   hasCredentials: boolean;
-  cooldownMs: number;
+  locked: boolean;
+  waitMs: number;
+  failures: number;
+  maxFailures: number;
   running: boolean;
   blockedBy: { label: string; owner: string; elapsedMs: number } | null;
 }
@@ -46,8 +54,10 @@ export interface NaverCredentialControl {
   saved: boolean;
   /** 상태 요약 톤 — 점·배지 색과 스크린리더 문구의 근거. */
   tone: CredentialTone;
-  /** 백오프 대기·잠금 안내(없으면 null). */
-  cooldownText: string | null;
+  /** 연속 실패 잠금 안내(없으면 null). 이 값이 있을 때만 재로그인이 막힌다. */
+  lockedText: string | null;
+  /** 자동 재시도 대기 안내(없으면 null). **막는 문구가 아니다** — 지금 눌러도 된다. */
+  waitText: string | null;
   /** 다른 네이버 작업이 락을 쥐고 있을 때의 안내(없으면 null). */
   blockedText: string | null;
 
@@ -69,11 +79,19 @@ export interface NaverCredentialControl {
   relogin: () => Promise<void>;
 }
 
-// 백오프 잔여 시간을 사람이 읽을 문구로. JSON으로 Infinity는 null로 직렬화되므로 null도 잠금으로 본다.
-function cooldownLabel(ms: number | null): string | null {
-  if (ms == null || !Number.isFinite(ms)) return "연속 실패로 잠김 — 수동 로그인 필요";
-  if (ms <= 0) return null;
-  return `최근 실패로 대기 중 — ${Math.ceil(ms / 60_000)}분 후 가능`;
+// 자동 재시도까지 남은 간격을 사람이 읽을 문구로.
+//
+// **"N분 후 가능"이라고 쓰지 않는다.** 사람이 누른 재로그인은 이 대기를 건너뛰므로 지금도
+// 가능하다. 그렇게 쓰면 정확히 반대되는 안내가 되고, 사용자는 눌러도 되는 버튼을 두고
+// 기다린다(2026-08-24 수정 이유). 여기 문구는 **자동 경로**가 언제 스스로 다시 시도하는지만
+// 알린다.
+// 남은 시도 횟수도 함께 알린다. 대기가 버튼을 막지 않게 되면서 사용자가 연달아 누를 수 있게
+// 됐고, 그러면 잠금까지 몇 번 남았는지가 실제로 필요한 정보가 된다.
+function waitLabel(ms: number | null, failures: number, maxFailures: number): string | null {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return null;
+  const left = maxFailures > 0 ? Math.max(0, maxFailures - failures) : 0;
+  const remain = left > 0 ? ` ${left}번 더 실패하면 잠깁니다.` : "";
+  return `최근 로그인 실패(${failures}회) — 자동 재시도는 ${Math.ceil(ms / 60_000)}분 뒤입니다. 지금 바로 눌러도 됩니다.${remain}`;
 }
 
 export function useNaverCredentials(): NaverCredentialControl {
@@ -189,7 +207,13 @@ export function useNaverCredentials(): NaverCredentialControl {
   }, [refresh, relogging]);
 
   const saved = cred?.saved ?? false;
-  const cooldownText = cooldownLabel(login?.cooldownMs ?? 0);
+  const locked = login?.locked ?? false;
+  const lockedText = locked
+    ? `자동 로그인 연속 실패 ${login?.failures ?? 0}회로 잠겼습니다 — 자격증명을 다시 저장하면 풀립니다.`
+    : null;
+  const waitText = locked
+    ? null
+    : waitLabel(login?.waitMs ?? 0, login?.failures ?? 0, login?.maxFailures ?? 0);
 
   // 다른 네이버 작업이 락을 오래 쥐고 있으면 멈춘 것으로 안내한다 — 정상 작업은 이만큼 안 걸린다.
   const blockedBy = login?.blockedBy ?? null;
@@ -202,25 +226,30 @@ export function useNaverCredentials(): NaverCredentialControl {
 
   const tone: CredentialTone = !saved
     ? "idle"
-    : cooldownText || login?.running || blockedBy
+    : lockedText || waitText || login?.running || blockedBy
       ? "warn"
       : "ok";
 
-  // 재로그인 버튼 비활성 사유: 진행 중 / 다른 작업 점유 / 자격증명 없음 / 백오프 대기·잠금.
+  // 재로그인 버튼 비활성 사유: 진행 중 / 다른 작업 점유 / 자격증명 없음 / 연속 실패 잠금.
+  //
+  // **백오프 대기(waitText)는 여기 들어가지 않는다.** 사람이 누른 시도는 서버에서
+  // `trigger: "manual"`로 대기를 건너뛰므로, 버튼을 막으면 눌리지도 않는 버튼과
+  // "몇 분 후 가능"이라는 틀린 안내만 남는다.
   const reloginDisabled =
-    relogging || !saved || Boolean(cooldownText) || (login?.running ?? false) || Boolean(blockedBy);
+    relogging || !saved || locked || (login?.running ?? false) || Boolean(blockedBy);
   const reloginReason = !saved
     ? "자격증명을 먼저 저장하세요."
     : login?.running
       ? "다른 로그인 작업이 진행 중입니다."
-      : blockedText ?? cooldownText;
+      : blockedText ?? lockedText;
 
   return {
     cred,
     login,
     saved,
     tone,
-    cooldownText,
+    lockedText,
+    waitText,
     blockedText,
     idInput,
     setIdInput,

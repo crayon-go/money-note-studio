@@ -17,7 +17,9 @@ This version has breaking changes — APIs, conventions, and file structure may 
 ## 절대 하지 않을 것
 
 - **`src/lib/naver-publisher.ts`의 셀렉터·조작 순서를 바꾸지 않는다.** SmartEditor(SE3) 자동화는 시행착오의 결과물이다. `pasteHtmlAtCaret()`이 실제 시스템 클립보드에 `text/html`을 쓰고 진짜 Cmd/Ctrl+V를 누르는 것, `focusBodyEnd()`가 실제 마우스 클릭 후 ArrowDown을 260번 누르는 것 모두 우회로가 없어서 그렇게 된 것이다. 더 "깔끔한" 방법으로 바꾸면 조용히 깨진다.
-- **자동 로그인은 있지만 "성공한 척"하게 만들지 않는다.** 세션 만료 시 저장된 자격증명으로 재로그인하는 경로가 있다(`naver-auto-login.ts` → `ensure-naver-session.ts`). 다만 자동 입력은 여전히 봇 감지 대상이므로 세 가지 가드를 지운·완화하지 않는다: ①`humanType()`의 글자당 80~180ms 지연 ②캡차·2단계 인증·신규기기 화면을 감지하면 즉시 실패로 반환(절대 통과시키지 않는다) ③연속 실패 3회면 잠금 + 지수 백오프(계정 잠금 방지). 최초 로그인·캡차 해제는 `npm run naver:login`(헤드풀 수동)으로만 한다.
+- **자동 로그인은 있지만 "성공한 척"하게 만들지 않는다.** 세션 만료 시 저장된 자격증명으로 재로그인하는 경로가 있다(`naver-auto-login.ts` → `ensure-naver-session.ts`). 다만 자동 입력은 여전히 봇 감지 대상이므로 세 가지 가드를 지운·완화하지 않는다: ①`humanType()`의 글자당 80~180ms 지연 ②캡차·2단계 인증·신규기기 화면을 감지하면 즉시 실패로 반환(절대 통과시키지 않는다) ③연속 실패 3회면 잠금(계정 잠금 방지). 최초 로그인·캡차 해제는 `npm run naver:login`(헤드풀 수동)으로만 한다.
+
+가드 ③은 **두 조각이고 성격이 다르다**(`autoLoginGate`). **잠금**(연속 실패 3회)은 절대 조항이라 어느 경로에서도 통과시키지 않는다 — 시도 횟수를 묶는 것이 계정을 지키는 실질적인 가드다. **지수 백오프 대기**는 그 3회를 띄워 놓는 역할뿐이므로 `trigger: "manual"`(대시보드의 "지금 재로그인")은 건너뛴다. 사람이 화면을 보며 누른 시도까지 막으면 고칠 방법을 찾으러 온 사용자가 정확히 그 순간 아무것도 못 하고, 화면에는 "몇 분 후 가능"이라는 (사람에게는 틀린) 안내만 남는다. `trigger` 기본값은 `"auto"`이므로 새 호출부가 빼먹으면 보수적인 쪽으로 떨어진다. 자격증명을 다시 저장하면 잠금이 풀린다 — 그것이 UI의 유일한 해제 경로다.
 - **네이버를 조작하는 새 경로에는 `ensureNaverSession()`을 먼저 넣는다.** 이걸 빼면 세션 만료가 "작업 실패"로 나타나고 원인이 로그 끝에서만 보인다. 발행·이웃·워커·preflight·CLI가 전부 이걸 지난다.
 - **블로그 이름·태그라인·계정 ID를 코드에 쓰지 않는다.** 저장소를 공개할 예정이다. 브랜드 문구는 `NEXT_PUBLIC_BLOG_NAME`/`NEXT_PUBLIC_BLOG_TAGLINE`(→`brand.ts`), 계정 ID는 `NAVER_BLOG_ID` 또는 DB 설정(→`blog-id.ts`)에서만 온다. 주석·테스트·문서에도 실제 값을 남기지 않는다.
 - **자격증명을 로그·커밋에 남기지 않는다.** 네이버 id/pw는 `.playwright-session/credential.enc`에 AES-256-GCM으로 암호화돼 있고 키는 `credential.key`(0600) 또는 `NAVER_CREDENTIAL_KEY`다. `.env.local`, `/data/`, `/.playwright-session/`, `/backups/`는 gitignore 대상이다. 값을 출력할 일이 있으면 마스킹한다.

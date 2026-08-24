@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { runAutoLogin, autoLoginCooldownMs } from "@/lib/naver-auto-login";
+import { runAutoLogin, autoLoginGate } from "@/lib/naver-auto-login";
 import { getCredentialStatus } from "@/lib/naver-credentials";
 import {
   currentNaverOperation,
@@ -10,7 +10,11 @@ import {
 // 네이버 자동 로그인 트리거.
 //   POST — 저장된 자격증명으로 자동 로그인 실행(Playwright). 동시 1개만 — 같은 계정에 로그인이
 //          겹치면 봇 판정·세션 충돌 위험이 커서 중복 실행을 막는다(이미 실행 중이면 409).
-//   GET  — 버튼 활성/비활성 판단용 상태(자격증명 유무·쿨다운·실행 여부) 조회.
+//   GET  — 버튼 활성/비활성 판단용 상태(자격증명 유무·잠금·대기·실행 여부) 조회.
+//
+// 이 라우트를 지나는 시도는 **전부 사람이 누른 것**이다(UI의 "지금 재로그인" 버튼뿐).
+// 그래서 `trigger: "manual"`을 넘겨 백오프 대기 간격을 건너뛴다. 연속 실패 상한(잠금)은
+// 그대로 적용된다 — 계정 잠금을 막는 가드는 그쪽이다(naver-auto-login.ts의 AutoLoginGate).
 // 보안: 비밀번호는 어떤 응답에도 노출하지 않는다(runAutoLogin 결과는 ok/code/message만).
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,9 +26,16 @@ export async function GET() {
   // 이게 없으면 재로그인이 409로 막힐 때 화면에는 이유가 안 보인다(2026-07-26).
   const active = currentNaverOperation();
   const isLogin = active?.owner === "naver-login";
+  // locked와 waitMs를 **따로** 싣는다. 예전에는 잠김을 `cooldownMs: Infinity`로 표현했는데
+  // JSON에서 Infinity는 null이 되고, UI는 "대기"와 "잠김"을 구분할 수 없어 둘 다 버튼을
+  // 막았다 — 대기는 사람이 누르면 건너뛰는 값이라 막을 이유가 없다.
+  const gate = autoLoginGate(Date.now());
   return NextResponse.json({
     hasCredentials: getCredentialStatus().saved,
-    cooldownMs: autoLoginCooldownMs(Date.now()),
+    locked: gate.locked,
+    waitMs: gate.waitMs,
+    failures: gate.failures,
+    maxFailures: gate.maxFailures,
     running: isLogin,
     blockedBy:
       active && !isLogin
@@ -42,7 +53,7 @@ export async function POST() {
     );
   }
   return runWithNaverOperation(lease, async () => {
-    const result = await runAutoLogin({ nowMs: Date.now(), headed: false });
+    const result = await runAutoLogin({ nowMs: Date.now(), headed: false, trigger: "manual" });
     // code별 HTTP: 진짜 서버 오류(error)만 500, 나머지는 200 + ok=false로 UI가 code 분기.
     // no-credentials는 "선행 조건 미충족"이라 409로 구분(UI가 자격증명 입력을 유도).
     const status = result.code === "error" ? 500 : result.code === "no-credentials" ? 409 : 200;

@@ -58,7 +58,9 @@ export function NaverSessionControl() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, confirmDelete]);
 
-  const buttonLabel = !ctl.saved ? "네이버 세션" : ctl.cooldownText ? "재로그인 대기" : "네이버 세션";
+  // 헤더 버튼 라벨은 **잠금일 때만** 바꾼다. 백오프 대기는 사람이 누르면 건너뛰므로
+  // "재로그인 대기"라고 적으면 지금 할 수 있는 일을 못 하는 것처럼 보인다.
+  const buttonLabel = ctl.saved && ctl.lockedText ? "재로그인 잠김" : "네이버 세션";
 
   return (
     <div className="relative">
@@ -174,6 +176,10 @@ export function NaverSessionControl() {
               </Button>
               {ctl.reloginDisabled && ctl.reloginReason && (
                 <p className="text-[10px] leading-snug text-warn-fg">{ctl.reloginReason}</p>
+              )}
+              {/* 대기 안내는 막는 문구가 아니다 — 자동 재시도 시점만 알린다(카드와 같은 판단). */}
+              {!ctl.reloginDisabled && ctl.waitText && (
+                <p className="text-[10px] leading-snug text-ink-mid">{ctl.waitText}</p>
               )}
             </div>
 

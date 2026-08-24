@@ -127,6 +127,12 @@ export function NaverCredentialCard() {
           {ctl.reloginDisabled && ctl.reloginReason && (
             <p className="text-[11px] leading-snug text-warn-fg">{ctl.reloginReason}</p>
           )}
+          {/* 대기 안내는 **버튼을 막지 않는다** — 자동 재시도 시점만 알린다. 그래서
+              `warn-fg`가 아니라 보조 색으로 두고, 비활성 사유 문구와 같은 자리에 겹치지
+              않게 `reloginDisabled`가 아닐 때만 보여준다. */}
+          {!ctl.reloginDisabled && ctl.waitText && (
+            <p className="text-[11px] leading-snug text-ink-mid">{ctl.waitText}</p>
+          )}
         </div>
 
         {/* 결과/안내 — 톤별 색상. 캡차 등은 주황으로 눈에 띄게. */}

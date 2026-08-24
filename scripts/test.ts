@@ -2172,6 +2172,44 @@ async function testNaverSessionGuardCoverage() {
     /if \(info\.hasCaptcha\) \{\s*\n\s*return \{ ok: false/,
     "캡차 감지 후 실패로 반환하지 않는다"
   );
+
+  // 가드 ③의 두 조각이 섞이지 않는지. **잠금은 어느 경로에서도 통과시키지 않고**, 대기 간격은
+  // 사람이 누른 시도(trigger: "manual")만 건너뛴다. 두 분기가 하나로 합쳐지면 한쪽이 조용히
+  // 사라진다 — 잠금이 사라지면 계정 잠금 위험이고, 대기가 다시 UI를 막으면 사용자가 고칠
+  // 방법을 찾으러 온 순간에 아무것도 못 하게 된다(2026-08-24).
+  assert.match(autoLogin, /if \(gate\.locked\)/, "연속 실패 잠금 분기가 없다 — 계정 잠금 위험");
+  assert.match(
+    autoLogin,
+    /if \(gate\.waitMs > 0 && trigger === "auto"\)/,
+    '대기 간격이 trigger로 갈리지 않는다 — UI의 "지금 재로그인"이 다시 막힌다'
+  );
+  // 기본값이 "manual"로 뒤집히면 워커·발행 경로가 대기 없이 계속 두드린다.
+  assert.match(
+    autoLogin,
+    /opts\.trigger \?\? "auto"/,
+    'trigger 기본값이 "auto"가 아니다 — 자동 경로가 대기를 건너뛴다'
+  );
+
+  // 사람이 누르는 경로는 라우트 하나뿐이고, 거기서만 manual을 넘긴다.
+  const loginRoute = await fs.readFile(path.join(root, "src/app/api/naver-login/route.ts"), "utf8");
+  assert.match(loginRoute, /trigger: "manual"/, "UI 라우트가 manual을 넘기지 않는다 — 대기가 그대로 걸린다");
+  const ensure = await fs.readFile(path.join(root, "src/lib/ensure-naver-session.ts"), "utf8");
+  assert.doesNotMatch(
+    ensure,
+    /trigger: "manual"/,
+    "자동 세션 보증 경로가 manual을 넘긴다 — 워커가 대기 없이 재시도한다"
+  );
+
+  // 대기 잔여 시간을 버튼 비활성 사유로 쓰지 않는지. 이것이 원래 증상이었다 — 눌리지 않는
+  // 버튼과 "N분 후 가능"이라는 (사람이 누르면 틀린) 안내가 함께 남았다.
+  const hook = stripComments(await fs.readFile(path.join(root, "src/app/use-naver-credentials.ts"), "utf8"));
+  // 문장 하나만 떼어 본다. 글자 수로 창을 잡으면 옆 문장(reloginReason·return 블록)까지
+  // 흘러들어와 단정이 엉뚱한 것을 보게 된다.
+  const disabledExpr = /const reloginDisabled =([^;]*);/.exec(hook)?.[1];
+  assert.ok(disabledExpr, "reloginDisabled 계산을 찾지 못했다");
+  assert.match(disabledExpr, /\blocked\b/, "잠금이 재로그인 버튼을 막지 않는다");
+  assert.doesNotMatch(disabledExpr, /wait/i, "백오프 대기가 다시 재로그인 버튼을 막는다");
+  assert.doesNotMatch(hook, /분 후 가능/, '"N분 후 가능" 문구가 되살아났다 — 지금 눌러도 된다');
 }
 
 // `.env.local`에서 브랜드 문구 두 개만 뽑는다. 다른 키(API 키·토큰)는 읽지 않는다 —

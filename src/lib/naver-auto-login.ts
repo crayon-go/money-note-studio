@@ -8,6 +8,8 @@
 //        → 사용자에게 수동 로그인(npm run naver:login 또는 헤디드)을 안내한다.
 //     3) 연속 실패가 누적되면 계정 잠금 위험 → 실패 캡 + 백오프로 시도 자체를 막는다.
 //   selector는 probe(2026-06-13)로 확정: #id, #pw, .btn_login(id=log.login).
+//
+// 가드 ③은 **두 조각**이다. 섞어 두면 UI가 못 쓰게 된다(아래 `AutoLoginGate` 주석 참고).
 
 import { chromium } from "playwright";
 import { desktopUserAgent } from "./browser-ua";
@@ -28,6 +30,14 @@ const VERIFY_URL = "https://blog.naver.com/MyBlog.naver";
 const MAX_CONSECUTIVE_FAILURES = 3;
 // 실패 후 다음 시도까지 최소 대기(분). 시도마다 늘린다(2^n).
 const BASE_BACKOFF_MIN = 5;
+
+// 이 시도를 **누가 일으켰는가**. 백오프 대기를 적용할지 가르는 유일한 기준이다.
+//   "auto"  — 워커·발행·이웃 러너가 `ensureNaverSession()`을 지나며 부른 것. 보는 사람이
+//             없으므로 실패가 쌓이면 그대로 계속 두드린다. 대기를 반드시 지킨다.
+//   "manual" — 사용자가 대시보드에서 "지금 재로그인"을 누른 것. 사람이 화면을 보고 있고,
+//             보통 방금 비밀번호를 고쳤거나 캡차를 풀고 온 직후다.
+// **기본값은 "auto"다** — 새 호출부가 빼먹으면 보수적인 쪽으로 떨어져야 한다.
+export type AutoLoginTrigger = "auto" | "manual";
 
 export type AutoLoginCode =
   | "ok"
@@ -61,14 +71,40 @@ function writeBackoff(state: BackoffState) {
   fs.writeFileSync(BACKOFF_PATH, JSON.stringify(state), { mode: 0o600 });
 }
 
-// 자동 로그인이 지금 허용되는지(백오프 잔여 시간). 호출 전 가드용.
-export function autoLoginCooldownMs(nowMs: number): number {
+// 지금 자동 로그인이 허용되는가. **잠금과 대기를 분리해 돌려준다** — 이 둘은 막는 이유가
+// 다르고, 하나로 뭉쳐 두면(예전 `autoLoginCooldownMs`가 잠김을 Infinity로 표현했다) 호출부가
+// 구분할 수 없어 UI까지 같이 막혔다.
+//
+//   locked — 연속 실패가 상한에 도달했다. **계정 잠금을 막는 실질적인 가드가 이것이다.**
+//            사람이 눌렀든 워커가 불렀든 시도하지 않는다. 자격증명을 다시 저장하거나
+//            수동 로그인에 성공하면 풀린다.
+//   waitMs — 다음 시도까지 남은 간격(지수 백오프). 상한에 도달하기 전 1~2회를 **띄워 놓는**
+//            역할뿐이다. 시도 자체는 이미 3회로 묶여 있으므로 이 간격이 계정을 지키는 것은
+//            아니다. 그래서 `trigger: "manual"`은 이 대기를 건너뛴다.
+export interface AutoLoginGate {
+  locked: boolean;
+  waitMs: number;
+  failures: number;
+  // 잠금까지의 상한. UI가 "3회 중 1회 실패"를 적으려면 필요한데, 화면에 숫자를 박아 두면
+  // 여기 값을 바꿨을 때 안내만 조용히 낡는다. 그래서 서버가 함께 내려보낸다.
+  maxFailures: number;
+}
+
+export function autoLoginGate(nowMs: number): AutoLoginGate {
   const state = readBackoff();
-  if (state.failures === 0) return 0;
-  if (state.failures >= MAX_CONSECUTIVE_FAILURES) return Number.POSITIVE_INFINITY; // 잠김
+  const max = MAX_CONSECUTIVE_FAILURES;
+  if (state.failures === 0) return { locked: false, waitMs: 0, failures: 0, maxFailures: max };
+  if (state.failures >= max) {
+    return { locked: true, waitMs: 0, failures: state.failures, maxFailures: max };
+  }
   const waitMin = BASE_BACKOFF_MIN * Math.pow(2, state.failures - 1);
   const readyAt = state.lastAttempt + waitMin * 60_000;
-  return Math.max(0, readyAt - nowMs);
+  return {
+    locked: false,
+    waitMs: Math.max(0, readyAt - nowMs),
+    failures: state.failures,
+    maxFailures: max,
+  };
 }
 
 export function clearLoginBackoff() {
@@ -112,19 +148,35 @@ async function clickLoginButton(page: import("playwright").Page): Promise<void> 
 }
 
 // 자동 로그인 수행. nowMs는 호출부에서 Date.now()를 받아 넘긴다(백오프 계산·타이핑 흔들림용).
-export async function runAutoLogin(opts: { nowMs: number; headed?: boolean }): Promise<AutoLoginResult> {
+export async function runAutoLogin(opts: {
+  nowMs: number;
+  headed?: boolean;
+  trigger?: AutoLoginTrigger;
+}): Promise<AutoLoginResult> {
+  const trigger = opts.trigger ?? "auto";
   const creds = getCredentials();
   if (!creds) {
     return { ok: false, code: "no-credentials", message: "저장된 네이버 자격증명이 없습니다. 대시보드에서 아이디/비밀번호를 먼저 저장하세요." };
   }
 
   // 백오프 가드 — 연속 실패가 쌓였으면 시도 자체를 막아 계정 잠금을 방지한다.
-  const cooldown = autoLoginCooldownMs(opts.nowMs);
-  if (cooldown === Number.POSITIVE_INFINITY) {
-    return { ok: false, code: "backoff", message: `자동 로그인 연속 실패 ${MAX_CONSECUTIVE_FAILURES}회 — 잠금. 수동 로그인(npm run naver:login)으로 해제하세요.` };
+  const gate = autoLoginGate(opts.nowMs);
+  if (gate.locked) {
+    return {
+      ok: false,
+      code: "backoff",
+      message: `자동 로그인 연속 실패 ${MAX_CONSECUTIVE_FAILURES}회 — 잠금. 자격증명을 다시 저장하거나 수동 로그인(npm run naver:login)으로 해제하세요.`,
+    };
   }
-  if (cooldown > 0) {
-    return { ok: false, code: "backoff", message: `최근 로그인 실패로 대기 중입니다. ${Math.ceil(cooldown / 60_000)}분 후 다시 시도하세요.` };
+  // 대기 간격은 **자동 경로에만** 적용한다. 사람이 누른 시도까지 막으면, 고칠 방법을 찾으러
+  // 온 사용자가 정확히 그 순간 아무것도 못 하게 된다(비밀번호를 방금 바로잡았어도 5분·10분을
+  // 기다려야 했다). 시도 횟수는 위 `locked`가 이미 3회로 묶으므로 상한은 그대로다.
+  if (gate.waitMs > 0 && trigger === "auto") {
+    return {
+      ok: false,
+      code: "backoff",
+      message: `최근 로그인 실패로 대기 중입니다. ${Math.ceil(gate.waitMs / 60_000)}분 후 다시 시도하거나, 대시보드에서 "지금 재로그인"을 누르세요.`,
+    };
   }
 
   const browser = await chromium.launch({
