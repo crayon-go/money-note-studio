@@ -15,6 +15,13 @@
 //
 // 순수 상수·순수 함수만 둔다. DB 접근은 settings.ts(레지스트리 위의 읽기·쓰기 계층)에 있다.
 
+import {
+  DEFAULT_COMMENT_TEMPLATES,
+  DEFAULT_NEIGHBOR_GROUP,
+  DEFAULT_NEIGHBOR_MESSAGES,
+  stringifyTemplateList,
+} from "./neighbor-templates";
+
 export type SettingType = "int" | "bool" | "string";
 
 export type SettingGroup =
@@ -239,6 +246,17 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     group: "neighbor_request",
     label: "1회 신청 개수",
     unit: "명",
+  },
+  {
+    key: "neighbor_request_count_spread",
+    type: "int",
+    default: 5,
+    min: 0,
+    max: 20,
+    group: "neighbor_request",
+    label: "신청 개수 무작위 폭",
+    unit: "명",
+    help: "실행할 때마다 위 '1회 신청 개수'에서 이 폭만큼 위아래로 무작위로 달라진다. 20명에 5명이면 15~25명. 0이면 매일 정확히 같은 개수로 도는데, 같은 숫자가 반복되면 사람이 아니라는 게 드러난다.",
   },
   {
     key: "neighbor_request_interval_sec",
@@ -571,6 +589,9 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     unit: "분",
     restartRequired: true,
   },
+  // 아래 세 키의 이름은 `routine_`으로 시작한다 — 루틴 기능이 사라진 뒤에도 이름을 그대로
+  // 둔 것은 사용자가 저장해 둔 값이 `settings` 테이블에 이 키로 들어 있어서다. 키를 바꾸면
+  // 저장값이 조용히 기본값으로 되돌아간다. 화면에 보이는 라벨만 지금 동작에 맞춰 바꿨다.
   {
     key: "routine_tick_sec",
     type: "int",
@@ -578,9 +599,10 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     min: 10,
     max: 3600,
     group: "ticker",
-    label: "루틴·자동 운전 확인 주기",
+    label: "자동실행 확인 주기",
     unit: "초",
     restartRequired: true,
+    help: "이웃 자동화 자동실행과 글 자동 실행이 '지금 실행할 시각인가'를 확인하는 간격.",
   },
   {
     key: "routine_step_rest_sec",
@@ -589,9 +611,9 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     min: 10,
     max: 1800,
     group: "ticker",
-    label: "루틴 단계 사이 휴식",
+    label: "자동실행 사이 휴식",
     unit: "초",
-    help: "하트 → 신청 → 댓글처럼 단계를 이어 돌릴 때 사이에 쉬는 기본 시간. 쉬지 않고 몰아서 활동하면 사람이 아니라는 게 드러난다.",
+    help: "자동실행 하나를 마치고 다음 자동실행을 시작하기 전에 쉬는 기본 시간. 여러 자동화의 실행 시각이 붙어 있어도 쉬지 않고 몰아서 활동하지 않게 한다.",
   },
   {
     key: "routine_step_rest_extra_sec",
@@ -600,9 +622,20 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     min: 0,
     max: 1800,
     group: "ticker",
-    label: "루틴 단계 휴식 추가 시간",
+    label: "자동실행 휴식 추가 시간",
     unit: "초",
     help: "휴식 시간에 0초~이 값 사이의 무작위 시간을 더한다.",
+  },
+  {
+    key: "auto_run_catch_up_min",
+    type: "int",
+    default: 180,
+    min: 10,
+    max: 1440,
+    group: "ticker",
+    label: "지난 실행 따라잡기 한도",
+    unit: "분",
+    help: "예정 시각이 지나서야 서버가 켜졌을 때 몇 분까지 그날 실행을 따라잡을지. 이 시간을 넘겼으면 그날은 건너뛴다 — 밤늦게 서버를 켰다고 하루치 활동이 한꺼번에 몰리면 사람의 사용 양상이 아니다.",
   },
 
   // ── 내부 상태 (설정 화면에 노출하지 않는다) ────────────────────────────
@@ -644,16 +677,6 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     label: "자동 운전 검수 스킵",
   },
   {
-    key: "autopilot_neighbor_boost",
-    type: "int",
-    default: 20,
-    min: 0,
-    max: 200,
-    group: "internal",
-    internal: true,
-    label: "자동 운전 발행 후 하트 수",
-  },
-  {
     key: "autopilot_last_run_date",
     type: "string",
     default: "",
@@ -668,6 +691,280 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     group: "internal",
     internal: true,
     label: "성과 수집 마지막 성공일",
+  },
+
+  // ── 이웃 자동화 자동실행 (이웃 자동화 화면의 각 패널에서 다룬다) ─────────
+  //
+  // 자동화 다섯 종이 각자 켜짐 여부와 시각(시·분)을 갖는다. 설정 화면이 아니라 그 자동화
+  // 패널 안에서 켜는 값이라 internal이다 — 실행 개수·간격과 달리 "이 자동화를 매일 돌릴
+  // 것인가"는 그 자동화를 보면서 판단하는 항목이다.
+  //
+  // 기본 시각을 서로 다르게 깔아 둔 이유: 다섯 개가 같은 시각이면 티커가 한 tick에 하나만
+  // 돌리므로 나머지는 휴식 시간만큼 밀린다. 하루 활동이 한 시간에 몰리는 것도 사람의
+  // 사용 양상이 아니다. `_last_run_date`는 하루 1회 가드(시작 시점에 기록한다).
+  {
+    key: "auto_feed_like_enabled",
+    type: "bool",
+    default: false,
+    group: "internal",
+    internal: true,
+    label: "이웃새글 하트 자동실행",
+  },
+  {
+    key: "auto_feed_like_hour",
+    type: "int",
+    default: 8,
+    min: 0,
+    max: 23,
+    group: "internal",
+    internal: true,
+    label: "이웃새글 하트 자동실행 시각(시)",
+    unit: "시",
+  },
+  {
+    key: "auto_feed_like_minute",
+    type: "int",
+    default: 10,
+    min: 0,
+    max: 59,
+    group: "internal",
+    internal: true,
+    label: "이웃새글 하트 자동실행 시각(분)",
+    unit: "분",
+  },
+  {
+    key: "auto_feed_like_last_run_date",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "이웃새글 하트 자동실행 마지막 실행일",
+  },
+  {
+    key: "auto_request_enabled",
+    type: "bool",
+    default: false,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 신청 자동실행",
+  },
+  {
+    key: "auto_request_hour",
+    type: "int",
+    default: 9,
+    min: 0,
+    max: 23,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 신청 자동실행 시각(시)",
+    unit: "시",
+  },
+  {
+    key: "auto_request_minute",
+    type: "int",
+    default: 20,
+    min: 0,
+    max: 59,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 신청 자동실행 시각(분)",
+    unit: "분",
+  },
+  {
+    key: "auto_request_last_run_date",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "서로이웃 신청 자동실행 마지막 실행일",
+  },
+  {
+    // 신청도 검색으로 대상을 찾으므로 키워드가 없으면 돌 수 없다. 화면에서 고른 키워드를
+    // 굳혀 두는 대신 자동실행이 매일 새로 뽑는다 — 같은 키워드로 매일 검색하면 같은
+    // 블로그가 계속 걸려 후보가 마르고, 그건 실패가 아니라 "요즘 잘 안 걸린다"로만 보인다.
+    key: "auto_request_keyword",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "서로이웃 신청 자동실행 선정 키워드",
+  },
+  {
+    key: "auto_search_like_enabled",
+    type: "bool",
+    default: false,
+    group: "internal",
+    internal: true,
+    label: "검색 하트 자동실행",
+  },
+  {
+    key: "auto_search_like_hour",
+    type: "int",
+    default: 10,
+    min: 0,
+    max: 23,
+    group: "internal",
+    internal: true,
+    label: "검색 하트 자동실행 시각(시)",
+    unit: "시",
+  },
+  {
+    key: "auto_search_like_minute",
+    type: "int",
+    default: 30,
+    min: 0,
+    max: 59,
+    group: "internal",
+    internal: true,
+    label: "검색 하트 자동실행 시각(분)",
+    unit: "분",
+  },
+  {
+    key: "auto_search_like_last_run_date",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "검색 하트 자동실행 마지막 실행일",
+  },
+  {
+    // 자동실행이 직전에 고른 검색 키워드. 화면이 "무엇으로 돌았는지"를 보여줄 유일한 근거다.
+    key: "auto_search_like_keyword",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "검색 하트 자동실행 선정 키워드",
+  },
+  {
+    key: "auto_comment_enabled",
+    type: "bool",
+    default: false,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 댓글 자동실행",
+  },
+  {
+    key: "auto_comment_hour",
+    type: "int",
+    default: 13,
+    min: 0,
+    max: 23,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 댓글 자동실행 시각(시)",
+    unit: "시",
+  },
+  {
+    key: "auto_comment_minute",
+    type: "int",
+    default: 40,
+    min: 0,
+    max: 59,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 댓글 자동실행 시각(분)",
+    unit: "분",
+  },
+  {
+    key: "auto_comment_last_run_date",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "서로이웃 댓글 자동실행 마지막 실행일",
+  },
+  {
+    key: "auto_search_comment_enabled",
+    type: "bool",
+    default: false,
+    group: "internal",
+    internal: true,
+    label: "검색 글 댓글 자동실행",
+  },
+  {
+    key: "auto_search_comment_hour",
+    type: "int",
+    default: 15,
+    min: 0,
+    max: 23,
+    group: "internal",
+    internal: true,
+    label: "검색 글 댓글 자동실행 시각(시)",
+    unit: "시",
+  },
+  {
+    key: "auto_search_comment_minute",
+    type: "int",
+    default: 50,
+    min: 0,
+    max: 59,
+    group: "internal",
+    internal: true,
+    label: "검색 글 댓글 자동실행 시각(분)",
+    unit: "분",
+  },
+  {
+    key: "auto_search_comment_last_run_date",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "검색 글 댓글 자동실행 마지막 실행일",
+  },
+  {
+    key: "auto_search_comment_keyword",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "검색 글 댓글 자동실행 선정 키워드",
+  },
+  {
+    key: "neighbor_accept_sync_last_run_date",
+    type: "string",
+    default: "",
+    group: "internal",
+    internal: true,
+    label: "이웃 수락 동기화 마지막 실행일",
+  },
+
+  // ── 화면에서 고르는 실행 값 (자동실행이 같은 값을 봐야 한다) ──────────────
+  //
+  // 그룹·문구·정렬은 사람이 이웃 자동화 화면에서 고르는 값이지 설정 화면 항목이 아니다.
+  // 그래도 브라우저가 아니라 서버에 둔다 — 티커는 localStorage를 볼 수 없어서, 문구가
+  // 브라우저에만 있으면 손으로 누른 실행과 자동실행이 서로 다른 문구를 쓴다.
+  {
+    key: "neighbor_request_group",
+    type: "string",
+    default: DEFAULT_NEIGHBOR_GROUP,
+    group: "internal",
+    internal: true,
+    label: "서로이웃 추가 그룹",
+  },
+  {
+    key: "neighbor_request_messages",
+    type: "string",
+    default: stringifyTemplateList(DEFAULT_NEIGHBOR_MESSAGES),
+    group: "internal",
+    internal: true,
+    label: "서로이웃 신청 메시지 목록",
+  },
+  {
+    key: "neighbor_comment_templates",
+    type: "string",
+    default: stringifyTemplateList(DEFAULT_COMMENT_TEMPLATES),
+    group: "internal",
+    internal: true,
+    label: "댓글 문구 목록",
+  },
+  {
+    key: "neighbor_comment_sort",
+    type: "string",
+    default: "updated",
+    group: "internal",
+    internal: true,
+    label: "서로이웃 댓글 대상 정렬",
   },
 ] as const;
 

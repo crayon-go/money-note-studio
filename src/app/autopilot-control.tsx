@@ -13,7 +13,6 @@ interface AutopilotConfig {
   hour: number;
   minCandidates: number;
   skipReview: boolean;
-  neighborBoost: number;
   preview?: AutopilotPreview;
 }
 
@@ -49,8 +48,11 @@ const CONTROL =
   "h-8 cursor-pointer rounded-md border border-line-strong bg-raised px-2 text-xs text-ink focus:border-info";
 
 // 자동 운전 설정 컨트롤 — 헤더 드롭다운.
-// 매일 설정 시각에 [후보 부족 시 추천 → 초안·썸네일 생성 → (검수 스킵) → 예약발행 → 이웃 하트]를
-// 사람 개입 없이 수행한다. 서버 ticker(instrumentation.ts → autopilot.ts)가 실제 실행을 담당.
+// 매일 설정 시각에 [후보 부족 시 추천 → 초안·썸네일 생성 → (검수 스킵) → 예약발행]을 사람
+// 개입 없이 수행한다. 서버 ticker(instrumentation.ts → autopilot.ts)가 실제 실행을 담당.
+//
+// **글 업로드 파이프라인만 다룬다.** 하트·댓글·신청 자동실행은 각 자동화 패널
+// (이웃 자동화 화면)에서 켠다 — 어떤 값으로 돌지 그 자리에서 보면서 판단하는 항목이다.
 export function AutopilotControl() {
   const [open, setOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -194,16 +196,6 @@ export function AutopilotControl() {
                 disabled={saving}
                 onChange={(value) => patch({ minCandidates: value })}
                 help="부족하면 자동 추천으로 채웁니다."
-              />
-
-              <NumberField
-                label="발행 후 이웃 하트 수"
-                value={cfg.neighborBoost}
-                min={0}
-                suffix="건"
-                disabled={saving}
-                onChange={(value) => patch({ neighborBoost: value })}
-                help="발행 후 이웃 새 글에 하트를 남깁니다. 0이면 실행하지 않습니다."
               />
 
               {/* 공용 `CheckboxField`를 쓰지 않는다 — 그건 선택 상태를 `accent`(초록)로

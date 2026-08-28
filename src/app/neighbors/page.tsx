@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import {
   Activity,
   ArrowLeft,
-  CalendarClock,
+  Clock,
   Heart,
   MessageSquareText,
   RefreshCw,
@@ -32,8 +32,17 @@ import {
   statusLabel,
 } from "./components";
 import { SettingCheckboxField, SettingNumberField, SettingsSaveNotice } from "./setting-fields";
+import { AutoRunSection, AutoRunTimingNote } from "./auto-run";
 import { useAutomation, usePersistedState } from "./use-automation";
-import { useServerSettings } from "../use-server-settings";
+import { useServerSettings, type ServerSettings } from "../use-server-settings";
+import { AUTO_RUN_KEYS, autoRunKeys } from "@/lib/neighbor-auto-run-keys";
+import {
+  DEFAULT_COMMENT_TEMPLATES,
+  DEFAULT_NEIGHBOR_GROUP,
+  DEFAULT_NEIGHBOR_MESSAGES,
+  parseTemplateList,
+  stringifyTemplateList,
+} from "@/lib/neighbor-templates";
 
 // 트렌드 수집 전에 보여줄 초기 키워드. 실제 운영에서는 "키워드 새로고침"이
 // /api/neighbors/keywords의 실시간 신호로 교체하므로 이 목록은 첫 화면용 씨앗이다.
@@ -47,91 +56,11 @@ const DEFAULT_KEYWORDS = [
   "부동산 시장",
 ];
 
-const DEFAULT_GROUPS = ["그룹1"];
-
 // 기본 간격 + 추가 대기 시간을 "2~5초" 형태로 읽어준다. 추가 시간이 0이면 범위가 아니라
 // 고정 간격이므로 물결표를 붙이지 않는다(사람 눈에는 "2~2초"가 오류로 보인다).
 function paceRangeText(minSec: number, extraSec: number): string {
   return extraSec > 0 ? `${minSec}~${minSec + extraSec}초` : `${minSec}초`;
 }
-
-const DEFAULT_NEIGHBOR_MESSAGES = [
-  `블로그에 좋은 정보가 많아
-읽다 보니 시간 가는 줄 몰랐어요!
-저는 소소한 일상을 기록 중이예요.
-서로이웃으로 자주 소통하고 싶습니다. :)`,
-  `우연히 들렀다가 글이 좋아서
-한참 읽고 갑니다.
-저도 경제·재테크 정보를 기록하는 블로거예요.
-서로이웃하며 소통하고 싶어요!`,
-  `유익한 글 잘 보고 있습니다.
-비슷한 관심사를 가진 것 같아 반가워요.
-서로이웃 맺고 자주 왕래하면 좋겠습니다 :)`,
-  `글 하나 보려고 들어왔다가
-여러 편을 내리 읽고 갑니다.
-따뜻한 글이 많아 마음이 편해지네요.
-서로이웃으로 오래 소통하고 싶습니다.`,
-  `검색하다 우연히 닿았는데
-정성 들여 쓰신 글이라 반가웠어요.
-저도 일상을 조금씩 남기는 사람입니다.
-서로이웃 맺고 지내면 좋겠어요.`,
-  `읽다 보니 관심사가 겹치는 것 같아
-인사드리고 싶었습니다.
-꾸준히 글 남기시는 모습이 보기 좋네요.
-서로이웃하며 자주 뵙고 싶어요.`,
-  `오늘 우연히 들렀는데
-글마다 정성이 느껴집니다.
-저도 소소한 기록을 이어가는 중이라
-서로이웃으로 인연 맺고 싶습니다.`,
-  `차분하게 정리된 글이 마음에 들어
-한참 머물다 갑니다.
-비슷한 이야기를 담는 블로거예요.
-서로이웃하며 소통하면 좋겠습니다.`,
-  `글 분위기가 편안해서
-자주 들여다볼 것 같아요.
-저도 일상 기록을 이어가는 중입니다.
-서로이웃으로 반갑게 지내고 싶어요.`,
-  `글을 읽다 보니 시간 가는 줄 몰랐네요.
-관심 있던 주제라 더 반가웠습니다.
-저도 비슷한 주제를 기록하고 있어요.
-서로이웃 맺고 자주 왕래하고 싶습니다.`,
-];
-
-// 어뷰징 문구 검열(isSafeCommentText / analyzeTemplateRisk)을 전부 통과하도록 정리한 기본 댓글.
-// 배제 기준: 상호반응 요구("반사"·"맞팔"), 자기 블로그 유도("제 블로그 놀러오세요"),
-// 공감/구독 유도, 이모지 과다, 12자 미만·너무 일반적인 한 줄. 실제 글 어디에나 자연스럽게 붙는 톤.
-const DEFAULT_COMMENT_TEMPLATES = [
-  "글 읽는 내내 마음이 따뜻해졌어요. 이렇게 정성껏 담아주셔서 고맙습니다.",
-  "오다가다 들렀는데 좋은 글 덕분에 기분이 환해졌어요. 감사합니다.",
-  "찾던 내용이라 얼마나 반가웠는지 몰라요. 자세히 알려주셔서 정말 고맙습니다.",
-  "평소 궁금했던 이야기라 눈이 반짝했어요. 쉽게 풀어주셔서 쏙쏙 들어옵니다.",
-  "찬찬히 읽다 보니 마음이 편안해지네요. 좋은 글 나눠주셔서 감사해요.",
-  "내용이 어찌나 알찬지 메모하며 읽었어요. 이런 글 만나면 참 반갑습니다.",
-  "바로 써먹을 수 있는 정보라 얼른 저장해뒀어요. 알려주셔서 고맙습니다.",
-  "사진 하나하나에 정성이 느껴져서 보는 내내 흐뭇했어요. 잘 보고 갑니다.",
-  "놓칠 뻔한 부분을 콕 짚어주셔서 얼마나 도움이 됐는지 몰라요. 고맙습니다.",
-  "필요한 얘기만 쏙쏙 담아주셔서 읽기 참 좋았어요. 다음 글도 기다릴게요.",
-  "차분하게 정리된 글이라 읽는 내내 마음이 놓였어요. 잘 읽고 갑니다.",
-  "어려울까 걱정했는데 어찌나 쉽게 설명해주셨는지, 덕분에 잘 배웠어요.",
-  "직접 겪으신 이야기라 그런지 더 마음에 와닿았어요. 소중한 글 고맙습니다.",
-  "이런 정보 만나기 쉽지 않은데 정리해주셔서 어찌나 고마운지요. 잘 봤습니다.",
-  "읽다 보니 궁금증이 사르르 풀렸어요. 앞으로도 좋은 글 기대할게요.",
-  "자세한 설명 덕분에 머릿속이 환해졌어요. 오늘 하루도 행복하게 보내세요.",
-  "필요한 내용이 한눈에 들어와서 얼마나 편했는지요. 정리해주셔서 고맙습니다.",
-  "읽으면서 참 많은 걸 얻어갑니다. 늘 건강하고 좋은 일만 가득하시길 바라요.",
-  "생각보다 알차서 나도 모르게 감탄했어요. 좋은 이야기 들려주셔서 고맙습니다.",
-  "천천히 곱씹으며 잘 배웠어요. 이렇게 따뜻한 글 자주 만나고 싶습니다.",
-  "설명이 어찌나 친절한지 초보인 저도 술술 따라갔어요. 정말 고맙습니다.",
-  "경험에서 우러난 조언이라 마음이 든든해졌어요. 잘 새겨두겠습니다.",
-  "실용적인 내용이 가득해서 바로 도움이 됐어요. 나눠주셔서 감사해요.",
-  "늘 헷갈리던 부분이 이 글로 말끔해졌어요. 정성껏 써주셔서 고맙습니다.",
-  "한 글자 한 글자 꼼꼼함이 느껴져요. 덕분에 기분 좋게 배우고 갑니다.",
-  "읽는 내내 고개를 끄덕끄덕했어요. 이렇게 좋은 이야기 들려주셔서 고맙습니다.",
-  "두고두고 다시 보려고 살포시 저장해뒀어요. 좋은 정보 정말 고맙습니다.",
-  "어찌나 재미있는지 시간 가는 줄도 몰랐네요. 즐겁게 잘 읽고 갑니다.",
-  "막막하던 참이었는데 이 글이 큰 힘이 됐어요. 진심으로 감사드립니다.",
-  "정성 가득한 글 덕분에 마음까지 포근해졌어요. 오늘도 좋은 하루 보내세요.",
-];
 
 interface NeighborStatus {
   todayRequested: number;
@@ -154,28 +83,13 @@ interface NeighborStatus {
   };
 }
 
-interface RoutineStepConfig {
-  kind: string;
-  params: Record<string, unknown>;
-}
-
-interface Routine {
-  id: number;
-  run_at_hour: number;
-  run_at_minute: number;
-  steps: RoutineStepConfig[];
-  enabled: boolean;
-  last_run_date: string | null;
-}
-
-type NeighborTab = "overview" | "request" | "like" | "comment" | "routine" | "roadmap";
+type NeighborTab = "overview" | "request" | "like" | "comment" | "roadmap";
 
 const NEIGHBOR_TABS: { key: NeighborTab; label: string; description: string }[] = [
   { key: "overview", label: "개요", description: "키워드와 오늘 상태" },
   { key: "request", label: "신청", description: "서로이웃 신청" },
   { key: "like", label: "하트", description: "이웃/검색 하트" },
   { key: "comment", label: "댓글", description: "이웃/검색 댓글" },
-  { key: "routine", label: "루틴", description: "매일 자동 실행" },
   { key: "roadmap", label: "로드맵", description: "준비 중 기능" },
 ];
 
@@ -201,25 +115,15 @@ export default function NeighborsPage() {
   // 바뀌는 디버깅 토글(headed), 아직 실행되지 않는 로드맵 값. 키 이름에서 `.v2`/`.v3`를
   // 버리고 `moneynote.` 접두를 붙인다 — 같은 브라우저에서 이전 프로젝트를 쓴 사용자가
   // 남의 블로그 상태를 물려받으면 위 수명 문제를 그대로 되풀이한다.
-  const [groups, setGroups] = usePersistedState<string[]>("moneynote.neighbors.groups", DEFAULT_GROUPS);
-  const [selectedGroup, setSelectedGroup] = usePersistedState("moneynote.neighbors.selectedGroup", DEFAULT_GROUPS[0]);
+  // 그룹 **후보 목록**만 브라우저에 남긴다. 실제로 어느 그룹에 넣을지(`neighbor_request_group`)는
+  // 서버 설정이다 — 자동실행은 브라우저를 볼 수 없으므로, 선택이 localStorage에만 있으면
+  // 손으로 누른 실행과 자동실행이 서로 다른 그룹에 이웃을 넣는다.
+  const [groups, setGroups] = usePersistedState<string[]>("moneynote.neighbors.groups", [DEFAULT_NEIGHBOR_GROUP]);
   const [newGroup, setNewGroup] = useState("");
   // 로드맵 값 — 서로이웃 취소 자동화는 아직 실행되지 않는다. 동작하지 않는 항목을
   // 설정 화면에 노출하지 않기 위해 레지스트리에 올리지 않는다.
   const [cancelCount, setCancelCount] = usePersistedState("moneynote.neighbors.cancelCount", 20);
-  const [requestMessages, setRequestMessages] = usePersistedState<string[]>(
-    "moneynote.neighbors.requestMessages",
-    DEFAULT_NEIGHBOR_MESSAGES
-  );
   const [requestHeaded, setRequestHeaded] = usePersistedState("moneynote.neighbors.requestHeaded", false);
-  const [commentTemplates, setCommentTemplates] = usePersistedState<string[]>(
-    "moneynote.neighbors.commentTemplates",
-    DEFAULT_COMMENT_TEMPLATES
-  );
-  const [commentStrategy, setCommentStrategy] = usePersistedState<"updated" | "added">(
-    "moneynote.neighbors.commentStrategy",
-    "updated"
-  );
   const [commentHeaded, setCommentHeaded] = usePersistedState("moneynote.neighbors.commentHeaded", false);
   const [likeHeaded, setLikeHeaded] = usePersistedState("moneynote.neighbors.likeHeaded", false);
   const [searchLikeHeaded, setSearchLikeHeaded] = usePersistedState("moneynote.neighbors.searchLikeHeaded", false);
@@ -227,6 +131,14 @@ export default function NeighborsPage() {
 
   // 서버 설정에서 파생 — 실행 요청과 화면 문구가 같은 값을 본다.
   const requestCount = settings.int("neighbor_request_per_run");
+  const requestSpread = settings.int("neighbor_request_count_spread");
+  const selectedGroup = settings.text("neighbor_request_group");
+  // 문구 목록은 설정에 JSON 배열로 들어 있다(신청 메시지에 줄바꿈이 있어 줄 단위로는 못 쪼갠다).
+  // 목록을 전부 지우면 기본 문구로 되돌아온다 — 문구 0개로 도는 경로를 만들지 않기 위한 것이고,
+  // 화면에도 그렇게 적어 둔다.
+  const requestMessages = parseTemplateList(settings.text("neighbor_request_messages"), DEFAULT_NEIGHBOR_MESSAGES);
+  const commentTemplates = parseTemplateList(settings.text("neighbor_comment_templates"), DEFAULT_COMMENT_TEMPLATES);
+  const commentStrategy = settings.text("neighbor_comment_sort") === "added" ? "added" : "updated";
   // 활동 계획 문구의 간격은 설정에서 계산한다. "2~5초"처럼 적어두면 설정을 바꿔도
   // 화면만 옛 숫자로 남아, 사용자가 보는 값과 실제로 도는 값이 갈린다.
   const requestPaceText = paceRangeText(
@@ -444,91 +356,35 @@ export default function NeighborsPage() {
     }
   }
 
+  // 화면에 그릴 그룹 목록. 설정에 저장된 그룹이 목록에 없으면(다른 브라우저에서 골랐거나
+  // 목록에서 지운 경우) 앞에 끼워 넣는다 — 선택된 값이 어디에도 안 보이면 무엇으로 도는지
+  // 화면에서 알 수 없다.
+  const groupOptions = selectedGroup && !groups.includes(selectedGroup) ? [selectedGroup, ...groups] : groups;
+
+  function selectGroup(group: string) {
+    void settings.set({ neighbor_request_group: group });
+  }
+
   function addGroup() {
     const value = newGroup.trim();
-    if (!value || groups.includes(value)) return;
-    setGroups((prev) => [...prev, value]);
-    setSelectedGroup(value);
+    if (!value) return;
+    if (!groups.includes(value)) setGroups((prev) => [...prev, value]);
+    selectGroup(value);
     setNewGroup("");
   }
 
   function removeGroup(group: string) {
-    setGroups((prev) => prev.filter((item) => item !== group));
-    if (selectedGroup === group) setSelectedGroup(groups.find((item) => item !== group) ?? "");
+    const remaining = groupOptions.filter((item) => item !== group);
+    setGroups(remaining);
+    if (selectedGroup === group && remaining.length > 0) selectGroup(remaining[0]);
   }
 
-  // ── 일일 루틴 ──
-  const [routines, setRoutines] = useState<Routine[]>([]);
-  const [routineHour, setRoutineHour] = usePersistedState("moneynote.neighbors.routineHour", 9);
-  const [routineMinute, setRoutineMinute] = usePersistedState("moneynote.neighbors.routineMinute", 0);
-  const [routineFeedLike, setRoutineFeedLike] = usePersistedState("moneynote.neighbors.routineFeedLike", true);
-  const [routineRequest, setRoutineRequest] = usePersistedState("moneynote.neighbors.routineRequest", true);
-  const [routineComment, setRoutineComment] = usePersistedState("moneynote.neighbors.routineComment", false);
-  const [routineNotice, setRoutineNotice] = useState<string | null>(null);
-
-  const loadRoutines = useCallback(async () => {
-    try {
-      const res = await fetch("/api/neighbors/routines", { cache: "no-store" });
-      if (res.ok) setRoutines(((await res.json()) as { routines: Routine[] }).routines);
-    } catch {
-      // 무시
-    }
-  }, []);
-  useEffect(() => {
-    const timer = window.setTimeout(loadRoutines, 0);
-    return () => window.clearTimeout(timer);
-  }, [loadRoutines]);
-
-  async function saveRoutine() {
-    setRoutineNotice(null);
-    // 단계에는 **키워드·그룹·문구만** 담는다. 개수·간격·AI 여부는 저장하지 않는다 —
-    // 루틴이 실행 시점에 서버 설정을 읽으므로, 설정을 바꾸면 저장된 루틴도 함께 따라온다.
-    // 여기에 숫자를 복사해두면 루틴 JSON이 세 번째 저장소가 되어 "설정은 10인데 루틴은
-    // 30으로 돈다" 같은 상태가 다시 생긴다(localStorage를 걷어낸 이유와 같다).
-    const steps: RoutineStepConfig[] = [];
-    if (routineFeedLike) steps.push({ kind: "neighbor-feed-like", params: {} });
-    if (routineRequest)
-      steps.push({
-        kind: "neighbor-request",
-        params: {
-          keyword: selectedKeyword,
-          groupName: selectedGroup,
-          messages: requestMessages,
-        },
-      });
-    if (routineComment)
-      steps.push({
-        kind: "neighbor-comment",
-        params: { sortType: commentStrategy, commentTemplates },
-      });
-    if (steps.length === 0) {
-      setRoutineNotice("루틴에 포함할 단계를 한 개 이상 선택해주세요.");
-      return;
-    }
-    const existing = routines[0];
-    const res = await fetch("/api/neighbors/routines", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: existing?.id,
-        run_at_hour: routineHour,
-        run_at_minute: routineMinute,
-        steps,
-        enabled: true,
-      }),
-    });
-    if (res.ok) {
-      setRoutines(((await res.json()) as { routines: Routine[] }).routines);
-      setRoutineNotice("저장됐습니다. 매일 설정 시각에 자동 실행됩니다.");
-    } else {
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      setRoutineNotice(data.error ?? "저장 실패");
-    }
+  function updateRequestMessages(next: string[]) {
+    void settings.set({ neighbor_request_messages: stringifyTemplateList(next) });
   }
 
-  async function removeRoutine(id: number) {
-    const res = await fetch(`/api/neighbors/routines?id=${id}`, { method: "DELETE" });
-    if (res.ok) setRoutines(((await res.json()) as { routines: Routine[] }).routines);
+  function updateCommentTemplates(next: string[]) {
+    void settings.set({ neighbor_comment_templates: stringifyTemplateList(next) });
   }
 
   const requestHandled =
@@ -546,7 +402,7 @@ export default function NeighborsPage() {
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-6 py-4">
           <div className="min-w-0">
             <h1 className="text-xl font-black tracking-tight text-ink">이웃 자동화</h1>
-            <p className="text-sm text-ink-mid">신청, 하트, 댓글, 루틴을 나눠 관리합니다.</p>
+            <p className="text-sm text-ink-mid">신청, 하트, 댓글을 나눠 관리합니다. 자동실행은 각 패널에서 켭니다.</p>
           </div>
           {/* 세션 상태·오늘 신청 수·실행 중 작업은 **상단 상태 바(`shell/status-bar.tsx`)가
               이미 상주로 보여준다.** 여기에 다시 두면 같은 값이 두 줄에 나타나고, 두
@@ -642,7 +498,7 @@ export default function NeighborsPage() {
               status={status}
               running={blockedReason}
               selectedKeyword={selectedKeyword}
-              routines={routines.length}
+              settings={settings}
               logs={request.logs.length + feedLike.logs.length + searchLike.logs.length + comment.logs.length + searchComment.logs.length}
             />
           )}
@@ -660,18 +516,23 @@ export default function NeighborsPage() {
                 <div className="grid gap-4 md:grid-cols-2">
                   <SettingNumberField settings={settings} settingKey="neighbor_request_per_run" />
                   <SettingNumberField settings={settings} settingKey="neighbor_request_interval_sec" />
+                  <SettingNumberField settings={settings} settingKey="neighbor_request_count_spread" />
                 </div>
                 <SettingsSaveNotice settings={settings} />
 
                 <div>
                   <Label>서로이웃 추가 그룹</Label>
+                  <p className="mt-1 text-[11px] text-ink-mid">
+                    고른 그룹이 꽉 차면 자동으로 다음 번호의 그룹(그룹8 · 그룹9 · 그룹10 …)을 만들어 그쪽에
+                    넣습니다.
+                  </p>
                   <PillGroup label="서로이웃 추가 그룹 선택" className="mt-2">
-                    {groups.map((group) => (
+                    {groupOptions.map((group) => (
                       <SelectablePill
                         key={group}
                         label={group}
                         selected={selectedGroup === group}
-                        onSelect={() => setSelectedGroup(group)}
+                        onSelect={() => selectGroup(group)}
                       />
                     ))}
                   </PillGroup>
@@ -698,8 +559,8 @@ export default function NeighborsPage() {
                       variant="outline"
                       size="md"
                       onClick={() => removeGroup(selectedGroup)}
-                      disabled={groups.length <= 1}
-                      title={groups.length <= 1 ? "그룹은 최소 1개 필요합니다" : `${selectedGroup} 삭제`}
+                      disabled={groupOptions.length <= 1}
+                      title={groupOptions.length <= 1 ? "그룹은 최소 1개 필요합니다" : `${selectedGroup} 삭제`}
                     >
                       선택 삭제
                     </Button>
@@ -715,18 +576,32 @@ export default function NeighborsPage() {
 
                 <TemplateListEditor
                   templates={requestMessages}
-                  onAdd={(value) => setRequestMessages((prev) => (prev.includes(value) ? prev : [...prev, value]))}
-                  onRemove={(index) => setRequestMessages((prev) => prev.filter((_, i) => i !== index))}
+                  onAdd={(value) => {
+                    if (!requestMessages.includes(value)) updateRequestMessages([...requestMessages, value]);
+                  }}
+                  onRemove={(index) => updateRequestMessages(requestMessages.filter((_, i) => i !== index))}
                   placeholder="새 신청 메시지 (여러 개 등록하면 랜덤 발송)"
-                  countLabel="신청 메시지 (랜덤 발송)"
+                  countLabel="신청 메시지 (랜덤 발송· 모두 지우면 기본 문구로 돌아옵니다)"
                   multiline
+                />
+
+                <AutoRunSection
+                  settings={settings}
+                  keys={autoRunKeys("neighbor-request")}
+                  summary={`그룹 ${selectedGroup || "미지정"} · 신청 ${requestCount}명${
+                    requestSpread > 0 ? `±${requestSpread}명` : ""
+                  } · 메시지 ${requestMessages.length}종 · 키워드는 실행 직전에 새로 뽑습니다`}
                 />
 
                 <div className="flex flex-col justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
                     <div className="font-semibold">현재 신청 계획</div>
                     <div className="mt-1 text-xs text-ink-mid">
-                      키워드 `{selectedKeyword}` · 그룹 `{selectedGroup}` · 신청 성공 {requestCount}명 도달까지 반복 · 신청 사이{" "}
+                      키워드 `{selectedKeyword}` · 그룹 `{selectedGroup}` · 신청 성공{" "}
+                      {requestSpread > 0
+                        ? `${requestCount - requestSpread}~${requestCount + requestSpread}명 중 무작위 목표`
+                        : `${requestCount}명`}{" "}
+                      도달까지 반복 · 신청 사이{" "}
                       {requestPaceText} 간격 · 메시지 {requestMessages.length}종 무작위
                       {status && ` · 오늘 잔여 한도 ${Math.max(0, status.dailyLimit - status.todayRequested)}명`}
                     </div>
@@ -734,11 +609,9 @@ export default function NeighborsPage() {
                   <RunButton
                     running={request.running}
                     onStart={() => {
-                      // limit·intervalSeconds는 서버가 설정에서 읽는다.
+                      // 개수·간격·그룹·메시지는 서버가 설정에서 읽는다 — 보내지 않는다.
                       request.start({
                         keyword: selectedKeyword,
-                        groupName: selectedGroup,
-                        messages: requestMessages,
                         headed: requestHeaded,
                       });
                       refreshStatus();
@@ -770,67 +643,6 @@ export default function NeighborsPage() {
               </div>
             </Panel>
           </div>
-          )}
-
-          {activeTab === "routine" && (
-            <div className="grid gap-6 lg:grid-cols-2 [&>section]:min-w-0">
-              <Panel
-                icon={<CalendarClock className="h-5 w-5" />}
-                title="일일 루틴 자동 실행"
-                description="선택한 자동화를 매일 실행합니다."
-              >
-                <div className="grid gap-4">
-                  <div className="grid grid-cols-2 gap-4">
-                    <NumberField label="실행 시각 (시)" value={routineHour} min={0} max={23} onChange={setRoutineHour} suffix="시" />
-                    <NumberField label="실행 시각 (분)" value={routineMinute} min={0} max={59} onChange={setRoutineMinute} suffix="분" />
-                  </div>
-                  <div className="grid gap-2">
-                    <CheckboxField
-                      checked={routineFeedLike}
-                      onChange={setRoutineFeedLike}
-                      title={`이웃새글 하트 ${likeTargetCount}개`}
-                      description="이웃새글 하트 패널의 현재 설정으로 실행"
-                    />
-                    <CheckboxField
-                      checked={routineRequest}
-                      onChange={setRoutineRequest}
-                      title={`서로이웃 신청 ${requestCount}명 (키워드: ${selectedKeyword})`}
-                      description="서로이웃 신청 패널의 현재 설정으로 실행"
-                    />
-                    <CheckboxField
-                      checked={routineComment}
-                      onChange={setRoutineComment}
-                      title={`서로이웃 댓글 ${commentVisitCount}명`}
-                      description="서로이웃 댓글 패널의 현재 설정으로 실행"
-                    />
-                  </div>
-                  <Button size="md" onClick={saveRoutine}>
-                    매일 {routineHour}시 {routineMinute > 0 ? `${routineMinute}분` : ""} 루틴 저장
-                  </Button>
-                  {routineNotice && <p className="text-[11px] text-ink-mid" role="status" aria-live="polite">{routineNotice}</p>}
-                  {routines.length > 0 && (
-                    <div className="rounded-md border border-line p-2 text-xs">
-                      {routines.map((r) => (
-                        <div key={r.id} className="flex items-center justify-between gap-2 py-1">
-                          <span>
-                            매일 {r.run_at_hour}시 {r.run_at_minute > 0 ? `${r.run_at_minute}분` : ""} · {r.steps.length}단계
-                            {r.last_run_date && ` · 마지막 실행 ${r.last_run_date}`}
-                          </span>
-                          <Button
-                            variant="ghost"
-                            onClick={() => removeRoutine(r.id)}
-                            className="text-fail-fg hover:bg-fail/15 hover:text-fail-fg"
-                            aria-label={`매일 ${r.run_at_hour}시 루틴 삭제`}
-                          >
-                            삭제
-                          </Button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              </Panel>
-            </div>
           )}
 
           {activeTab === "roadmap" && (
@@ -877,6 +689,11 @@ export default function NeighborsPage() {
                   />
                 </div>
                 <SettingsSaveNotice settings={settings} />
+                <AutoRunSection
+                  settings={settings}
+                  keys={autoRunKeys("neighbor-feed-like")}
+                  summary={`이웃 새 글 하트 ${likeTargetCount}개 (브라우저 화면 없이 진행)`}
+                />
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
                     <div className="font-semibold">하트 활동 계획</div>
@@ -934,6 +751,11 @@ export default function NeighborsPage() {
                   />
                 </div>
                 <SettingsSaveNotice settings={settings} />
+                <AutoRunSection
+                  settings={settings}
+                  keys={autoRunKeys("neighbor-search-like")}
+                  summary={`하트 ${searchLikeTargetCount}개 · 키워드는 실행 직전에 새로 뽑습니다`}
+                />
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
                     <div className="font-semibold">검색 하트 활동 계획</div>
@@ -985,10 +807,12 @@ export default function NeighborsPage() {
             >
               <TemplateListEditor
                 templates={commentTemplates}
-                onAdd={(value) => setCommentTemplates((prev) => (prev.includes(value) ? prev : [...prev, value]))}
-                onRemove={(index) => setCommentTemplates((prev) => prev.filter((_, i) => i !== index))}
+                onAdd={(value) => {
+                  if (!commentTemplates.includes(value)) updateCommentTemplates([...commentTemplates, value]);
+                }}
+                onRemove={(index) => updateCommentTemplates(commentTemplates.filter((_, i) => i !== index))}
                 placeholder="새 댓글 문구"
-                countLabel="댓글 문구 리스트"
+                countLabel="댓글 문구 리스트 (모두 지우면 기본 문구로 돌아옵니다)"
               />
             </Panel>
 
@@ -1006,7 +830,9 @@ export default function NeighborsPage() {
                     <select
                       aria-label="댓글 대상 전략"
                       value={commentStrategy}
-                      onChange={(e) => setCommentStrategy(e.target.value as "updated" | "added")}
+                      onChange={(e) => {
+                        void settings.set({ neighbor_comment_sort: e.target.value });
+                      }}
                       className="mt-2 w-full cursor-pointer rounded-md border border-line-strong bg-raised px-3 py-2 text-sm text-ink focus:border-info"
                     >
                       <option value="updated">업데이트순</option>
@@ -1037,6 +863,13 @@ export default function NeighborsPage() {
                   description="글 내용을 읽고 그 글에 맞는 자연스러운 댓글을 생성합니다. 생성 실패 시 공용 문구 리스트를 사용합니다."
                 />
                 <SettingsSaveNotice settings={settings} />
+                <AutoRunSection
+                  settings={settings}
+                  keys={autoRunKeys("neighbor-comment")}
+                  summary={`${commentVisitCount}명 방문 · ${
+                    commentStrategy === "updated" ? "업데이트순" : "이웃추가순"
+                  } · ${commentAi ? "AI 맞춤 댓글" : "저장 문구 무작위"} (전체 방문은 자동실행에서 쓰지 않습니다)`}
+                />
 
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
@@ -1059,12 +892,8 @@ export default function NeighborsPage() {
                   <RunButton
                     running={comment.running}
                     onStart={() => {
-                      // 개수·AI 여부·전체 방문은 서버가 설정에서 읽는다 — 보내지 않는다.
-                      comment.start({
-                        sortType: commentStrategy,
-                        commentTemplates,
-                        headed: commentHeaded,
-                      });
+                      // 개수·정렬·문구·AI 여부·전체 방문은 서버가 설정에서 읽는다.
+                      comment.start({ headed: commentHeaded });
                       refreshStatus();
                     }}
                     onCancel={comment.cancel}
@@ -1118,6 +947,13 @@ export default function NeighborsPage() {
                   description="글 내용을 읽고 그 글에 맞는 자연스러운 댓글을 생성합니다. 생성 실패 시 공용 문구 리스트를 사용합니다."
                 />
                 <SettingsSaveNotice settings={settings} />
+                <AutoRunSection
+                  settings={settings}
+                  keys={autoRunKeys("neighbor-search-comment")}
+                  summary={`댓글 ${searchCommentVisitCount}개 · ${
+                    searchCommentAi ? "AI 맞춤 댓글" : "저장 문구 무작위"
+                  } · 키워드는 실행 직전에 새로 뽑습니다`}
+                />
 
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
                   <div className="text-sm">
@@ -1137,7 +973,6 @@ export default function NeighborsPage() {
                     onStart={() => {
                       searchComment.start({
                         keyword: selectedKeyword,
-                        commentTemplates,
                         headed: searchCommentHeaded,
                       });
                       refreshStatus();
@@ -1197,7 +1032,7 @@ function NeighborTabNav({ active, onChange }: { active: NeighborTab; onChange: (
     // 어렵다. 설명을 유지하기 위해 카드 그리드형으로 남긴다(ARIA 역할·키보드 이동은
     // `Tabs`와 동일한 WAI-ARIA 탭 패턴을 따른다).
     <div className="rounded-2xl border border-line bg-surface p-2 shadow-sm">
-      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-6" role="tablist" aria-label="이웃 자동화 기능">
+      <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-5" role="tablist" aria-label="이웃 자동화 기능">
         {NEIGHBOR_TABS.map((tab) => {
           const selected = active === tab.key;
           return (
@@ -1245,15 +1080,25 @@ function NeighborOverview({
   status,
   running,
   selectedKeyword,
-  routines,
+  settings,
   logs,
 }: {
   status: NeighborStatus | null;
   running: string | null;
   selectedKeyword: string;
-  routines: number;
+  settings: ServerSettings;
   logs: number;
 }) {
+  // 자동실행 시간표는 개요에서 한눈에 본다. 각 패널에도 같은 스위치가 있지만, 다섯 개가
+  // 하루에 어떻게 퍼져 있는지는 모아 놓지 않으면 알 수 없다(티커는 한 번에 하나만 돌린다).
+  const schedule = AUTO_RUN_KEYS.map((keys) => ({
+    label: keys.label,
+    enabled: settings.bool(keys.enabled),
+    hour: settings.int(keys.hour),
+    minute: settings.int(keys.minute),
+    lastRun: settings.text(keys.lastRun),
+  })).sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
+  const autoRunOn = schedule.filter((item) => item.enabled).length;
   // 한도에 닿았으면 `warn`으로 올린다 — 숫자만 `48/50`으로 보여주면 다음 실행이 왜
   // 0건으로 끝나는지 화면에서 알 수 없다.
   const requestTone: StatTone = status && status.todayRequested >= status.dailyLimit ? "warn" : "neutral";
@@ -1264,7 +1109,9 @@ function NeighborOverview({
     { label: "실행 상태", value: status?.runningLabel ?? "대기", desc: running || "현재 실행 중인 이웃 자동화 없음", tone: running ? "info" : "neutral", icon: Activity },
     { label: "7일 하트", value: `${status?.activitySummary?.likes7d ?? 0}개`, desc: `이웃 ${status?.activitySummary?.feedLikes7d ?? 0} · 검색 ${status?.activitySummary?.searchLikes7d ?? 0}`, tone: "neutral", icon: Heart },
     { label: "7일 댓글", value: `${status?.activitySummary?.comments7d ?? 0}개`, desc: `이웃 ${status?.activitySummary?.neighborComments7d ?? 0} · 검색 ${status?.activitySummary?.searchComments7d ?? 0}`, tone: "neutral", icon: MessageSquareText },
-    { label: "저장 루틴", value: `${routines}개`, desc: `최근 화면 로그 ${logs}개`, tone: "neutral", icon: CalendarClock },
+    // 다섯 자동화 중 하나도 안 켜져 있으면 이 화면은 "버튼을 눌러야만 도는" 상태다 —
+    // 그건 오류가 아니지만 알아야 하는 사실이라 `warn`으로 올린다.
+    { label: "자동실행", value: `${autoRunOn}/${schedule.length}개`, desc: `최근 화면 로그 ${logs}개`, tone: autoRunOn > 0 ? "neutral" : "warn", icon: Clock },
   ];
   return (
     <div className="space-y-3">
@@ -1279,6 +1126,27 @@ function NeighborOverview({
             icon={item.icon}
           />
         ))}
+      </div>
+      <div className="rounded-2xl border border-line bg-surface p-4">
+        <div className="flex items-center gap-1.5">
+          <Clock className="h-4 w-4 text-ink-mid" aria-hidden="true" />
+          <span className="text-sm font-semibold text-ink">자동실행 시간표</span>
+        </div>
+        <div className="mt-2 grid gap-1.5">
+          {schedule.map((item) => (
+            <div key={item.label} className="flex flex-wrap items-baseline gap-2 text-xs">
+              <span className="tabular w-16 font-semibold text-ink">
+                {item.hour}:{String(item.minute).padStart(2, "0")}
+              </span>
+              <span className={item.enabled ? "text-ink" : "text-ink-dim"}>{item.label}</span>
+              <span className={item.enabled ? "text-ok-fg" : "text-ink-dim"}>{item.enabled ? "켜짐" : "꺼짐"}</span>
+              {item.lastRun && <span className="tabular text-ink-dim">마지막 {item.lastRun}</span>}
+            </div>
+          ))}
+        </div>
+        <div className="mt-2">
+          <AutoRunTimingNote settings={settings} />
+        </div>
       </div>
       {status?.activitySummary && (status.activitySummary.failedComments7d > 0 || status.activitySummary.skippedComments7d > 0 || status.activitySummary.recentSkips.length > 0) && (
         // 스킵·실패 요약은 **오류가 아니다.** 대출중개 블로그를 걸러낸 것도 스킵으로 세므로

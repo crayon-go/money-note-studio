@@ -61,7 +61,7 @@ import {
 import { classifyImageJobResult } from "../src/lib/image-job-result";
 import { startPublishJob } from "../src/lib/publish-job";
 import { startNeighborJob, recordNeighborRequest, todayRequestCount } from "../src/lib/neighbor-job";
-import { runNeighborRequests } from "../src/lib/naver-neighbor";
+import { rollRequestTarget, runNeighborRequests } from "../src/lib/naver-neighbor";
 import { POST as regenerateDraftImage } from "../src/app/api/drafts/[id]/body-images/regenerate/route";
 import { DELETE as deleteDraftImages } from "../src/app/api/drafts/[id]/thumbnails/route";
 import Database from "better-sqlite3";
@@ -222,8 +222,10 @@ import {
   isUsableKeyword,
   newsWeight,
   searchAdWeight,
-} from "../src/app/api/neighbors/keywords/route";
+} from "../src/lib/neighbor-keyword-pool";
 import { clearNaverCategoryMapCache, resolveNaverCategoryNo } from "../src/lib/naver-categories";
+import { AUTO_RUN_KEYS, autoRunKeys } from "../src/lib/neighbor-auto-run-keys";
+import { DEFAULT_COMMENT_TEMPLATES, DEFAULT_NEIGHBOR_MESSAGES, parseTemplateList, stringifyTemplateList } from "../src/lib/neighbor-templates";
 import { DIFFICULTY_LABELS } from "../src/lib/utils";
 
 type TestFn = () => void | Promise<void>;
@@ -257,6 +259,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "naver-publisher: aligns body left, not center", fn: testPublisherLeftAlignContract },
   { name: "naver-publisher: dry-run dump detects the representative image", fn: testDryRunRepresentativeDetection },
   { name: "neighbors: daily cap actually stops execution", fn: testNeighborDailyCapStopsExecution },
+  { name: "neighbors: request count varies inside the configured spread", fn: testNeighborRequestSpread },
   { name: "neighbors: handles both group UI branches (existing group / new group)", fn: testNeighborGroupBranches },
   { name: "topics: published patch preserves publish schedule", fn: testPublishedPatchPreservesSchedule },
   { name: "topics: enforces status transition rules", fn: testTopicStatusTransitions },
@@ -356,6 +359,8 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "draft-evidence: forbids invented numbers whether evidence exists or not", fn: testEvidencePrompt },
   { name: "draft-evidence: carries the evidence block into the draft prompt", fn: testDraftPromptCarriesEvidence },
   { name: "settings-registry: defines defaults, bounds, groups, and parsers", fn: testSettingsRegistryContracts },
+  { name: "neighbors: per-automation auto-run is the only scheduler", fn: testNeighborAutoRunContracts },
+  { name: "neighbors: templates survive a round trip and never end up empty", fn: testNeighborTemplateList },
   { name: "settings: validates, rejects, and reads every registry key", fn: testSettingsReadWrite },
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
   { name: "section-structure: STAGE_FOCUS covers every structure stage exactly", fn: testPhaseHeadingCoverage },
@@ -2878,12 +2883,14 @@ async function testNeighborDailyCapStopsExecution() {
       `상한 도달을 알리지 않았다: ${JSON.stringify(steps)}`
     );
 
-    // 남은 수보다 큰 limit을 주면 남은 수만큼으로 깎아야 한다(요청값을 그대로 쓰면 안 된다).
+    // 남은 수보다 큰 목표를 주면 남은 수만큼으로 깎아야 한다(요청값을 그대로 쓰면 안 된다).
+    // 무작위 폭(neighbor_request_count_spread)이 붙은 뒤에도 상한이 먼저다 — 폭이 위로
+    // 흔들린 값이 그대로 목표가 되면 상한을 넘겨 신청한다.
     setSettingChecked("neighbor_request_daily_cap", todayRequestCount() + 2);
     const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-neighbor.ts"), "utf8");
     assert.match(
       source,
-      /const target = Math\.min\(input\.limit, remainingToday\)/,
+      /const target = Math\.min\(planned, remainingToday\)/,
       "실행 목표가 남은 상한으로 깎이지 않는다 — 상한을 넘겨 신청한다"
     );
     assert.doesNotMatch(
@@ -2903,6 +2910,29 @@ async function testNeighborDailyCapStopsExecution() {
 // 공개/비공개(#buddyGroupOpenYnSelect)라서 후보 전원이 실패했다.
 // 브라우저를 띄우는 테스트는 못 하므로 소스 텍스트로 두 분기 처리를 고정한다
 // (`testNeighborDailyCapStopsExecution`과 같은 기법).
+/**
+ * 신청 개수 무작위 폭 — 설정 개수 ±폭 안에서만 흔들려야 한다.
+ *
+ * 폭이 개수보다 클 때 음수 목표가 나오면 루프가 즉시 끝나 "실행했는데 0건"이 되고, 폭이
+ * 상한을 무시하면 반대로 상한을 넘긴다(그건 `testNeighborDailyCapStopsExecution`이 본다).
+ */
+function testNeighborRequestSpread() {
+  assert.equal(rollRequestTarget(80, 0), 80, "폭 0인데 설정 개수를 그대로 쓰지 않는다");
+
+  const seen = new Set<number>();
+  for (let i = 0; i < 400; i++) {
+    const value = rollRequestTarget(80, 5);
+    assert.ok(value >= 75 && value <= 85, `목표 ${value}명이 75~85명 밖으로 나갔다`);
+    seen.add(value);
+  }
+  // 400번 뽑아 한 값만 나왔다면 흔들지 않는 것이다(폭이 무시됐다는 뜻).
+  assert.ok(seen.size > 1, "무작위 폭이 실제로 적용되지 않는다 — 매번 같은 개수로 돈다");
+
+  for (let i = 0; i < 100; i++) {
+    assert.ok(rollRequestTarget(3, 10) >= 0, "폭이 개수보다 클 때 목표가 음수가 된다");
+  }
+}
+
 async function testNeighborGroupBranches() {
   const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-neighbor.ts"), "utf8");
 
@@ -5678,6 +5708,150 @@ function testDraftPromptCarriesEvidence() {
  * UI에서 조작할 수 없고, 그룹이 표시 순서에서 빠지면 그 그룹 전체가 **화면에서 사라진다**
  * (예외 없이).
  */
+/**
+ * 자동화별 자동실행 — **스케줄러가 하나뿐**임을 고정한다.
+ *
+ * 예전에는 `neighbor_routines` 루틴과 오토파일럿이 각각 이웃 작업을 돌릴 수 있었고, 그러면
+ * 같은 자동화가 하루에 두 번 도는 조합이 생겼다. 이웃 활동에서 두 번은 개수 상한을 넘기는
+ * 길이다. 그래서 여기서 보는 것은 세 가지다: ①키 표와 레지스트리가 어긋나지 않는가
+ * ②티커가 한 tick에 하나만 돌리고 시작 시점에 날짜를 쓰는가 ③오토파일럿·루틴 경로가
+ * 되살아나지 않았는가.
+ */
+async function testNeighborAutoRunContracts() {
+  const root = process.cwd();
+
+  // ① 키 표 ↔ 레지스트리. 여기가 어긋나면 화면의 스위치는 켜지는데 티커는 다른 키를 읽어
+  //    영원히 돌지 않는다 — 예외도 로그도 없다.
+  assert.equal(AUTO_RUN_KEYS.length, 5, "자동실행 자동화가 5종이 아니다");
+  const times = new Set<string>();
+  for (const keys of AUTO_RUN_KEYS) {
+    assert.equal(autoRunKeys(keys.kind), keys, `${keys.kind} 조회가 표와 다르다`);
+    assert.ok(keys.label.trim().length > 0, `${keys.kind}에 이름이 없다`);
+    const enabled = settingDef(keys.enabled);
+    const hour = settingDef(keys.hour);
+    const minute = settingDef(keys.minute);
+    const lastRun = settingDef(keys.lastRun);
+    for (const [name, def] of [["enabled", enabled], ["hour", hour], ["minute", minute], ["lastRun", lastRun]] as const) {
+      assert.ok(def, `${keys.kind}의 ${name} 키가 레지스트리에 없다: ${keys[name]}`);
+      // 자동실행 상태는 설정 화면이 아니라 각 자동화 패널에서 다룬다.
+      assert.ok(def!.internal, `${keys.kind}의 ${name} 키가 설정 화면에 노출된다`);
+    }
+    assert.equal(enabled!.type, "bool");
+    assert.equal(enabled!.default, false, `${keys.kind} 자동실행이 기본으로 켜져 있다`);
+    assert.equal(hour!.type, "int");
+    assert.equal(hour!.min, 0);
+    assert.equal(hour!.max, 23);
+    assert.equal(minute!.type, "int");
+    assert.equal(minute!.min, 0);
+    assert.equal(minute!.max, 59);
+    assert.equal(lastRun!.type, "string");
+    assert.equal(lastRun!.default, "");
+    // 검색으로 대상을 찾는 세 종만 키워드 키를 갖는다. 이웃 피드·서로이웃 댓글은 내 이웃
+    // 목록을 보므로 키워드가 없고, 표의 모양을 맞추려고 억지 키를 두지 않았다.
+    if (keys.keyword) {
+      const keyword = settingDef(keys.keyword);
+      assert.ok(keyword, `${keys.kind}의 키워드 키가 레지스트리에 없다: ${keys.keyword}`);
+      assert.equal(keyword!.type, "string");
+      assert.ok(keyword!.internal, `${keys.kind}의 키워드 키가 설정 화면에 노출된다`);
+    }
+    // 기본 시각이 겹치면 티커가 하나만 돌리므로 나머지가 다음 tick으로 밀린다. 처음
+    // 켜자마자 그런 일이 생기지 않게 기본값을 벌려 둔다.
+    const at = `${hour!.default}:${minute!.default}`;
+    assert.ok(!times.has(at), `자동실행 기본 시각이 겹친다: ${at}`);
+    times.add(at);
+  }
+  const withKeyword = AUTO_RUN_KEYS.filter((keys) => keys.keyword).map((keys) => keys.kind);
+  assert.deepEqual(
+    withKeyword.slice().sort(),
+    ["neighbor-request", "neighbor-search-comment", "neighbor-search-like"],
+    "키워드를 뽑는 자동화 목록이 달라졌다"
+  );
+
+  // ② 티커. 한 tick에 하나, 시작 시점에 날짜 기록, 따라잡기 한도는 설정에서.
+  const ticker = await fs.readFile(path.join(root, "src/lib/neighbor-auto-run.ts"), "utf8");
+  const tickerCode = stripComments(ticker);
+  assert.match(tickerCode, /const next = due\[0\]/, "티커가 한 tick에 여러 자동화를 돌린다");
+  assert.match(tickerCode, /if \(runningNeighborJob\(\)\) return/, "다른 자동화가 돌고 있는지 확인하지 않는다");
+  assert.match(
+    tickerCode,
+    /setStringSetting\(next\.lastRun, today\);[\s\S]{0,400}await runAutoRun\(next\)/,
+    "실행 날짜를 시작 전에 기록하지 않는다 — 실패하면 같은 날 무한 재시도한다"
+  );
+  assert.match(tickerCode, /intSetting\("auto_run_catch_up_min"\)/, "따라잡기 한도를 설정에서 읽지 않는다");
+  assert.match(tickerCode, /startNeighborJob\(/, "손으로 누른 실행과 같은 작업 경로를 쓰지 않는다");
+  assert.match(tickerCode, /visitAll: false/, "무인 실행에서 전체 방문을 쓴다 — 발송량이 이웃 수만큼 커진다");
+  assert.match(tickerCode, /let ticking = false/, "tick 중복 진입을 막지 않는다 — 휴식 중에는 도는 job이 없다");
+
+  // ③ 옛 경로가 되살아나지 않았다. 스케줄러가 둘이면 하루 두 번이 가능해진다.
+  for (const gone of ["src/lib/neighbor-routine.ts", "src/app/api/neighbors/routines/route.ts"]) {
+    const exists = await fs.stat(path.join(root, gone)).then(() => true).catch(() => false);
+    assert.equal(exists, false, `${gone}이 남아 있다 — 스케줄러가 둘이면 하루 두 번 도는 조합이 생긴다`);
+  }
+  const autopilot = stripComments(await fs.readFile(path.join(root, "src/lib/autopilot.ts"), "utf8"));
+  assert.doesNotMatch(autopilot, /runNeighborFeedLikes|startNeighborJob/, "오토파일럿이 이웃 활동을 직접 돌린다");
+  assert.doesNotMatch(autopilot, /neighborBoost/, "오토파일럿에 이웃 하트 부스트가 남아 있다");
+  const instrumentation = await fs.readFile(path.join(root, "src/instrumentation.ts"), "utf8");
+  assert.match(instrumentation, /startAutoRunTicker/, "자동실행 티커가 기동되지 않는다");
+  assert.doesNotMatch(instrumentation, /startRoutineTicker/, "옛 루틴 티커가 남아 있다");
+
+  // ④ 화면. 다섯 패널이 각자 자동실행 블록을 갖는다(사용자 요구: "각각의 메뉴에 추가").
+  const page = await fs.readFile(path.join(root, "src/app/neighbors/page.tsx"), "utf8");
+  for (const keys of AUTO_RUN_KEYS) {
+    assert.match(page, new RegExp(`autoRunKeys\\("${keys.kind}"\\)`), `${keys.label} 패널에 자동실행 블록이 없다`);
+  }
+  const autoRun = await fs.readFile(path.join(root, "src/app/neighbors/auto-run.tsx"), "utf8");
+  // 자동실행 시각·따라잡기 안내는 저장된 값을 읽는다. 레지스트리 기본값을 적어두면
+  // 설정을 바꾼 사용자에게 틀린 안내가 된다.
+  assert.match(autoRun, /settings\.int\("routine_tick_sec"\)/);
+  assert.match(autoRun, /settings\.int\("auto_run_catch_up_min"\)/);
+  // 뽑은 키워드를 화면에 남긴다(사용자 요구: "선정된 키워드는 UI로 보여줌").
+  assert.match(autoRun, /자동실행 키워드/);
+
+  // ⑤ 그룹·문구·정렬은 서버 설정이다. 브라우저에만 있으면 자동실행이 다른 값으로 돈다.
+  for (const stale of [
+    "moneynote.neighbors.requestMessages",
+    "moneynote.neighbors.commentTemplates",
+    "moneynote.neighbors.commentStrategy",
+    "moneynote.neighbors.selectedGroup",
+  ]) {
+    assert.ok(!page.includes(stale), `${stale}이 브라우저에 남아 있다 — 자동실행은 이 값을 볼 수 없다`);
+  }
+  const requestRoute = stripComments(await fs.readFile(path.join(root, "src/app/api/neighbors/request/route.ts"), "utf8"));
+  assert.doesNotMatch(requestRoute, /body\.groupName|body\.messages/, "신청 라우트가 그룹·메시지를 요청 본문에서 받는다");
+  assert.match(requestRoute, /stringSetting\("neighbor_request_group"\)/);
+  assert.match(requestRoute, /neighbor_request_messages/);
+  for (const file of ["src/app/api/neighbors/comment/route.ts", "src/app/api/neighbors/search-comment/route.ts"]) {
+    const code = stripComments(await fs.readFile(path.join(root, file), "utf8"));
+    assert.doesNotMatch(code, /body\.commentTemplates/, `${file}가 댓글 문구를 요청 본문에서 받는다`);
+    assert.match(code, /neighbor_comment_templates/, `${file}가 댓글 문구를 설정에서 읽지 않는다`);
+  }
+  assert.doesNotMatch(
+    stripComments(await fs.readFile(path.join(root, "src/app/api/neighbors/comment/route.ts"), "utf8")),
+    /body\.sortType/,
+    "이웃 댓글 라우트가 정렬을 요청 본문에서 받는다"
+  );
+}
+
+/**
+ * 문구 목록 저장 형식 — 신청 메시지에는 줄바꿈이 있어 줄 단위로 쪼갤 수 없다.
+ *
+ * 목록이 비면 **기본 문구로 되돌린다.** 문구 0개로 도는 경로를 만들지 않기 위한 것이고,
+ * 화면에도 그렇게 적어 두었다(문구를 다 지우면 기본 문구가 다시 나타난다).
+ */
+function testNeighborTemplateList() {
+  const withNewlines = ["첫 줄\n둘째 줄", "다른 문구"];
+  assert.deepEqual(parseTemplateList(stringifyTemplateList(withNewlines), ["기본"]), withNewlines);
+  assert.deepEqual(parseTemplateList("", DEFAULT_NEIGHBOR_MESSAGES), DEFAULT_NEIGHBOR_MESSAGES);
+  assert.deepEqual(parseTemplateList("[]", DEFAULT_COMMENT_TEMPLATES), DEFAULT_COMMENT_TEMPLATES);
+  // 깨진 JSON·형식이 다른 값에도 던지지 않는다 — 설정 하나가 깨져서 자동화가 멈추면
+  // 고칠 방법도 없다.
+  assert.deepEqual(parseTemplateList("{쓰레기", DEFAULT_COMMENT_TEMPLATES), DEFAULT_COMMENT_TEMPLATES);
+  assert.deepEqual(parseTemplateList('{"a":1}', DEFAULT_COMMENT_TEMPLATES), DEFAULT_COMMENT_TEMPLATES);
+  assert.deepEqual(parseTemplateList('["  ", "살아남는 문구"]', ["기본"]), ["살아남는 문구"]);
+  // 기본 문구 자체가 왕복을 통과해야 그 목록이 살아 있다.
+  assert.deepEqual(parseTemplateList(stringifyTemplateList(DEFAULT_COMMENT_TEMPLATES), []), DEFAULT_COMMENT_TEMPLATES);
+}
+
 function testSettingsRegistryContracts() {
   assert.ok(SETTING_DEFS.length > 0);
   // 키 중복은 import 시점에 던지지만(레지스트리 하단), 여기서도 확인해 의도를 남긴다.
@@ -6318,9 +6492,9 @@ async function testNeighborNumbersComeFromSettings() {
     "src/lib/naver-search-like.ts",
     "src/lib/naver-search-comment.ts",
   ];
-  // 수치를 설정에서 읽어야 하지만 페이스 헬퍼는 쓰지 않는 곳(공급기·루틴·라우트 5개).
+  // 수치를 설정에서 읽어야 하지만 페이스 헬퍼는 쓰지 않는 곳(공급기·자동실행 티커·라우트 5개).
   const SETTING_READERS = [
-    "src/lib/neighbor-routine.ts",
+    "src/lib/neighbor-auto-run.ts",
     "src/app/api/neighbors/request/route.ts",
     "src/app/api/neighbors/like/route.ts",
     "src/app/api/neighbors/comment/route.ts",
