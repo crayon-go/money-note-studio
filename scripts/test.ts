@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { __testPickSlotsForDay } from "../src/lib/scheduler";
+import { __testPickSlotsForDay, nextPublishDayOpening } from "../src/lib/scheduler";
 import {
   findReplacementChars,
   imageSlotsForBody,
@@ -38,7 +38,7 @@ import { hasRecentSearchCommentForBlog, recordCommentAttempt } from "../src/lib/
 import { getNeighborActivitySummary } from "../src/lib/neighbor-activity-summary";
 import { getLatestCreatorAdvisorSnapshot, parseCreatorAdvisorText, saveCreatorAdvisorArticleMetrics, saveCreatorAdvisorDetailSnapshot, saveCreatorAdvisorSnapshot } from "../src/lib/creator-advisor";
 import { CREATOR_ADVISOR_CATEGORY } from "../src/lib/creator-advisor-category";
-import { getAutopilotConfig, getAutopilotPreview } from "../src/lib/autopilot";
+import { getAutopilotPreview } from "../src/lib/autopilot";
 import { publishedTargetOrderSql } from "../src/lib/post-metrics";
 import { classifyCluster } from "../src/lib/topic-clusters";
 import { scoreInflowKeyword } from "../src/lib/inflow-keyword-opportunities";
@@ -333,6 +333,9 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "autopilot: builds preview", fn: testAutopilotPreview },
   { name: "post-metrics: prioritizes unmeasured targets", fn: testPostMetricsTargetOrder },
   { name: "autopilot: preview exposes metrics coverage", fn: testAutopilotPreviewMetrics },
+  { name: "autopilot: preview carries the daily-count target basis", fn: testAutopilotPreviewTargetBasis },
+  { name: "scheduler: next publishing day opening subtracts existing reservations", fn: testNextPublishDayOpening },
+  { name: "autopilot: target comes from the daily publish count only", fn: testAutopilotTargetContracts },
   { name: "topic-clusters: classifies cluster recommendation", fn: testTopicClusterClassification },
   { name: "inflow-keywords: scores keyword opportunity", fn: testInflowKeywordScoring },
   { name: "related-posts: scores internal link candidates", fn: testRelatedPostScoring },
@@ -3358,7 +3361,7 @@ function testCreatorAdvisorArticleMetricsStorage() {
 }
 
 function testAutopilotPreview() {
-  const preview = getAutopilotPreview(getAutopilotConfig());
+  const preview = getAutopilotPreview();
   assert.equal(typeof preview.publishCandidates, "number");
   assert.ok(Array.isArray(preview.warnings));
   assert.ok(Array.isArray(preview.nextSteps));
@@ -3374,10 +3377,91 @@ function testPostMetricsTargetOrder() {
 }
 
 function testAutopilotPreviewMetrics() {
-  const preview = getAutopilotPreview(getAutopilotConfig());
+  const preview = getAutopilotPreview();
   assert.equal(typeof preview.metricsCoverage, "number");
   assert.equal(typeof preview.measuredPosts, "number");
   assert.equal(typeof preview.publishedWithUrl, "number");
+}
+
+// 만들 개수의 근거가 미리보기에 그대로 실려야 한다 — 화면이 "왜 이 개수인가"를 설명하는 자리다.
+function testAutopilotPreviewTargetBasis() {
+  const preview = getAutopilotPreview();
+  assert.equal(preview.dailyPublishCount, intSetting("daily_publish_count"));
+  assert.ok(preview.nextPublishDay === null || /^\d{4}-\d{2}-\d{2}$/.test(preview.nextPublishDay));
+  assert.equal(preview.nextDayOpen, Math.max(0, preview.dailyPublishCount - preview.nextDayTaken));
+  const suggest = preview.plan.find((step) => step.type === "suggest");
+  assert.ok(suggest, "주제 추천 단계가 없다");
+  assert.ok(suggest.count <= preview.nextDayOpen, "빈자리보다 많이 만들려 한다");
+}
+
+// 다음 발행일 빈자리 = 하루 발행 건수 - 그날 이미 잡힌 예약. 사용자 규칙 그대로다 —
+// "내일 2건이 예약돼 있으면 3건만 더".
+function testNextPublishDayOpening() {
+  const conn = db();
+  const now = new Date(2030, 2, 1, 12, 0, 0, 0); // 다른 테스트 데이터와 겹치지 않는 미래 시점
+  const before = nextPublishDayOpening(now);
+  assert.ok(before.day !== null, "조회 범위 안에 발행일이 없다");
+  assert.ok(before.capacity > 0);
+  assert.equal(before.taken, 0);
+  assert.equal(before.open, before.capacity);
+
+  let topicId: number | null = null;
+  try {
+    const topic = conn
+      .prepare(
+        `INSERT INTO topics (title, keyword, category, difficulty, status)
+         VALUES (?, ?, ?, 1, 'scheduled')`
+      )
+      .run("빈자리 계산", "빈자리", SAMPLE_CATEGORY);
+    topicId = Number(topic.lastInsertRowid);
+    const draft = conn
+      .prepare(
+        `INSERT INTO drafts (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at)
+         VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`
+      )
+      .run(topicId, "빈자리 계산", "본문", "태그", "설명", SAMPLE_CATEGORY);
+    // 스케줄러와 같은 형식(ISO)으로 넣는다 — 형식이 다르면 날짜 집계가 조용히 어긋난다.
+    const at = new Date(`${before.day}T09:00:00`);
+    conn
+      .prepare(
+        `INSERT INTO publish_schedules (draft_id, scheduled_at, slot_kind, status)
+         VALUES (?, ?, 'morning', 'pending')`
+      )
+      .run(Number(draft.lastInsertRowid), at.toISOString());
+
+    const after = nextPublishDayOpening(now);
+    assert.equal(after.day, before.day, "예약 1건에 발행일이 다음 날로 넘어갔다");
+    assert.equal(after.taken, 1);
+    assert.equal(after.open, Math.max(0, before.capacity - 1));
+  } finally {
+    if (topicId != null) conn.prepare("DELETE FROM topics WHERE id = ?").run(topicId);
+  }
+}
+
+// 자동 운전의 개수 기준은 하루 발행 건수 하나고, 검토 단계는 없다(2026-08-30).
+// 최소 후보 수·검토 스킵 설정이 되살아나면 하루 건수와 어긋나는 두 번째 기준이 다시 생긴다.
+async function testAutopilotTargetContracts() {
+  const root = process.cwd();
+  const autopilot = stripComments(await fs.readFile(path.join(root, "src/lib/autopilot.ts"), "utf8"));
+  const control = stripComments(await fs.readFile(path.join(root, "src/app/autopilot-control.tsx"), "utf8"));
+
+  const keys = new Set(SETTING_DEFS.map((def) => def.key));
+  assert.ok(!keys.has("autopilot_min_candidates"), "최소 후보 설정이 레지스트리에 되살아났다");
+  assert.ok(!keys.has("autopilot_skip_review"), "검토 스킵 설정이 레지스트리에 되살아났다");
+
+  assert.match(autopilot, /nextPublishDayOpening\(\)/, "자동 운전이 다음 발행일 빈자리를 보지 않는다");
+  assert.doesNotMatch(autopilot, /minCandidates/, "자동 운전에 최소 후보 기준이 남아 있다");
+  assert.doesNotMatch(autopilot, /skipReview/, "자동 운전에 검토 스킵 분기가 남아 있다");
+  assert.match(autopilot, /promoteReviewToDone\(\)/, "검수 승격 단계가 사라졌다");
+
+  // 준비분에 'scheduled'를 세면 빈자리에서 이미 차감된 글을 두 번 세어 발행이 조용히 모자란다.
+  const readyFn = autopilot.slice(autopilot.indexOf("function countUnscheduledCandidates"));
+  assert.doesNotMatch(readyFn.slice(0, readyFn.indexOf("}")), /'scheduled'/, "준비분에 예약된 글이 섞였다");
+
+  assert.doesNotMatch(control, /발행 후보 최소 개수/, "없앤 최소 후보 입력이 화면에 남아 있다");
+  assert.doesNotMatch(control, /검토 없이 예약 등록/, "없앤 검토 스킵 체크박스가 화면에 남아 있다");
+  assert.doesNotMatch(control, /minCandidates|skipReview/, "화면이 없앤 설정을 아직 보낸다");
+  assert.match(control, /하루 발행 건수/, "생성 개수의 근거가 화면에 없다");
 }
 
 function testTopicClusterClassification() {

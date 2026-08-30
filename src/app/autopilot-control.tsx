@@ -6,13 +6,11 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
-import { Label, NumberField, Toggle } from "@/components/ui/field";
+import { Label, Toggle } from "@/components/ui/field";
 
 interface AutopilotConfig {
   enabled: boolean;
   hour: number;
-  minCandidates: number;
-  skipReview: boolean;
   preview?: AutopilotPreview;
 }
 
@@ -23,6 +21,10 @@ interface AutopilotPreview {
   review: number;
   reviewDone: number;
   scheduled: number;
+  dailyPublishCount: number;
+  nextPublishDay: string | null;
+  nextDayTaken: number;
+  nextDayOpen: number;
   metricsCoverage: number;
   measuredPosts: number;
   publishedWithUrl: number;
@@ -185,38 +187,16 @@ export function AutopilotControl() {
                 </select>
               </div>
 
-              {/* `NumberField`로 바꾸면서 **PATCH 시점이 blur/Enter로 늦춰진다.** 전에는
-                  글자 하나 지울 때마다 값이 0으로 튀며 서버에 저장됐다(예: "10"에서 "1"을
-                  지우는 순간 빈 문자열 → 0 저장). 자동 실행 수치는 그 사이에 티커가 읽을
-                  수 있으므로 중간값이 저장되지 않는 편이 안전하다. */}
-              <NumberField
-                label="발행 후보 최소 개수"
-                value={cfg.minCandidates}
-                min={0}
-                disabled={saving}
-                onChange={(value) => patch({ minCandidates: value })}
-                help="부족하면 자동 추천으로 채웁니다."
-              />
-
-              {/* 공용 `CheckboxField`를 쓰지 않는다 — 그건 선택 상태를 `accent`(초록)로
-                  칠하는데, 이 항목은 켜는 것이 **위험한 방향**이다. 초록으로 칠하면
-                  "정상 설정"으로 읽힌다. `fail` 알파 배경으로 두고 텍스트는 `fail-fg`를
-                  쓴다(원색 #DC2626은 본문 대비 미달 — globals.css 주석). */}
-              <label className="flex cursor-pointer items-start gap-2 rounded-md border border-fail/40 bg-fail/10 p-2.5 text-xs">
-                <input
-                  type="checkbox"
-                  checked={cfg.skipReview}
-                  disabled={saving}
-                  onChange={(e) => patch({ skipReview: e.target.checked })}
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-pointer accent-fail"
-                />
-                <span className="min-w-0">
-                  <span className="block font-semibold text-fail-fg">검토 없이 예약 등록</span>
-                  <span className="mt-0.5 block text-[10px] leading-snug text-fail-fg/80">
-                    생성된 글이 사람 확인 없이 예약됩니다. 품질 확인이 필요한 경우 끄세요.
-                  </span>
-                </span>
-              </label>
+              {/* 만들 개수를 여기서 입력하지 않는다 — 하루 발행 건수(발행 설정)에서 다음
+                  발행일에 이미 잡힌 예약을 뺀 만큼을 만든다. 같은 숫자를 두 자리에서 고칠 수
+                  있으면 어느 쪽이 실제 발행량인지 알 수 없다. 대신 그 계산 결과를 읽기 전용으로
+                  보여 준다 — 지금 누르면 몇 개가 나가는지가 판단에 필요한 정보다.
+                  검토 스킵 체크박스도 없다: 자동 발행은 항상 검토 없이 예약한다. */}
+              <div className="rounded-md border border-line bg-raised p-2.5 text-[11px] leading-snug text-ink-mid">
+                <span className="font-semibold text-ink">생성 개수는 하루 발행 건수를 따릅니다.</span>
+                <div className="mt-1">{targetLine(cfg.preview)}</div>
+                <div className="mt-1">생성된 글은 검토 없이 바로 예약됩니다.</div>
+              </div>
 
               {cfg.preview && <AutopilotPreviewBox preview={cfg.preview} />}
 
@@ -248,19 +228,15 @@ export function AutopilotControl() {
         open={confirmOpen}
         onClose={() => setConfirmOpen(false)}
         title="지금 자동 실행을 1회 시작할까요?"
-        description={
-          cfg?.skipReview
-            ? "검토 없이 예약 등록이 켜져 있어 생성된 글이 사람 확인 없이 네이버에 예약됩니다."
-            : "생성까지만 진행하고 예약 등록 전 검토 단계에서 멈춥니다."
-        }
+        description="생성된 글이 사람 확인 없이 네이버에 예약됩니다. 자동 발행에는 검토 단계가 없습니다."
         footer={
           <>
             <Button variant="outline" size="md" onClick={() => setConfirmOpen(false)}>
               취소
             </Button>
-            {/* 검토 스킵이 켜져 있으면 되돌리기 어려운 대외 동작(네이버 예약)이 되므로
-                `danger`로 무게를 올린다. 꺼져 있으면 검토 단계에서 멈추므로 평범한 실행이다. */}
-            <Button variant={cfg?.skipReview ? "danger" : "default"} size="md" onClick={runNow}>
+            {/* 되돌리기 어려운 대외 동작(네이버 예약)이라 `danger`다. 검토 단계가 없어졌으므로
+                이 버튼은 항상 그 무게를 갖는다. */}
+            <Button variant="danger" size="md" onClick={runNow}>
               지금 실행
             </Button>
           </>
@@ -303,6 +279,14 @@ export function AutopilotControl() {
   );
 }
 
+// 다음 발행일 빈자리 문장. 미리보기가 아직 안 왔으면 근거를 만들지 않고 계산 중이라고만 한다 —
+// 여기서 하루 건수를 추측해 보여주면 실제 발행량과 다른 숫자가 화면에 남는다.
+function targetLine(preview?: AutopilotPreview): string {
+  if (!preview) return "다음 발행일 빈자리를 계산합니다.";
+  if (preview.nextPublishDay === null) return "조회 범위 안에 발행일이 없습니다(발행 설정 확인).";
+  return `${preview.nextPublishDay} 하루 ${preview.dailyPublishCount}건 중 ${preview.nextDayTaken}건 예약됨 → ${preview.nextDayOpen}건 채웁니다.`;
+}
+
 function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
   return (
     <div className="rounded-lg border border-line bg-raised p-2.5">
@@ -317,7 +301,9 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
           타일 하나가 그 폭을 다 먹는다. 대신 같은 규칙(라벨 `ink-mid` · 값 `tabular
           font-mono`)만 지킨다. */}
       <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
-        <PreviewStat label="후보" value={preview.publishCandidates} />
+        {/* "후보"(파이프라인 전체 수) 대신 **빈자리**를 세운다 — 이제 이 숫자가 이번 실행이
+            몇 개를 만들지 정하는 값이다. 후보 수는 최소 후보 설정이 있던 시절의 기준이었다. */}
+        <PreviewStat label="빈자리" value={preview.nextDayOpen} />
         <PreviewStat label="대기" value={preview.queued} />
         <PreviewStat label="검토" value={preview.review} />
         <PreviewStat label="예약대기" value={preview.reviewDone} />

@@ -211,7 +211,9 @@ function liveFromRecord(record: AutoRunRecord): AutoRunLive {
     startedAt: record.startedAt?.slice(11) ?? clockOf(startedMs),
     elapsedSec: Math.max(0, Math.round((Date.now() - startedMs) / 1000)),
     target: record.target,
-    visited: record.visited ?? 0,
+    // 발행에는 "확인" 개수가 없다 — 0으로 채우면 화면에 "확인 0개"가 붙어 안 한 일을
+    // 실패한 것처럼 보인다. null이면 그 문구를 아예 안 붙인다(이웃 쪽은 0에서 시작한다).
+    visited: record.visited,
     done: record.done ?? 0,
   };
 }

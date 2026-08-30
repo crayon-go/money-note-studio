@@ -1,10 +1,20 @@
 // 자동 운전(autopilot) 엔진 — 사람 개입 없이 하루 1회 발행 파이프라인을 끝까지 굴린다.
 //
 // 하루 한 번 도는 일:
-//   ① 후보 부족 → 자동 추천(suggest)으로 queued 토픽 보충
+//   ① 다음 발행일 빈자리만큼 준비분이 없으면 자동 추천(suggest)으로 queued 토픽 보충
 //   ② queued 토픽 → 초안 + 썸네일 생성
-//   ③ (검수 스킵 옵션이면) review → review_done 자동 승격
+//   ③ review → review_done 자동 승격(품질 게이트 통과분만)
 //   ④ planAndPersistSchedules → runScheduledRegistrations 로 네이버 예약발행
+//
+// **몇 개를 만드는가는 하루 발행 건수(`daily_publish_count`) 하나가 정한다.** 다음 발행일의
+// 빈자리 = 하루 건수 - 그날 이미 예약된 수이고(`nextPublishDayOpening()`), 거기서 아직 예약이
+// 안 잡힌 준비분을 뺀 만큼만 새로 추천한다. 예: 하루 5건이고 내일 2건이 이미 예약돼 있으면
+// 3건을 채운다. 자동 운전 전용 "최소 후보 수"를 따로 두던 시절에는 하루 건수와 그 값이
+// 어긋나면 어느 쪽이 실제 발행량인지 알 수 없었다.
+//
+// **검수 승격은 조건 없이 한다.** 자동 발행은 사람이 안 볼 때 도는 것이라 review에 쌓아 두면
+// "켜 뒀는데 아무것도 안 나가는" 상태가 조용히 생긴다. 다만 품질 게이트(reviewCompletionIssues)
+// 미달분은 여전히 review에 남는다 — 승격이 무검사라는 뜻은 아니다.
 //
 // **글 업로드 파이프라인까지만 한다.** 하트·댓글·신청은 이웃 자동화 화면의 자동실행이
 // 각자 맡는다(`neighbor-auto-run.ts`). 한때 여기서 발행 후 이웃 하트를 눌렀는데, 같은
@@ -26,13 +36,21 @@ import { localServerBaseUrl } from "./local-server";
 import { logOperation } from "./operation-log";
 import { runningNeighborJob } from "./neighbor-job";
 import { startPublishJob, runningPublishJob } from "./publish-job";
-import { finishRun, setRunLog, startRunNow, type AutoRunLogLine, type AutoRunTrigger } from "./auto-run-history";
+import {
+  finishRun,
+  setRunLog,
+  startRunNow,
+  updateRunProgress,
+  type AutoRunLogLine,
+  type AutoRunTrigger,
+} from "./auto-run-history";
 import { waitForJobFinal } from "./job-registry";
 import { SUGGEST_CATEGORIES, categorySuggestWeight } from "./anthropic";
 import { getMetricsSummary } from "./post-metrics";
 import { reviewCompletionIssues } from "./topic-state";
 import { startDraftGeneration } from "./draft-generation";
 import { startImageGeneration } from "./image-generation";
+import { nextPublishDayOpening, type NextPublishDayOpening } from "./scheduler";
 
 // ---------------------------------------------------------------------
 // 설정 (설정 레지스트리의 autopilot_* 키)
@@ -41,8 +59,6 @@ import { startImageGeneration } from "./image-generation";
 export interface AutopilotConfig {
   enabled: boolean; // 자동 운전 on/off
   hour: number; // 실행 시각(시, 로컬). 분은 0 고정 — 하루 1회면 충분.
-  minCandidates: number; // 발행 후보가 이만큼 미만이면 추천으로 보충
-  skipReview: boolean; // true면 review → review_done 자동 승격(검수 스킵)
 }
 
 export interface AutopilotPreview {
@@ -52,6 +68,12 @@ export interface AutopilotPreview {
   review: number;
   reviewDone: number;
   scheduled: number;
+  // 이번 실행이 몇 개를 목표로 하는지의 근거. 하루 건수는 발행 설정에서 오고, 빈자리는
+  // 다음 발행일에 이미 잡힌 예약을 뺀 수다.
+  dailyPublishCount: number;
+  nextPublishDay: string | null;
+  nextDayTaken: number;
+  nextDayOpen: number;
   metricsCoverage: number;
   measuredPosts: number;
   publishedWithUrl: number;
@@ -78,8 +100,6 @@ export function getAutopilotConfig(): AutopilotConfig {
   return {
     enabled: boolSetting("autopilot_enabled"),
     hour: intSetting("autopilot_hour"),
-    minCandidates: intSetting("autopilot_min_candidates"),
-    skipReview: boolSetting("autopilot_skip_review"),
   };
 }
 
@@ -87,7 +107,9 @@ export function isAutopilotRunning(): boolean {
   return Boolean(globalThis.__autopilotRunning__);
 }
 
-export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig()): AutopilotPreview {
+// 설정을 인자로 받지 않는다 — 미리보기가 보는 값(하루 발행 건수·다음 발행일 예약 수)은
+// 자동 운전 설정이 아니라 발행 설정과 예약 표에서 온다.
+export function getAutopilotPreview(): AutopilotPreview {
   const conn = db();
   const counts = conn
     .prepare(
@@ -111,7 +133,9 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
   if (runningNeighborJob()) warnings.push("이웃 자동화가 실행 중입니다.");
   if (publishedWithUrl > 0 && metricsCoverage < 30) warnings.push(`성과 수집 커버리지가 낮습니다(${metricsCoverage}%).`);
 
-  const suggestNeed = Math.max(0, cfg.minCandidates - publishCandidates);
+  const opening = nextPublishDayOpening();
+  const ready = countUnscheduledCandidates();
+  const suggestNeed = Math.max(0, opening.open - ready);
   plan.push({
     type: "metrics",
     label: "성과 상태 확인",
@@ -125,7 +149,7 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
     label: "주제 추천 보충",
     count: suggestNeed,
     enabled: suggestNeed > 0,
-    detail: suggestNeed > 0 ? `최소 후보 ${cfg.minCandidates}개까지 보충` : "현재 후보 수가 충분합니다.",
+    detail: openingDetail(opening, ready, suggestNeed),
     warnings: [],
   });
   plan.push({
@@ -138,13 +162,13 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
   });
   plan.push({
     type: "promote-review",
-    label: "검토 스킵 승격",
+    label: "검토 자동 승격",
     count: count("review"),
-    enabled: cfg.skipReview && count("review") > 0,
-    detail: cfg.skipReview ? "review 글을 review_done으로 승격" : "검토 스킵이 꺼져 있어 실행하지 않습니다.",
+    enabled: count("review") > 0,
+    detail: "review 글을 review_done으로 승격 (품질 게이트 미달분은 보류)",
     warnings: [],
   });
-  const publishCount = count("review_done") + (cfg.skipReview ? count("review") : 0);
+  const publishCount = count("review_done") + count("review");
   plan.push({
     type: "publish",
     label: "예약 등록",
@@ -163,6 +187,10 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
     review: count("review"),
     reviewDone: count("review_done"),
     scheduled: count("scheduled"),
+    dailyPublishCount: opening.capacity,
+    nextPublishDay: opening.day,
+    nextDayTaken: opening.taken,
+    nextDayOpen: opening.open,
     metricsCoverage,
     measuredPosts,
     publishedWithUrl,
@@ -172,10 +200,10 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
   };
 }
 
-export function startAutopilotRunInBackground(cfg: AutopilotConfig = getAutopilotConfig()): { started: boolean; message?: string } {
+export function startAutopilotRunInBackground(): { started: boolean; message?: string } {
   if (globalThis.__autopilotRunning__) return { started: false, message: "자동 실행이 이미 진행 중입니다." };
   globalThis.__autopilotRunning__ = true;
-  runAutopilotOnce(cfg, { trigger: "manual" })
+  runAutopilotOnce({ trigger: "manual" })
     .catch((e) => console.warn("[autopilot] manual run 실패", e))
     .finally(() => {
       globalThis.__autopilotRunning__ = false;
@@ -189,11 +217,17 @@ export function setAutopilotConfig(partial: Partial<AutopilotConfig>): Autopilot
   const patch: Record<string, unknown> = {};
   if (partial.enabled !== undefined) patch.autopilot_enabled = partial.enabled;
   if (partial.hour !== undefined) patch.autopilot_hour = Math.floor(partial.hour);
-  if (partial.minCandidates !== undefined) patch.autopilot_min_candidates = Math.floor(partial.minCandidates);
-  if (partial.skipReview !== undefined) patch.autopilot_skip_review = partial.skipReview;
   const result = setSettingsChecked(patch);
   if (!result.ok) throw new Error(result.error);
   return getAutopilotConfig();
+}
+
+// "무엇을 근거로 이 개수인가"를 한 줄로. 미리보기와 실행 로그가 같은 문장을 쓴다 —
+// 나중에 "왜 3개만 만들었지?"를 로그만 보고 답할 수 있어야 한다.
+function openingDetail(opening: NextPublishDayOpening, ready: number, need: number): string {
+  if (opening.day === null) return "조회 범위 안에 발행일이 없습니다(발행 설정 확인).";
+  const base = `${opening.day} 하루 ${opening.capacity}건 중 ${opening.taken}건 예약됨 → 빈자리 ${opening.open}건, 준비된 글 ${ready}건`;
+  return need > 0 ? `${base} → ${need}건 추천` : `${base} → 추천 없음`;
 }
 
 // ---------------------------------------------------------------------
@@ -244,7 +278,7 @@ async function tickAutopilot() {
   setSetting(LAST_RUN_DATE_KEY, today);
   globalThis.__autopilotRunning__ = true;
   try {
-    await runAutopilotOnce(cfg, { trigger: "auto", scheduledAt: `${String(cfg.hour).padStart(2, "0")}:00` });
+    await runAutopilotOnce({ trigger: "auto", scheduledAt: `${String(cfg.hour).padStart(2, "0")}:00` });
   } finally {
     globalThis.__autopilotRunning__ = false;
   }
@@ -257,13 +291,17 @@ async function tickAutopilot() {
 // 한 쌍으로 묶을 키가 없다). 단계 로그도 그 행에 그때그때 적는다 — 자동 운전은 한 시간을 넘길 수
 // 있고 job 레지스트리에는 단계별 job이 따로 생기므로, 안 적으면 화면에 "진행 중"만 남는다.
 export async function runAutopilotOnce(
-  cfg: AutopilotConfig = getAutopilotConfig(),
   options: { trigger?: AutoRunTrigger; scheduledAt?: string | null } = {}
 ) {
+  // 목표 개수는 실행 시작 시점에 한 번 정한다 — 단계마다 다시 세면 ②에서 만든 글이
+  // ①의 근거를 바꿔 로그와 실제 동작이 어긋난다.
+  const opening = nextPublishDayOpening();
+  const ready = countUnscheduledCandidates();
+  const suggestNeed = Math.max(0, opening.open - ready);
   logOperation({
     kind: "publish",
     status: "started",
-    message: `자동 운전 시작 (min후보=${cfg.minCandidates}, 검수스킵=${cfg.skipReview})`,
+    message: `자동 운전 시작 (${openingDetail(opening, ready, suggestNeed)})`,
   });
   // trigger 기본값은 "manual"이다 — 라벨일 뿐이라 가드가 걸리진 않지만, 빼먹은 호출부가
   // "자동으로 돌았다"로 보이는 것보다 "직접 실행"으로 보이는 쪽이 사실에 가깝다.
@@ -272,6 +310,9 @@ export async function runAutopilotOnce(
     trigger: options.trigger ?? "manual",
     scheduledAt: options.scheduledAt ?? null,
   });
+  // 목표 개수를 시작 시점에 적어 둔다 — 추천·생성 단계가 수십 분이라, 안 적으면 현황판에
+  // "발행 0개"만 뜬다. 발행 단계에서 실제 분배 수(plan.scheduled)로 덮어쓴다.
+  updateRunProgress(historyId, { target: opening.open, done: 0 });
   const log: AutoRunLogLine[] = [];
   const note = (message: string) => {
     log.push({ at: nowClock(), message });
@@ -281,18 +322,16 @@ export async function runAutopilotOnce(
   let publishStageFailed = false;
   let published: PublishJobSummary | null = null;
 
-  // ① 후보 부족 시 자동 추천 -------------------------------------------------
+  // ① 다음 발행일 빈자리만큼 준비분 채우기 ------------------------------------
   try {
-    const candidates = countPublishCandidates();
-    if (candidates < cfg.minCandidates) {
-      const need = cfg.minCandidates - candidates;
+    note(openingDetail(opening, ready, suggestNeed));
+    if (suggestNeed > 0) {
       logOperation({
         kind: "publish",
         status: "progress",
-        message: `발행 후보 ${candidates}개 < 최소 ${cfg.minCandidates}개 → 자동 추천(${need}개 목표)`,
+        message: `자동 추천 ${suggestNeed}개 목표 (${openingDetail(opening, ready, suggestNeed)})`,
       });
-      note(`발행 후보 ${candidates}개 → 자동 추천 ${need}개 목표`);
-      await runSuggest(need);
+      await runSuggest(suggestNeed);
     }
   } catch (err) {
     hasFailures = true;
@@ -313,36 +352,22 @@ export async function runAutopilotOnce(
   }
 
   // ③ 자동 검수: 품질 게이트 통과분만 review → review_done 승격 ---------------
-  if (cfg.skipReview) {
-    try {
-      const { promoted, held } = promoteReviewToDone();
-      if (promoted > 0 || held > 0) {
-        note(`자동 검수: 승격 ${promoted}건${held > 0 ? `, 보류 ${held}건` : ""}`);
-        logOperation({
-          kind: "publish",
-          status: held > 0 ? "warn" : "progress",
-          message: `자동 검수: 승격 ${promoted}건${held > 0 ? `, 품질 게이트 보류 ${held}건(사람 검수 필요)` : ""}`,
-        });
-      }
-    } catch (err) {
-      hasFailures = true;
-      logFail("검수 자동 승격", err);
-      note(`검수 자동 승격 실패: ${errText(err)}`);
-    }
-  } else {
-    // 검수 스킵이 꺼져 있으면 이번에 생성된 글은 review에 머문다(의도된 안전 동작).
-    // ④는 이전에 사람이 검토 완료(review_done)한 글만 발행하므로, 이번에 만든 글은
-    // 다음 검토 후에야 발행된다는 점을 로그로 남겨 "왜 발행이 0건이지?" 혼란을 줄인다.
-    const reviewing = db()
-      .prepare("SELECT COUNT(*) AS cnt FROM topics WHERE status = 'review'")
-      .get() as { cnt: number };
-    if (reviewing.cnt > 0) {
+  // 조건 없이 돈다. 자동 발행은 사람이 안 볼 때 도는 것이라 승격을 끌 수 있게 두면
+  // 글은 계속 쌓이는데 발행은 0건인 상태가 조용히 이어진다.
+  try {
+    const { promoted, held } = promoteReviewToDone();
+    if (promoted > 0 || held > 0) {
+      note(`자동 검수: 승격 ${promoted}건${held > 0 ? `, 보류 ${held}건` : ""}`);
       logOperation({
         kind: "publish",
-        status: "progress",
-        message: `검수 대기 ${reviewing.cnt}건 — 검수 스킵이 꺼져 있어 이번엔 발행되지 않습니다(사람 검토 후 발행).`,
+        status: held > 0 ? "warn" : "progress",
+        message: `자동 검수: 승격 ${promoted}건${held > 0 ? `, 품질 게이트 보류 ${held}건(사람 검수 필요)` : ""}`,
       });
     }
+  } catch (err) {
+    hasFailures = true;
+    logFail("검수 자동 승격", err);
+    note(`검수 자동 승격 실패: ${errText(err)}`);
   }
 
   // ④ 예약 분배 + 네이버 예약발행 -------------------------------------------
@@ -415,6 +440,19 @@ function countPublishCandidates(): number {
     .prepare(
       `SELECT COUNT(*) AS cnt FROM topics
        WHERE status IN ('queued','drafting','thumbnailing','review','review_done','scheduled')`
+    )
+    .get() as { cnt: number };
+  return row.cnt;
+}
+
+// 아직 예약이 안 잡힌 준비분 — 다음 발행일의 빈자리를 채울 수 있는 글.
+// `'scheduled'`를 제외한다: 그 글들은 이미 슬롯을 차지했고 빈자리 계산(하루 건수 - 예약된 수)에서
+// 이미 빠져 있다. 여기서 또 세면 필요한 개수를 그만큼 적게 봐서 발행이 조용히 모자란다.
+function countUnscheduledCandidates(): number {
+  const row = db()
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM topics
+       WHERE status IN ('queued','drafting','thumbnailing','review','review_done')`
     )
     .get() as { cnt: number };
   return row.cnt;

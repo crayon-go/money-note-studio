@@ -81,6 +81,13 @@ export interface SchedulePreviewResult {
   startedFrom: string;
 }
 
+export interface NextPublishDayOpening {
+  day: string | null; // YYYY-MM-DD. 조회 범위 안에 발행일이 없으면 null.
+  capacity: number; // 그날 상한 = daily_publish_count
+  taken: number; // 그날 이미 예약된 건수
+  open: number; // 더 채울 수 있는 건수 = capacity - taken
+}
+
 // 네이버 예약 UI가 10분 단위만 받는다 — 코드 제약이 아니라 외부 UI 제약이라 설정으로
 // 노출하지 않는다. 발행 가능 시간대와 하루 개수는 설정 레지스트리에 있다.
 const MINUTE_GRID = 10;
@@ -229,6 +236,50 @@ function orderDraftsForCategoryDiversity<T extends DraftToSchedule>(
   return ordered;
 }
 
+// 다음 발행일에 몇 건을 더 채울 수 있는지. 자동 운전이 "오늘 몇 개를 만들까"의 기준으로 쓴다 —
+// 하루 발행 건수(daily_publish_count)에서 그날 이미 예약된 만큼을 뺀 수다.
+//
+// 다음 발행일이 이미 꽉 찼으면 그 다음 날로 넘어가지 않고 open=0을 돌려준다. 기준은 "하루 N건"
+// 하나이고, 모레 분량은 내일 자동 운전이 같은 계산으로 만든다 — 여기서 이월을 시작하면 며칠치를
+// 하루에 몰아 만들게 되고, 그건 사용자가 정한 하루 건수와 다른 숫자가 된다.
+//
+// 슬롯 시각은 보지 않고 개수만 센다. 구간이 좁아 10분 그리드 후보가 없는 경우까지 반영하려면
+// 슬롯을 뽑아야 하지만, 그건 실제 분배(planAndPersistSchedules) 시점의 문제고 여기서는
+// "몇 개를 만들 것인가"만 정한다.
+export function nextPublishDayOpening(now: Date = new Date()): NextPublishDayOpening {
+  const settings = readScheduleSettings();
+  const takenByDay = scheduledCountByDay(db(), now);
+  for (let dayOffset = 1; dayOffset <= settings.lookaheadDays; dayOffset++) {
+    const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);
+    if (settings.restDayEnabled && isRestDay(day)) continue; // 주 1일 휴무는 발행일이 아니다
+    const taken = takenByDay.get(ymd(day)) ?? 0;
+    return {
+      day: ymd(day),
+      capacity: settings.dailyPublishCount,
+      taken,
+      open: Math.max(0, settings.dailyPublishCount - taken),
+    };
+  }
+  return { day: null, capacity: settings.dailyPublishCount, taken: 0, open: 0 };
+}
+
+// 앞으로 발행 예정인 예약을 날짜별 개수로. capacity 차감의 근거다.
+function scheduledCountByDay(conn: ReturnType<typeof db>, now: Date): Map<string, number> {
+  const rows = conn
+    .prepare(
+      `SELECT scheduled_at FROM publish_schedules
+       WHERE status IN ('pending','processing','submitted','submitted_unverified')
+         AND scheduled_at >= ?`
+    )
+    .all(now.toISOString()) as { scheduled_at: string }[];
+  const map = new Map<string, number>();
+  for (const row of rows) {
+    const key = ymd(new Date(row.scheduled_at));
+    map.set(key, (map.get(key) ?? 0) + 1);
+  }
+  return map;
+}
+
 function existingCategoriesByDay(conn: ReturnType<typeof db>, now: Date): Map<string, Set<string>> {
   const rows = conn
     .prepare(
@@ -261,19 +312,7 @@ function collectAvailableSlots(
   const out: AvailableSlot[] = [];
 
   // 이미 잡힌 슬롯 (앞으로 발행 예정) — 날짜별 개수 (capacity 차감용).
-  const existingByDay = new Map<string, number>();
-  const existingRows = conn
-    .prepare(
-      `SELECT scheduled_at FROM publish_schedules
-       WHERE status IN ('pending','processing','submitted','submitted_unverified')
-         AND scheduled_at >= ?`
-    )
-    .all(now.toISOString()) as { scheduled_at: string }[];
-  for (const row of existingRows) {
-    const d = new Date(row.scheduled_at);
-    const key = ymd(d);
-    existingByDay.set(key, (existingByDay.get(key) ?? 0) + 1);
-  }
+  const existingByDay = scheduledCountByDay(conn, now);
 
   for (let dayOffset = 1; dayOffset <= settings.lookaheadDays && out.length < needed; dayOffset++) {
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);

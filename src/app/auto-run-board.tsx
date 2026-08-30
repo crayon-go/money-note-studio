@@ -148,6 +148,15 @@ export function AutoRunBoard({
   const queuedCount = shown.filter((run) => run.state === "queued").length;
   const doneToday = shown.filter((run) => run.last && run.last.finishedAt?.startsWith(status.today)).length;
 
+  // 주요 로그는 진행 중인 자동화가 있으면 그것을, 없으면 **가장 최근에 끝난** 자동화의 것을
+  // 보여준다. 진행 중일 때만 보여주면 끝나는 순간 로그가 사라져 "무슨 일이 있었는지"를 볼 자리가
+  // 없다 — 자동실행은 사람이 안 볼 때 도는 것이라 끝난 뒤에 보는 쪽이 오히려 기본이다.
+  const runningRow = shown.find((run) => run.state === "running");
+  const lastFinishedRow = shown
+    .filter((run) => run.last?.finishedAt)
+    .sort((a, b) => (b.last!.finishedAt ?? "").localeCompare(a.last!.finishedAt ?? ""))[0];
+  const logRow = runningRow ?? lastFinishedRow;
+
   return (
     <div className="grid gap-3">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-mid">
@@ -202,7 +211,10 @@ export function AutoRunBoard({
         ))}
       </ul>
 
-      <AutoRunLogLines title="진행 중 주요 로그" lines={shown.find((run) => run.state === "running")?.logs ?? []} />
+      <AutoRunLogLines
+        title={`${runningRow ? "진행 중" : "마지막 실행"} 주요 로그${logRow ? ` · ${logRow.label}` : ""}`}
+        lines={logRow?.logs ?? []}
+      />
     </div>
   );
 }

@@ -680,24 +680,11 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     label: "자동 운전 실행 시각",
     unit: "시",
   },
-  {
-    key: "autopilot_min_candidates",
-    type: "int",
-    default: 3,
-    min: 0,
-    max: 50,
-    group: "internal",
-    internal: true,
-    label: "자동 운전 최소 후보 수",
-  },
-  {
-    key: "autopilot_skip_review",
-    type: "bool",
-    default: false,
-    group: "internal",
-    internal: true,
-    label: "자동 운전 검수 스킵",
-  },
+  // autopilot_min_candidates / autopilot_skip_review는 없다(2026-08-30).
+  // 만들 개수는 `daily_publish_count`에서 다음 발행일에 이미 예약된 만큼을 뺀 수다
+  // (`nextPublishDayOpening()`) — 하루 건수를 정하는 자리가 두 곳이면 어느 쪽이 실제
+  // 발행량인지 알 수 없다. 검수 승격은 조건 없이 한다 — 자동 발행은 사람이 안 볼 때
+  // 도는 것이고, 끌 수 있게 두면 "켜 뒀는데 아무것도 안 나가는" 상태가 조용히 생긴다.
   {
     key: "autopilot_last_run_date",
     type: "string",

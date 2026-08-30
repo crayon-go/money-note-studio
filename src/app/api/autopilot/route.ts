@@ -11,13 +11,13 @@ export const maxDuration = 3600;
 
 export async function GET() {
   const config = getAutopilotConfig();
-  return NextResponse.json({ ...config, preview: getAutopilotPreview(config) });
+  return NextResponse.json({ ...config, preview: getAutopilotPreview() });
 }
 
 export async function PATCH(req: Request) {
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
   const config = setAutopilotConfig(body);
-  return NextResponse.json({ ...config, preview: getAutopilotPreview(config) });
+  return NextResponse.json({ ...config, preview: getAutopilotPreview() });
 }
 
 export async function POST() {
