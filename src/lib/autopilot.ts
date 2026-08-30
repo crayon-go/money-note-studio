@@ -26,6 +26,7 @@ import { localServerBaseUrl } from "./local-server";
 import { logOperation } from "./operation-log";
 import { runningNeighborJob } from "./neighbor-job";
 import { startPublishJob, runningPublishJob } from "./publish-job";
+import { finishRun, setRunLog, startRunNow, type AutoRunLogLine, type AutoRunTrigger } from "./auto-run-history";
 import { waitForJobFinal } from "./job-registry";
 import { SUGGEST_CATEGORIES, categorySuggestWeight } from "./anthropic";
 import { getMetricsSummary } from "./post-metrics";
@@ -174,7 +175,7 @@ export function getAutopilotPreview(cfg: AutopilotConfig = getAutopilotConfig())
 export function startAutopilotRunInBackground(cfg: AutopilotConfig = getAutopilotConfig()): { started: boolean; message?: string } {
   if (globalThis.__autopilotRunning__) return { started: false, message: "자동 실행이 이미 진행 중입니다." };
   globalThis.__autopilotRunning__ = true;
-  runAutopilotOnce(cfg)
+  runAutopilotOnce(cfg, { trigger: "manual" })
     .catch((e) => console.warn("[autopilot] manual run 실패", e))
     .finally(() => {
       globalThis.__autopilotRunning__ = false;
@@ -243,20 +244,42 @@ async function tickAutopilot() {
   setSetting(LAST_RUN_DATE_KEY, today);
   globalThis.__autopilotRunning__ = true;
   try {
-    await runAutopilotOnce(cfg);
+    await runAutopilotOnce(cfg, { trigger: "auto", scheduledAt: `${String(cfg.hour).padStart(2, "0")}:00` });
   } finally {
     globalThis.__autopilotRunning__ = false;
   }
 }
 
 // 발행 파이프라인을 한 번 끝까지 굴린다. 각 단계는 독립 try/catch — 한 단계가 실패해도 다음으로.
-export async function runAutopilotOnce(cfg: AutopilotConfig = getAutopilotConfig()) {
+//
+// 실행 1회 = `auto_run_history`의 'publish' 행 1개. 현황판이 이웃 자동화와 같은 목록에 글 발행을
+// 세우려면 시작·완료 시각이 한 행에 있어야 한다(operation_logs는 시작과 완료가 별개 행이라
+// 한 쌍으로 묶을 키가 없다). 단계 로그도 그 행에 그때그때 적는다 — 자동 운전은 한 시간을 넘길 수
+// 있고 job 레지스트리에는 단계별 job이 따로 생기므로, 안 적으면 화면에 "진행 중"만 남는다.
+export async function runAutopilotOnce(
+  cfg: AutopilotConfig = getAutopilotConfig(),
+  options: { trigger?: AutoRunTrigger; scheduledAt?: string | null } = {}
+) {
   logOperation({
     kind: "publish",
     status: "started",
     message: `자동 운전 시작 (min후보=${cfg.minCandidates}, 검수스킵=${cfg.skipReview})`,
   });
+  // trigger 기본값은 "manual"이다 — 라벨일 뿐이라 가드가 걸리진 않지만, 빼먹은 호출부가
+  // "자동으로 돌았다"로 보이는 것보다 "직접 실행"으로 보이는 쪽이 사실에 가깝다.
+  const historyId = startRunNow({
+    kind: "publish",
+    trigger: options.trigger ?? "manual",
+    scheduledAt: options.scheduledAt ?? null,
+  });
+  const log: AutoRunLogLine[] = [];
+  const note = (message: string) => {
+    log.push({ at: nowClock(), message });
+    setRunLog(historyId, log);
+  };
   let hasFailures = false;
+  let publishStageFailed = false;
+  let published: PublishJobSummary | null = null;
 
   // ① 후보 부족 시 자동 추천 -------------------------------------------------
   try {
@@ -268,20 +291,25 @@ export async function runAutopilotOnce(cfg: AutopilotConfig = getAutopilotConfig
         status: "progress",
         message: `발행 후보 ${candidates}개 < 최소 ${cfg.minCandidates}개 → 자동 추천(${need}개 목표)`,
       });
+      note(`발행 후보 ${candidates}개 → 자동 추천 ${need}개 목표`);
       await runSuggest(need);
     }
   } catch (err) {
     hasFailures = true;
     logFail("자동 추천", err);
+    note(`자동 추천 실패: ${errText(err)}`);
   }
 
   // ② queued 토픽 → 초안 + 썸네일 생성 ---------------------------------------
   try {
+    note("초안·썸네일 생성 시작");
     const failed = await generateQueuedDrafts();
     if (failed > 0) hasFailures = true;
+    note(failed > 0 ? `초안·썸네일 생성 종료 (실패 ${failed}건)` : "초안·썸네일 생성 완료");
   } catch (err) {
     hasFailures = true;
     logFail("초안·썸네일 생성", err);
+    note(`초안·썸네일 생성 실패: ${errText(err)}`);
   }
 
   // ③ 자동 검수: 품질 게이트 통과분만 review → review_done 승격 ---------------
@@ -289,6 +317,7 @@ export async function runAutopilotOnce(cfg: AutopilotConfig = getAutopilotConfig
     try {
       const { promoted, held } = promoteReviewToDone();
       if (promoted > 0 || held > 0) {
+        note(`자동 검수: 승격 ${promoted}건${held > 0 ? `, 보류 ${held}건` : ""}`);
         logOperation({
           kind: "publish",
           status: held > 0 ? "warn" : "progress",
@@ -298,6 +327,7 @@ export async function runAutopilotOnce(cfg: AutopilotConfig = getAutopilotConfig
     } catch (err) {
       hasFailures = true;
       logFail("검수 자동 승격", err);
+      note(`검수 자동 승격 실패: ${errText(err)}`);
     }
   } else {
     // 검수 스킵이 꺼져 있으면 이번에 생성된 글은 review에 머문다(의도된 안전 동작).
@@ -320,11 +350,16 @@ export async function runAutopilotOnce(cfg: AutopilotConfig = getAutopilotConfig
   // 직접 planAndPersistSchedules/runScheduledRegistrations를 호출하면 사용자 발행과
   // 같은 슬롯을 두 Playwright가 동시에 등록해 세션 충돌·봇 판정 위험이 있다.
   try {
-    const summary = await runPublishViaJob();
+    note("예약발행 시작");
+    const summary = await runPublishViaJob(historyId);
+    published = summary;
     if (summary.failed > 0) hasFailures = true;
+    note(`예약발행 종료: ${summary.total}건 중 ${summary.success}건 등록${summary.failed > 0 ? `, ${summary.failed}건 실패` : ""}`);
   } catch (err) {
     hasFailures = true;
+    publishStageFailed = true;
     logFail("예약발행", err);
+    note(`예약발행 실패: ${errText(err)}`);
   }
 
   logOperation({
@@ -332,13 +367,39 @@ export async function runAutopilotOnce(cfg: AutopilotConfig = getAutopilotConfig
     status: hasFailures ? "warn" : "success",
     message: hasFailures ? "자동 운전 종료(일부 단계 실패)" : "자동 운전 종료",
   });
+
+  // 발행 자체가 못 돌았으면 실패, 글은 나갔는데 어느 단계가 어긋났으면 warn이다. 둘을 합쳐
+  // 실패로 적으면 나간 글이 실패로 보이고, 성공으로 적으면 실패가 사라진다.
+  finishRun(historyId, {
+    status: publishStageFailed ? "failed" : hasFailures ? "warn" : "success",
+    counts: published
+      ? { target: published.total, visited: null, done: published.success }
+      : undefined,
+    message: publishStageFailed
+      ? "예약발행 단계가 실패했습니다."
+      : hasFailures
+        ? "일부 단계가 실패했습니다(로그 확인)."
+        : null,
+    log,
+  });
+}
+
+function errText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function nowClock(): string {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(
+    now.getSeconds()
+  ).padStart(2, "0")}`;
 }
 
 function logFail(stage: string, err: unknown) {
   logOperation({
     kind: "publish",
     status: "failed",
-    message: `자동 운전 단계 실패(${stage}): ${err instanceof Error ? err.message : String(err)}`,
+    message: `자동 운전 단계 실패(${stage}): ${errText(err)}`,
   });
 }
 
@@ -455,13 +516,15 @@ function isPublishJobSummary(value: unknown): value is PublishJobSummary {
   );
 }
 
-function runPublishViaJob(): Promise<PublishJobSummary> {
+function runPublishViaJob(historyId: number): Promise<PublishJobSummary> {
   return new Promise((resolve, reject) => {
     // 이미 수동 발행이 돌고 있으면 그 job에 편승해 완주만 기다린다(이중 분배 방지).
     if (runningPublishJob()) {
       logOperation({ kind: "publish", status: "warn", message: "예약발행 양보 — 수동 발행이 이미 실행 중(완주 대기)" });
     }
-    const result = startPublishJob();
+    // historyId를 넘겨 진행 개수를 자동 운전 행에 적게 한다 — 발행 job이 자기 행을 따로 만들면
+    // 현황판에 자동 운전 1회가 두 줄로 보인다.
+    const result = startPublishJob({ historyId });
     if (!result.job) {
       reject(new Error(`다른 네이버 작업(${result.conflict ?? "자동화"}) 실행 중`));
       return;

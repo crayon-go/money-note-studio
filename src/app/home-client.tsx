@@ -792,9 +792,9 @@ export default function HomeClient({
 
       <main className="mx-auto max-w-7xl space-y-8 px-6 py-7">
         <DashboardSummary stats={dashboardStats} />
+        <AutoRunPanel />
         <TopicClusterMap clusters={clusters} />
         <InflowOpportunityPanel opportunities={inflowOpportunities} />
-        <AutoRunPanel />
         {/* 사이드바의 `/#topics`가 도착하는 자리. **`scroll-mt`가 필요하다** — 상태 바가
             `sticky top-0`이라 앵커로 점프하면 섹션 머리글이 그 아래로 숨는다. */}
         <div id="topics" className="scroll-mt-16 space-y-8">

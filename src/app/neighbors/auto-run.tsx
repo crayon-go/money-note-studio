@@ -3,9 +3,9 @@
 import { Clock } from "lucide-react";
 import { settingDef } from "@/lib/settings-registry";
 import type { AutoRunKeys } from "@/lib/neighbor-auto-run-keys";
-import type { AutoRunKindStatus } from "@/lib/neighbor-auto-run-status";
+import type { AutoRunKindStatus } from "@/lib/auto-run-status";
 import type { ServerSettings } from "../use-server-settings";
-import { AutoRunHistory } from "../auto-run-status";
+import { AutoRunHistory } from "../auto-run-board";
 import { CheckboxField } from "./components";
 
 // 자동화 패널 안에 들어가는 자동실행 블록 — 켜짐 여부와 매일 실행할 시각(시·분).

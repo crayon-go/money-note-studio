@@ -10,13 +10,13 @@ import type {
   AutoRunRunView,
   AutoRunState,
   AutoRunStatusPayload,
-} from "@/lib/neighbor-auto-run-status";
+} from "@/lib/auto-run-status";
 
 // 자동실행 현황 화면 — 이웃 페이지의 자동화별 패널과 홈 현황판이 **같은 컴포넌트**를 쓴다.
 // 상태 문구·색·시간 표기를 한 곳에 두려는 것이다. 두 화면이 각자 만들면 같은 실행을
 // 한쪽은 "완료", 다른 쪽은 "진행 중"으로 보여주는 일이 생긴다.
 //
-// 타입만 서버 모듈(`neighbor-auto-run-status.ts`)에서 가져온다 — `import type`은 컴파일에서
+// 타입만 서버 모듈(`auto-run-status.ts`)에서 가져온다 — `import type`은 컴파일에서
 // 지워지므로 better-sqlite3가 클라이언트 번들에 들어가지 않는다.
 
 // 15초. 자동화 한 건은 수십 분 걸리므로 이보다 잦게 물어도 화면이 달라지지 않는다
@@ -91,6 +91,8 @@ const RUN_BADGE: Record<AutoRunRunView["status"], { label: string; tone: "ok" | 
   queued: { label: "대기", tone: "warn" },
   running: { label: "진행 중", tone: "info" },
   success: { label: "완료", tone: "ok" },
+  // 글 발행처럼 단계가 여러 개인 자동화에서 "글은 나갔는데 한 단계가 어긋난" 실행.
+  warn: { label: "일부 실패", tone: "warn" },
   failed: { label: "실패", tone: "fail" },
   cancelled: { label: "취소", tone: "warn" },
 };
@@ -114,7 +116,16 @@ function stateIcon(state: AutoRunState) {
 // 홈 현황판 — 다섯 자동화를 한눈에
 // ---------------------------------------------------------------------
 
-export function AutoRunBoard({ status, error }: { status: AutoRunStatusPayload | null; error: string | null }) {
+export function AutoRunBoard({
+  status,
+  error,
+  exclude,
+}: {
+  status: AutoRunStatusPayload | null;
+  error: string | null;
+  /** 이 화면과 무관한 줄을 뺀다(이웃 페이지에서는 글 발행 줄을 빼는 데 쓴다). */
+  exclude?: AutoRunKindStatus["kind"][];
+}) {
   if (error) {
     return (
       <p className="text-xs text-fail-fg" role="alert">
@@ -124,23 +135,23 @@ export function AutoRunBoard({ status, error }: { status: AutoRunStatusPayload |
   }
   if (!status) return <p className="text-xs text-ink-mid">현황을 불러오고 있습니다…</p>;
 
-  // 하루의 흐름 순서로 세운다 — 다섯 개가 언제 어떻게 퍼져 있는지가 이 화면의 목적이다.
+  const shown = exclude?.length ? status.runs.filter((run) => !exclude.includes(run.kind)) : status.runs;
+
+  // 하루의 흐름 순서로 세운다 — 자동화들이 언제 어떻게 퍼져 있는지가 이 화면의 목적이다.
   // 꺼진 자동화는 예정 시각이 의미 없으므로 뒤로 내린다.
-  const rows = [...status.runs].sort((a, b) => {
+  const rows = [...shown].sort((a, b) => {
     if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
     return a.scheduledAt.localeCompare(b.scheduledAt);
   });
-  const enabledCount = status.runs.filter((run) => run.enabled).length;
-  const runningCount = status.runs.filter((run) => run.state === "running").length;
-  const queuedCount = status.runs.filter((run) => run.state === "queued").length;
-  const doneToday = status.runs.filter(
-    (run) => run.last && run.last.finishedAt?.startsWith(status.today)
-  ).length;
+  const enabledCount = shown.filter((run) => run.enabled).length;
+  const runningCount = shown.filter((run) => run.state === "running").length;
+  const queuedCount = shown.filter((run) => run.state === "queued").length;
+  const doneToday = shown.filter((run) => run.last && run.last.finishedAt?.startsWith(status.today)).length;
 
   return (
     <div className="grid gap-3">
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-mid">
-        <Badge tone={enabledCount > 0 ? "ok" : "neutral"}>자동실행 {enabledCount}/{status.runs.length}개 켜짐</Badge>
+        <Badge tone={enabledCount > 0 ? "ok" : "neutral"}>자동실행 {enabledCount}/{shown.length}개 켜짐</Badge>
         {runningCount > 0 && <Badge tone="info">진행 중 {runningCount}개</Badge>}
         {queuedCount > 0 && <Badge tone="warn">대기 {queuedCount}개</Badge>}
         <Badge tone="neutral">오늘 완료 {doneToday}개</Badge>
@@ -164,7 +175,8 @@ export function AutoRunBoard({ status, error }: { status: AutoRunStatusPayload |
               <p className="tabular mt-1 text-[11px] text-info-fg">
                 {run.live.startedAt} 시작 · {durationLabel(run.live.elapsedSec)} 경과 ·{" "}
                 {run.countNoun} {run.live.done}
-                {run.live.target != null ? `/${run.live.target}` : ""}개 · 확인 {run.live.visited}개
+                {run.live.target != null ? `/${run.live.target}` : ""}개
+                {run.live.visited != null ? ` · 확인 ${run.live.visited}개` : ""}
               </p>
             ) : run.state === "queued" ? (
               <p className="tabular mt-1 text-[11px] text-warn-fg">
@@ -182,16 +194,15 @@ export function AutoRunBoard({ status, error }: { status: AutoRunStatusPayload |
             )}
 
             {run.last?.message && run.last.status !== "success" && (
-              <p className="mt-1 text-[11px] text-fail-fg">{run.last.message}</p>
+              <p className={cn("mt-1 text-[11px]", run.last.status === "failed" ? "text-fail-fg" : "text-warn-fg")}>
+                {run.last.message}
+              </p>
             )}
           </li>
         ))}
       </ul>
 
-      <AutoRunLogLines
-        title="진행 중 주요 로그"
-        lines={status.runs.find((run) => run.state === "running")?.logs ?? []}
-      />
+      <AutoRunLogLines title="진행 중 주요 로그" lines={shown.find((run) => run.state === "running")?.logs ?? []} />
     </div>
   );
 }
@@ -237,7 +248,9 @@ export function AutoRunHistory({ run }: { run: AutoRunKindStatus | undefined }) 
             <span>({durationLabel(item.durationSec)})</span>
             {countText(item, run.countNoun) && <span>{countText(item, run.countNoun)}</span>}
             {item.keyword && <span>키워드 {item.keyword}</span>}
-            {item.message && item.status !== "success" && <span className="text-fail-fg">{item.message}</span>}
+            {item.message && item.status !== "success" && (
+              <span className={item.status === "failed" ? "text-fail-fg" : "text-warn-fg"}>{item.message}</span>
+            )}
           </li>
         ))}
       </ul>

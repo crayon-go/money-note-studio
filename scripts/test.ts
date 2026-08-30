@@ -241,10 +241,10 @@ import {
   recentRuns,
   requeueRun,
   runningRuns,
-  startManualRun,
+  startRunNow,
   todayRunDate,
-} from "../src/lib/neighbor-run-history";
-import { autoRunStatus } from "../src/lib/neighbor-auto-run-status";
+} from "../src/lib/auto-run-history";
+import { autoRunStatus } from "../src/lib/auto-run-status";
 import { DEFAULT_COMMENT_TEMPLATES, DEFAULT_NEIGHBOR_MESSAGES, parseTemplateList, stringifyTemplateList } from "../src/lib/neighbor-templates";
 import { DIFFICULTY_LABELS } from "../src/lib/utils";
 
@@ -262,6 +262,8 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "migrations: rolls back v2 while preserving an existing v1", fn: testMigrationVersion2Rollback },
   { name: "migrations: rolls back v3 while preserving an existing v2", fn: testMigrationVersion3Rollback },
   { name: "migrations: rolls back v4 while preserving v1~v3", fn: testMigrationVersion4Rollback },
+  { name: "migrations: rolls back v5 while preserving v1~v4", fn: testMigrationVersion5Rollback },
+  { name: "migrations: v5 rename keeps rows and accepts the warn status", fn: testMigrationVersion5KeepsRows },
   { name: "migrations: rejects a future schema version", fn: testMigrationFutureVersion },
   { name: "migrations: rejects a version gap", fn: testMigrationVersionGap },
   { name: "migrations: rejects a malformed recorded schema", fn: testMigrationSchemaContract },
@@ -383,7 +385,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "settings-registry: defines defaults, bounds, groups, and parsers", fn: testSettingsRegistryContracts },
   { name: "neighbors: per-automation auto-run is the only scheduler", fn: testNeighborAutoRunContracts },
   { name: "neighbors: auto-run history records one row per run with times and counts", fn: testNeighborRunHistory },
-  { name: "neighbors: auto-run status payload covers all five automations", fn: testAutoRunStatusPayload },
+  { name: "neighbors: auto-run status payload covers five neighbor automations plus publishing", fn: testAutoRunStatusPayload },
   { name: "neighbors: templates survive a round trip and never end up empty", fn: testNeighborTemplateList },
   { name: "settings: validates, rejects, and reads every registry key", fn: testSettingsReadWrite },
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
@@ -464,7 +466,7 @@ const MIGRATION_TABLES = [
   "keyword_volume_cache",
   "content_entities",
   "topic_blueprints",
-  "neighbor_auto_run_history",
+  "auto_run_history",
 ] as const;
 
 const VERSION_2_COLUMNS: Record<string, string[]> = {
@@ -504,12 +506,13 @@ async function testMigrationFreshDatabase() {
     migrateDatabase(conn, { beforeRecordVersion: (version) => recordedVersions.push(version) });
 
     const versions = conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all();
-    assert.deepEqual(recordedVersions, [1, 2, 3, 4]);
+    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5]);
     assert.deepEqual(versions, [
       { version: 1, name: "baseline" },
       { version: 2, name: "content-blueprints" },
       { version: 3, name: "draft-generation-choices" },
       { version: 4, name: "neighbor-auto-run-history" },
+      { version: 5, name: "auto-run-history" },
     ]);
     const tables = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -754,7 +757,7 @@ function testMigrationVersion2Upgrade() {
     assert.deepEqual(draft, { title: "v2 draft", generation_choices: null });
     assert.deepEqual(
       conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]
     );
   } finally {
     conn.close();
@@ -767,7 +770,7 @@ function testMigrationIdempotence() {
     conn.pragma("foreign_keys = ON");
     migrateDatabase(conn);
     migrateDatabase(conn);
-    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 4);
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 5);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM settings WHERE key = 'daily_publish_count'").get() as { count: number }).count, 1);
   } finally {
     conn.close();
@@ -854,6 +857,82 @@ function testMigrationVersion4Rollback() {
       [{ version: 1 }, { version: 2 }, { version: 3 }]
     );
     assert.equal(tableExistsForTest(conn, "neighbor_auto_run_history"), false);
+    assert.equal(tableExistsForTest(conn, "auto_run_history"), false);
+  } finally {
+    conn.close();
+  }
+}
+
+/**
+ * v5(이력 표를 이웃 전용 → 공용으로 개명)가 실패하면 v4 상태가 그대로 남아야 한다.
+ * 반쯤 개명된 상태(새 표는 있고 버전은 4)로 서버가 뜨면 코드는 새 이름으로 INSERT하는데
+ * 스키마 검증은 옛 이름을 요구해 부팅에서 죽는다.
+ */
+function testMigrationVersion5Rollback() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion4(conn);
+
+    assert.throws(
+      () => migrateDatabase(conn, {
+        beforeRecordVersion: (version) => {
+          if (version === 5) throw new Error("injected v5 failure");
+        },
+      }),
+      /injected v5 failure/
+    );
+    assert.deepEqual(
+      conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]
+    );
+    assert.equal(tableExistsForTest(conn, "neighbor_auto_run_history"), true);
+    assert.equal(tableExistsForTest(conn, "auto_run_history"), false);
+  } finally {
+    conn.close();
+  }
+}
+
+/**
+ * 개명은 행을 그대로 옮긴다 — 화면의 "최근 5회"가 이 마이그레이션에서 비면 안 된다.
+ * 그리고 새 표는 'warn'을 받는다: 글 발행 자동 운전은 "글은 나갔는데 한 단계가 실패한" 실행이
+ * 실제로 나오고, 그걸 failed로 적으면 나간 글이 실패로 보인다.
+ */
+function testMigrationVersion5KeepsRows() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion4(conn);
+    conn
+      .prepare(
+        `INSERT INTO neighbor_auto_run_history (id, kind, trigger_source, run_date, status, queued_at)
+         VALUES (7, 'neighbor-feed-like', 'auto', '2026-08-30', 'success', '2026-08-30 09:00:00')`
+      )
+      .run();
+
+    migrateDatabase(conn);
+
+    const rows = conn.prepare("SELECT id, kind, status FROM auto_run_history").all();
+    assert.deepEqual(rows, [{ id: 7, kind: "neighbor-feed-like", status: "success" }]);
+    assert.equal(tableExistsForTest(conn, "neighbor_auto_run_history"), false);
+    conn
+      .prepare(
+        `INSERT INTO auto_run_history (kind, trigger_source, run_date, status, queued_at)
+         VALUES ('publish', 'auto', '2026-08-30', 'warn', '2026-08-30 10:00:00')`
+      )
+      .run();
+    assert.throws(
+      () =>
+        conn
+          .prepare(
+            `INSERT INTO auto_run_history (kind, trigger_source, run_date, status, queued_at)
+             VALUES ('publish', 'auto', '2026-08-30', 'partial', '2026-08-30 10:00:00')`
+          )
+          .run(),
+      /CHECK constraint failed/
+    );
   } finally {
     conn.close();
   }
@@ -898,9 +977,9 @@ function testMigrationFutureVersion() {
         name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
-      INSERT INTO schema_migrations (version, name) VALUES (5, 'future');
+      INSERT INTO schema_migrations (version, name) VALUES (6, 'future');
     `);
-    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*5/);
+    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*6/);
     assert.equal(tableExistsForTest(conn, "topics"), false);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 1);
   } finally {
@@ -1008,12 +1087,25 @@ function downgradeTestDatabaseToVersion2(conn: Database.Database): void {
   `);
 }
 
-// v4는 테이블 추가뿐이라 되돌리기가 DROP 하나다. v2로 내리는 경로도 이걸 먼저 지난다 —
-// version 4가 남은 채 3을 지우면 버전 간격 검사가 먼저 걸려 테스트가 다른 이유로 실패한다.
+// v4는 테이블 추가뿐이라 되돌리기가 DROP 하나다(v5의 개명을 먼저 되돌린다). v2로 내리는 경로도
+// 이걸 먼저 지난다 — 위 버전이 남은 채 아래를 지우면 버전 간격 검사가 먼저 걸려 테스트가 다른
+// 이유로 실패한다.
 function downgradeTestDatabaseToVersion3(conn: Database.Database): void {
+  downgradeTestDatabaseToVersion4(conn);
   conn.exec(`
     DROP TABLE IF EXISTS neighbor_auto_run_history;
     DELETE FROM schema_migrations WHERE version = 4;
+  `);
+}
+
+// v5는 이력 표의 개명이라 되돌리기가 이름을 되돌리는 것이다(옛 이름의 인덱스까지).
+function downgradeTestDatabaseToVersion4(conn: Database.Database): void {
+  if (!tableExistsForTest(conn, "auto_run_history")) return;
+  conn.exec(`
+    DROP INDEX IF EXISTS idx_auto_run_history_kind;
+    ALTER TABLE auto_run_history RENAME TO neighbor_auto_run_history;
+    CREATE INDEX idx_neighbor_auto_run_history_kind ON neighbor_auto_run_history(kind, queued_at);
+    DELETE FROM schema_migrations WHERE version = 5;
   `);
 }
 
@@ -5908,6 +6000,18 @@ async function testNeighborAutoRunContracts() {
   const autopilot = stripComments(await fs.readFile(path.join(root, "src/lib/autopilot.ts"), "utf8"));
   assert.doesNotMatch(autopilot, /runNeighborFeedLikes|startNeighborJob/, "오토파일럿이 이웃 활동을 직접 돌린다");
   assert.doesNotMatch(autopilot, /neighborBoost/, "오토파일럿에 이웃 하트 부스트가 남아 있다");
+  // 글 발행도 같은 이력 표에 1행을 남긴다 — 현황판의 시작·완료·소요는 여기서만 나온다.
+  assert.match(autopilot, /startRunNow\(\{\s*kind: "publish"/, "자동 운전이 이력 행을 만들지 않는다");
+  assert.match(autopilot, /finishRun\(historyId/, "자동 운전이 이력 행을 마감하지 않는다");
+  assert.match(autopilot, /setRunLog\(historyId/, "자동 운전이 진행 로그를 남기지 않는다 — 한 시간 넘게 진행 중만 보인다");
+  // 단계가 여럿이라 "글은 나갔는데 한 단계가 실패한" 실행이 나온다. failed로 적으면 나간 글이
+  // 실패로 보이고 success로 적으면 실패가 사라진다.
+  assert.match(autopilot, /status: publishStageFailed \? "failed" : hasFailures \? "warn" : "success"/);
+  assert.match(autopilot, /startPublishJob\(\{ historyId \}\)/, "자동 운전 1회가 이력 두 줄로 남는다");
+  const publishJob = stripComments(await fs.readFile(path.join(root, "src/lib/publish-job.ts"), "utf8"));
+  assert.match(publishJob, /startRunNow\(\{ kind: "publish", trigger: "manual" \}\)/, "사람이 누른 발행이 이력에 남지 않는다");
+  assert.match(publishJob, /ownHistoryId/, "자동 운전이 넘긴 행을 발행 job이 함께 마감한다 — 마감이 두 번이 된다");
+  assert.match(publishJob, /updateRunProgress\(historyId/, "발행 진행 개수가 이력 행에 적히지 않는다 — 현황판이 0으로 보인다");
   const instrumentation = await fs.readFile(path.join(root, "src/instrumentation.ts"), "utf8");
   assert.match(instrumentation, /startAutoRunTicker/, "자동실행 티커가 기동되지 않는다");
   assert.doesNotMatch(instrumentation, /startRoutineTicker/, "옛 루틴 티커가 남아 있다");
@@ -5937,14 +6041,14 @@ async function testNeighborAutoRunContracts() {
   // 홈에도 현황판이 있다(사용자 요구: "메인페이지에서 자동화현황도 보여주면 좋겠어").
   const homeClient = await fs.readFile(path.join(root, "src/app/home-client.tsx"), "utf8");
   assert.match(homeClient, /<AutoRunPanel \/>/, "홈에 자동실행 현황판이 없다");
-  const board = await fs.readFile(path.join(root, "src/app/auto-run-status.tsx"), "utf8");
+  const board = await fs.readFile(path.join(root, "src/app/auto-run-board.tsx"), "utf8");
   // 서버 모듈에서 값(런타임 심볼)을 끌어오면 better-sqlite3가 클라이언트 번들에 들어가 빌드가 깨진다.
   assert.doesNotMatch(
     board,
-    /^import \{[^}]*\} from "@\/lib\/neighbor-auto-run-status"/m,
+    /^import \{[^}]*\} from "@\/lib\/auto-run-status"/m,
     "현황 화면이 서버 모듈에서 값을 import한다 — 타입만 가져와야 한다"
   );
-  assert.match(board, /import type \{[\s\S]{0,200}\} from "@\/lib\/neighbor-auto-run-status"/);
+  assert.match(board, /import type \{[\s\S]{0,200}\} from "@\/lib\/auto-run-status"/);
 
   // ⑤ 그룹·문구·정렬은 서버 설정이다. 브라우저에만 있으면 자동실행이 다른 값으로 돈다.
   for (const stale of [
@@ -6019,7 +6123,7 @@ function testNeighborRunHistory() {
   assert.equal(requeued.startedAt, null);
 
   // 손으로 누른 실행은 대기열을 거치지 않으므로 바로 running이고 예정 시각이 없다.
-  const manual = startManualRun({ kind: "neighbor-comment", keyword: "  기준금리  " });
+  const manual = startRunNow({ kind: "neighbor-comment", trigger: "manual", keyword: "  기준금리  " });
   const manualRow = latestRun("neighbor-comment")!;
   assert.equal(manualRow.id, manual);
   assert.equal(manualRow.trigger, "manual");
@@ -6067,15 +6171,30 @@ function testNeighborRunHistory() {
   assert.match(lines[0].at, /^\d{2}:\d{2}:\d{2}$/);
 }
 
-/** 현황 응답은 다섯 자동화를 **항상** 담는다. 빠진 종류는 화면에서 통째로 사라진다. */
+/**
+ * 현황 응답은 이웃 다섯 + 글 발행을 **항상** 담는다. 빠진 종류는 화면에서 통째로 사라진다.
+ *
+ * 글 발행은 `AUTO_RUN_KEYS`에 넣지 않는다 — 그 표는 이웃 티커가 순회하며 대기열에 넣는
+ * 대상이라, 발행을 끼우면 이웃 스케줄러가 발행까지 돌리려 든다. 공유하는 것은 이력 표와
+ * 이 응답뿐이고, 그래서 마지막 줄로 따로 붙인다.
+ */
 function testAutoRunStatusPayload() {
   const payload = autoRunStatus();
-  assert.equal(payload.runs.length, AUTO_RUN_KEYS.length);
+  assert.equal(payload.runs.length, AUTO_RUN_KEYS.length + 1);
   assert.deepEqual(
     payload.runs.map((run) => run.kind),
-    AUTO_RUN_KEYS.map((keys) => keys.kind),
+    [...AUTO_RUN_KEYS.map((keys) => keys.kind), "publish"],
     "현황 순서가 키 표와 다르다"
   );
+  assert.ok(
+    !AUTO_RUN_KEYS.some((keys) => (keys.kind as string) === "publish"),
+    "글 발행이 이웃 자동실행 키 표에 들어갔다 — 이웃 티커가 발행까지 돌리려 든다"
+  );
+  const publish = payload.runs.at(-1)!;
+  assert.equal(publish.label, "글 발행");
+  assert.match(publish.scheduledAt, /^\d{2}:00$/, "발행은 분이 0 고정이다");
+  assert.equal(publish.queuedAt, null, "발행은 이웃 대기열을 타지 않는다");
+  assert.equal(publish.keyword, "");
   assert.equal(payload.today, todayRunDate());
   assert.ok(payload.tickSec > 0);
   assert.ok(payload.catchUpMin > 0);

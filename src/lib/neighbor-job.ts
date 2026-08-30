@@ -29,8 +29,8 @@ import {
   extractRunCounts,
   finishRun,
   keyLogLines,
-  startManualRun,
-} from "./neighbor-run-history";
+  startRunNow,
+} from "./auto-run-history";
 import { ensureNaverSession } from "./ensure-naver-session";
 import { db } from "./db";
 import { intSetting } from "./settings";
@@ -141,7 +141,8 @@ export function startNeighborJob(
   }
 
   // 이력 행 — 자동실행은 대기열이 만든 행을 이어 쓰고, 손으로 누른 실행은 여기서 만든다.
-  const historyId = options?.historyId ?? startManualRun({ kind, keyword: options?.keyword });
+  const historyId =
+    options?.historyId ?? startRunNow({ kind, trigger: "manual", keyword: options?.keyword });
 
   const signal = job.abort!.signal;
   // 네이버 작업 시작 직전 세션 확인 — 만료됐고 자격증명이 있으면 1회 자동 재로그인.

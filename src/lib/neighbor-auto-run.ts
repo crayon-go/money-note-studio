@@ -9,7 +9,7 @@
 // 실행 모델 — **예정 시각에 대기열에 넣고, 계정이 비는 순서대로 하나씩 돈다.**
 //   - instrumentation.ts의 register()가 tick을 시작한다(서버 프로세스당 1개).
 //   - tick마다 "켜져 있고, 예정 시각이 지났고, 오늘 아직 안 돈" 자동화를 **전부** 대기열에
-//     등록한다(`neighbor_auto_run_history`의 queued 행). 다른 자동화가 돌고 있어도 등록은 한다.
+//     등록한다(`auto_run_history`의 queued 행). 다른 자동화가 돌고 있어도 등록은 한다.
 //   - 그 다음 대기열을 앞에서부터 처리한다. 계정이 비어 있지 않으면(다른 자동화·발행 진행 중)
 //     이번 tick은 물러나고 다음 tick에 다시 본다. 대기열에 남아 있으므로 잊히지 않는다.
 //
@@ -43,8 +43,8 @@ import {
   requeueRun,
   setRunKeyword,
   todayRunDate,
-  type NeighborRunRecord,
-} from "./neighbor-run-history";
+  type AutoRunRecord,
+} from "./auto-run-history";
 import {
   DEFAULT_COMMENT_TEMPLATES,
   DEFAULT_NEIGHBOR_MESSAGES,
@@ -181,7 +181,7 @@ type RunOutcome = "success" | "failed" | "waiting";
  * `startNeighborJob`의 종료 경로가 한다(요약·주요 로그를 그쪽만 안다). 시작 전에 끝난 경우
  * (키워드를 못 뽑음)만 여기서 마감한다. 양쪽이 다 마감하면 나중에 쓴 쪽이 로그를 지운다.
  */
-async function executeQueuedRun(row: NeighborRunRecord): Promise<RunOutcome> {
+async function executeQueuedRun(row: AutoRunRecord): Promise<RunOutcome> {
   const keys = AUTO_RUN_KEYS.find((entry) => entry.kind === row.kind);
   if (!keys) {
     // 표에 없는 종류 = 코드와 DB가 어긋난 상태. 대기열에 남겨 두면 그 행이 영원히 앞을 막는다.

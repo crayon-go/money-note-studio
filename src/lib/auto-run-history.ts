@@ -1,4 +1,5 @@
-// 이웃 자동화 실행 1회 = neighbor_auto_run_history 1행.
+// 자동실행 1회 = auto_run_history 1행. 이웃 자동화 다섯 개와 글 발행(자동 운전·수동 예약 등록)이
+// 같은 표를 쓴다 — 현황판이 "무엇이 언제 시작해 언제 끝났는지"를 한 목록으로 보여주기 때문이다.
 //
 // 왜 operation_logs로 안 되는가: 거기엔 "시작"과 "완료"가 별개 행으로 들어가고 둘을 한 쌍으로
 // 묶을 키가 없다. 화면에 "9시 12분 시작 → 9시 41분 완료(29분) · 하트 47개"를 만들려면 한 실행이
@@ -12,28 +13,41 @@
 import { db } from "./db";
 import type { JobEvent, NeighborJobKind } from "./job-registry";
 
-export type NeighborRunStatus = "queued" | "running" | "success" | "failed" | "cancelled";
-export type NeighborRunTrigger = "auto" | "manual";
+/**
+ * 이력에 남는 자동실행 종류. 이웃 job 종류 + 글 발행이다.
+ *
+ * `"publish"`는 **이웃 자동실행 목록(`AUTO_RUN_KEYS`)에 넣지 않는다** — 그 목록은 이웃 티커가
+ * 순회하며 대기열에 넣는 대상이고, 발행은 자동 운전(`autopilot.ts`)이 자기 시각에 돈다.
+ * 여기서만 같은 표를 공유한다.
+ */
+export type AutoRunHistoryKind = NeighborJobKind | "publish";
 
-export interface NeighborRunLogLine {
+/**
+ * `warn`은 글 발행 때문에 있다. 자동 운전은 단계가 네 개라 "발행은 됐는데 초안 한 건이 실패한"
+ * 실행이 실제로 나온다. 실패로 적으면 나간 글이 실패로 보이고, 성공으로 적으면 실패가 사라진다.
+ */
+export type AutoRunRecordStatus = "queued" | "running" | "success" | "warn" | "failed" | "cancelled";
+export type AutoRunTrigger = "auto" | "manual";
+
+export interface AutoRunLogLine {
   at: string;
   message: string;
 }
 
-export interface NeighborRunRecord {
+export interface AutoRunRecord {
   id: number;
-  kind: NeighborJobKind;
-  trigger: NeighborRunTrigger;
+  kind: AutoRunHistoryKind;
+  trigger: AutoRunTrigger;
   runDate: string;
   /** 자동실행이 예정돼 있던 시각("HH:MM"). 손으로 누른 실행은 null. */
   scheduledAt: string | null;
-  status: NeighborRunStatus;
+  status: AutoRunRecordStatus;
   keyword: string | null;
   target: number | null;
   visited: number | null;
   done: number | null;
   message: string | null;
-  log: NeighborRunLogLine[];
+  log: AutoRunLogLine[];
   queuedAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -48,7 +62,7 @@ const KEY_LOG_LIMIT = 60;
 
 const SELECT = `SELECT id, kind, trigger_source, run_date, scheduled_at, status, keyword, target_count,
                        visited_count, done_count, message, log, queued_at, started_at, finished_at, duration_sec
-                FROM neighbor_auto_run_history`;
+                FROM auto_run_history`;
 
 interface Row {
   id: number;
@@ -69,14 +83,14 @@ interface Row {
   duration_sec: number | null;
 }
 
-function toRecord(row: Row): NeighborRunRecord {
+function toRecord(row: Row): AutoRunRecord {
   return {
     id: row.id,
-    kind: row.kind as NeighborJobKind,
-    trigger: row.trigger_source as NeighborRunTrigger,
+    kind: row.kind as AutoRunHistoryKind,
+    trigger: row.trigger_source as AutoRunTrigger,
     runDate: row.run_date,
     scheduledAt: row.scheduled_at,
-    status: row.status as NeighborRunStatus,
+    status: row.status as AutoRunRecordStatus,
     keyword: row.keyword,
     target: row.target_count,
     visited: row.visited_count,
@@ -92,14 +106,14 @@ function toRecord(row: Row): NeighborRunRecord {
 
 // 로그는 우리가 쓴 JSON이지만 형태가 어긋나면 화면 전체가 깨지는 것보다 그 실행의 로그만
 // 비는 쪽이 낫다 — 이력은 참고용이고, 실행 결과(개수·시각)는 별도 컬럼에 있다.
-function parseLog(raw: string | null): NeighborRunLogLine[] {
+function parseLog(raw: string | null): AutoRunLogLine[] {
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
-      .filter((line): line is NeighborRunLogLine =>
-        Boolean(line) && typeof line === "object" && typeof (line as NeighborRunLogLine).message === "string"
+      .filter((line): line is AutoRunLogLine =>
+        Boolean(line) && typeof line === "object" && typeof (line as AutoRunLogLine).message === "string"
       )
       .map((line) => ({ at: typeof line.at === "string" ? line.at : "", message: line.message }));
   } catch {
@@ -114,36 +128,54 @@ export function todayRunDate(): string {
 
 /** 예정 시각이 된 자동실행을 대기열에 넣는다. 반환값은 행 id. */
 export function queueRun(input: {
-  kind: NeighborJobKind;
+  kind: AutoRunHistoryKind;
   runDate: string;
   scheduledAt: string | null;
-  trigger?: NeighborRunTrigger;
+  trigger?: AutoRunTrigger;
 }): number {
   const result = db()
     .prepare(
-      `INSERT INTO neighbor_auto_run_history (kind, trigger_source, run_date, scheduled_at, status, queued_at)
+      `INSERT INTO auto_run_history (kind, trigger_source, run_date, scheduled_at, status, queued_at)
        VALUES (?, ?, ?, ?, 'queued', datetime('now', 'localtime'))`
     )
     .run(input.kind, input.trigger ?? "auto", input.runDate, input.scheduledAt);
   return Number(result.lastInsertRowid);
 }
 
-/** 손으로 누른 실행 — 대기열을 거치지 않으므로 시작 상태로 바로 넣는다. */
-export function startManualRun(input: { kind: NeighborJobKind; keyword?: string | null }): number {
+/**
+ * 대기열을 거치지 않고 바로 시작하는 실행 — 손으로 누른 이웃 자동화, 그리고 글 발행 전부가
+ * 이 경로다(발행은 이웃 대기열을 타지 않는다).
+ *
+ * `trigger`에 기본값을 두지 않는다. "자동으로 돈 실행"과 "사람이 누른 실행"은 화면에서 다르게
+ * 읽히므로 새 호출부가 빼먹고 조용히 한쪽으로 몰리면 안 된다.
+ */
+export function startRunNow(input: {
+  kind: AutoRunHistoryKind;
+  trigger: AutoRunTrigger;
+  keyword?: string | null;
+  /** 자동으로 시작했다면 예정 시각("HH:MM"). 사람이 누른 실행은 넣지 않는다. */
+  scheduledAt?: string | null;
+}): number {
   const result = db()
     .prepare(
-      `INSERT INTO neighbor_auto_run_history
+      `INSERT INTO auto_run_history
          (kind, trigger_source, run_date, scheduled_at, status, keyword, queued_at, started_at)
-       VALUES (?, 'manual', ?, NULL, 'running', ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`
+       VALUES (?, ?, ?, ?, 'running', ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`
     )
-    .run(input.kind, todayRunDate(), input.keyword?.trim() || null);
+    .run(
+      input.kind,
+      input.trigger,
+      todayRunDate(),
+      input.scheduledAt ?? null,
+      input.keyword?.trim() || null
+    );
   return Number(result.lastInsertRowid);
 }
 
 export function markRunStarted(id: number, keyword?: string | null): void {
   db()
     .prepare(
-      `UPDATE neighbor_auto_run_history
+      `UPDATE auto_run_history
        SET status = 'running',
            started_at = datetime('now', 'localtime'),
            keyword = COALESCE(?, keyword)
@@ -154,7 +186,36 @@ export function markRunStarted(id: number, keyword?: string | null): void {
 
 export function setRunKeyword(id: number, keyword: string): void {
   if (!keyword.trim()) return;
-  db().prepare("UPDATE neighbor_auto_run_history SET keyword = ? WHERE id = ?").run(keyword.trim(), id);
+  db().prepare("UPDATE auto_run_history SET keyword = ? WHERE id = ?").run(keyword.trim(), id);
+}
+
+/**
+ * 진행 중인 실행의 개수를 갱신한다.
+ *
+ * 이웃 자동화는 job 레지스트리의 이벤트를 세면 되지만(`countsFromEvents`), 글 발행은 현황판이
+ * job을 직접 볼 수 없다 — 발행 job 모듈은 Playwright까지 끌고 오므로 현황 조회 경로에 import할
+ * 것이 아니다. 그래서 발행 쪽은 진행을 이 표에 적어 두고 화면은 표만 읽는다.
+ */
+export function updateRunProgress(id: number, counts: Partial<AutoRunCounts>): void {
+  db()
+    .prepare(
+      `UPDATE auto_run_history
+       SET target_count = COALESCE(?, target_count),
+           visited_count = COALESCE(?, visited_count),
+           done_count = COALESCE(?, done_count)
+       WHERE id = ?`
+    )
+    .run(counts.target ?? null, counts.visited ?? null, counts.done ?? null, id);
+}
+
+/**
+ * 진행 중에도 주요 로그를 보이게 한다. 자동 운전은 job 레지스트리에 없어서(단계마다 다른 job을
+ * 만든다) 끝날 때까지 기다리면 한 시간 넘게 "진행 중"만 보인다.
+ */
+export function setRunLog(id: number, lines: AutoRunLogLine[]): void {
+  db()
+    .prepare("UPDATE auto_run_history SET log = ? WHERE id = ?")
+    .run(lines.length > 0 ? JSON.stringify(lines.slice(-KEY_LOG_LIMIT)) : null, id);
 }
 
 /**
@@ -165,14 +226,14 @@ export function setRunKeyword(id: number, keyword: string): void {
 export function requeueRun(id: number, message: string): void {
   db()
     .prepare(
-      `UPDATE neighbor_auto_run_history
+      `UPDATE auto_run_history
        SET status = 'queued', started_at = NULL, message = ?
        WHERE id = ?`
     )
     .run(message, id);
 }
 
-export interface NeighborRunCounts {
+export interface AutoRunCounts {
   target: number | null;
   visited: number | null;
   done: number | null;
@@ -181,16 +242,16 @@ export interface NeighborRunCounts {
 export function finishRun(
   id: number,
   input: {
-    status: Exclude<NeighborRunStatus, "queued" | "running">;
-    counts?: NeighborRunCounts;
+    status: Exclude<AutoRunRecordStatus, "queued" | "running">;
+    counts?: AutoRunCounts;
     message?: string | null;
-    log?: NeighborRunLogLine[];
+    log?: AutoRunLogLine[];
   }
 ): void {
   const counts = input.counts ?? { target: null, visited: null, done: null };
   db()
     .prepare(
-      `UPDATE neighbor_auto_run_history
+      `UPDATE auto_run_history
        SET status = ?,
            finished_at = datetime('now', 'localtime'),
            duration_sec = CASE
@@ -220,7 +281,7 @@ export function finishRun(
  * 셋 중 있는 것이 그 자동화의 "몇 개 했는지"다. 없으면 null로 남긴다(0으로 채우면 실패한
  * 실행이 "0개 완료"로 보여 성공한 0건과 구분되지 않는다).
  */
-export function extractRunCounts(summary: unknown): NeighborRunCounts {
+export function extractRunCounts(summary: unknown): AutoRunCounts {
   if (!summary || typeof summary !== "object") return { target: null, visited: null, done: null };
   const source = summary as Record<string, unknown>;
   const num = (value: unknown) => (typeof value === "number" && Number.isFinite(value) ? value : null);
@@ -238,7 +299,7 @@ export function extractRunCounts(summary: unknown): NeighborRunCounts {
  * (신청/하트/댓글)만 세면 완료 수다. 목표는 러너가 실행 시작에 흘린 `target` 이벤트에서 온다 —
  * 문구를 되파싱하지 않는다.
  */
-export function countsFromEvents(history: JobEvent[] | undefined): NeighborRunCounts {
+export function countsFromEvents(history: JobEvent[] | undefined): AutoRunCounts {
   if (!history) return { target: null, visited: null, done: null };
   const DONE_STATUSES = new Set(["requested", "liked", "commented"]);
   let target: number | null = null;
@@ -262,9 +323,9 @@ export function countsFromEvents(history: JobEvent[] | undefined): NeighborRunCo
  * job 이벤트에서 주요 로그만 남긴다 — 단계 안내(step)만 담고 대상 1건당 1줄인 result는 버린다.
  * 마지막 KEY_LOG_LIMIT줄만 보관한다(앞부분보다 끝이 더 중요한 기록이다).
  */
-export function keyLogLines(history: JobEvent[] | undefined): NeighborRunLogLine[] {
+export function keyLogLines(history: JobEvent[] | undefined): AutoRunLogLine[] {
   if (!history) return [];
-  const lines: NeighborRunLogLine[] = [];
+  const lines: AutoRunLogLine[] = [];
   for (const event of history) {
     if (event.type !== "step") continue;
     const message = (event.data as { message?: unknown } | undefined)?.message;
@@ -282,39 +343,39 @@ function clockOf(ts: number): string {
 }
 
 /** 대기열의 맨 앞(등록 순서). 오늘 날짜 것만 본다. */
-export function nextQueuedRun(runDate: string): NeighborRunRecord | undefined {
+export function nextQueuedRun(runDate: string): AutoRunRecord | undefined {
   const row = db()
     .prepare(`${SELECT} WHERE status = 'queued' AND run_date = ? ORDER BY id LIMIT 1`)
     .get(runDate) as Row | undefined;
   return row ? toRecord(row) : undefined;
 }
 
-export function queuedRuns(runDate: string): NeighborRunRecord[] {
+export function queuedRuns(runDate: string): AutoRunRecord[] {
   const rows = db()
     .prepare(`${SELECT} WHERE status = 'queued' AND run_date = ? ORDER BY id`)
     .all(runDate) as Row[];
   return rows.map(toRecord);
 }
 
-export function runningRuns(): NeighborRunRecord[] {
+export function runningRuns(): AutoRunRecord[] {
   const rows = db().prepare(`${SELECT} WHERE status = 'running' ORDER BY id`).all() as Row[];
   return rows.map(toRecord);
 }
 
-export function latestRun(kind: NeighborJobKind): NeighborRunRecord | undefined {
+export function latestRun(kind: AutoRunHistoryKind): AutoRunRecord | undefined {
   const row = db().prepare(`${SELECT} WHERE kind = ? ORDER BY id DESC LIMIT 1`).get(kind) as Row | undefined;
   return row ? toRecord(row) : undefined;
 }
 
 /** 마지막으로 **끝난** 실행. 대기 중·진행 중 행은 결과가 없으므로 건너뛴다. */
-export function latestFinishedRun(kind: NeighborJobKind): NeighborRunRecord | undefined {
+export function latestFinishedRun(kind: AutoRunHistoryKind): AutoRunRecord | undefined {
   const row = db()
     .prepare(`${SELECT} WHERE kind = ? AND status NOT IN ('queued', 'running') ORDER BY id DESC LIMIT 1`)
     .get(kind) as Row | undefined;
   return row ? toRecord(row) : undefined;
 }
 
-export function recentRuns(kind: NeighborJobKind, limit: number): NeighborRunRecord[] {
+export function recentRuns(kind: AutoRunHistoryKind, limit: number): AutoRunRecord[] {
   const rows = db().prepare(`${SELECT} WHERE kind = ? ORDER BY id DESC LIMIT ?`).all(kind, limit) as Row[];
   return rows.map(toRecord);
 }
@@ -329,7 +390,7 @@ export function recentRuns(kind: NeighborJobKind, limit: number): NeighborRunRec
 export function reclaimInterruptedRuns(runDate: string): number {
   const staleQueued = db()
     .prepare(
-      `UPDATE neighbor_auto_run_history
+      `UPDATE auto_run_history
        SET status = 'cancelled',
            finished_at = datetime('now', 'localtime'),
            message = '실행 전에 날이 바뀌어 취소했습니다.'
@@ -338,7 +399,7 @@ export function reclaimInterruptedRuns(runDate: string): number {
     .run(runDate);
   const staleRunning = db()
     .prepare(
-      `UPDATE neighbor_auto_run_history
+      `UPDATE auto_run_history
        SET status = 'failed',
            finished_at = datetime('now', 'localtime'),
            duration_sec = CASE

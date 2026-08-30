@@ -39,6 +39,7 @@ import {
   type JobEvent,
 } from "./job-registry";
 import { logOperation } from "./operation-log";
+import { finishRun, startRunNow, updateRunProgress } from "./auto-run-history";
 import { boolSetting } from "./settings";
 import { planAndPersistSchedules } from "./scheduler";
 import { runScheduledRegistrations } from "./naver-worker";
@@ -52,6 +53,15 @@ import {
 
 // 발행 job은 계정당 1개뿐이므로 key를 고정 문자열로 둔다.
 const PUBLISH_JOB_KEY = "publish:run";
+
+export interface StartPublishJobOptions {
+  /**
+   * 자동 운전이 자기 이력 행을 이미 만들어 뒀을 때 그 id. 넘어오면 새 행을 만들지 않고 진행
+   * 개수만 그 행에 적는다 — 자동 운전 1회가 현황판에 두 줄로 보이면 "발행이 두 번 돌았나"로 읽힌다.
+   * 행을 마감하는 것도 만든 쪽 책임이므로 이 경우 여기서는 마감하지 않는다.
+   */
+  historyId?: number;
+}
 
 export interface StartPublishJobResult {
   job?: Job;
@@ -70,7 +80,7 @@ export function runningPublishJob(): Job | undefined {
 //   2) 새로 시작하면 planAndPersistSchedules(now)로 분배 → plan emit
 //      → runScheduledRegistrations를 hooks로 연결해 항목별 진행을 emit
 //      → 완료 시 summary emit + emitFinal(done), operation_logs 기록
-export function startPublishJob(): StartPublishJobResult {
+export function startPublishJob(options?: StartPublishJobOptions): StartPublishJobResult {
   // 같은 key가 이미 실행 중 → 재접속.
   const existing = runningPublishJob();
   if (existing) return { job: existing, created: false };
@@ -101,11 +111,24 @@ export function startPublishJob(): StartPublishJobResult {
     throw error;
   }
 
+  // 현황판용 이력 행. 자동 운전이 준 id가 있으면 그 행에 진행만 적고(ownHistoryId=null) 마감은
+  // 자동 운전이 한다. 없으면 사람이 누른 발행이므로 여기서 만들고 여기서 마감한다.
+  const historyId = options?.historyId ?? startRunNow({ kind: "publish", trigger: "manual" });
+  const ownHistoryId = options?.historyId == null ? historyId : null;
+
   const signal = job.abort!.signal;
 
   // 백그라운드 실행 — 클라이언트 fetch와 무관하게 완주한다.
-  runWithNaverOperation(lease, () => runPublish(job, signal))
+  runWithNaverOperation(lease, () => runPublish(job, signal, historyId))
     .then((summary) => {
+      if (ownHistoryId != null) {
+        finishRun(ownHistoryId, {
+          status: signal.aborted ? "cancelled" : summary.failed > 0 ? "warn" : "success",
+          counts: { target: summary.total, visited: null, done: summary.success },
+          message:
+            summary.failed > 0 ? `${summary.total}건 중 ${summary.success}건 등록, ${summary.failed}건 실패` : null,
+        });
+      }
       if (job.status !== "running") return;
       const cancelled = signal.aborted;
       logOperation({
@@ -120,8 +143,15 @@ export function startPublishJob(): StartPublishJobResult {
       else emitFinal(job, "done", "done", summary);
     })
     .catch((err) => {
+      const failMessage = err instanceof Error ? err.message : String(err);
+      if (ownHistoryId != null) {
+        finishRun(ownHistoryId, {
+          status: signal.aborted ? "cancelled" : "failed",
+          message: failMessage,
+        });
+      }
       if (job.status !== "running") return;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = failMessage;
       const cancelled = signal.aborted;
       logOperation({
         kind: "publish",
@@ -153,7 +183,7 @@ function setSnapshot(job: Job, next: PublishSnapshot) {
 }
 
 // 실제 발행 본체 — 분배 후 항목별 등록을 진행하며 이벤트를 emit한다.
-async function runPublish(job: Job, signal: AbortSignal) {
+async function runPublish(job: Job, signal: AbortSignal, historyId: number) {
   // 0) 세션 확인 — 만료됐고 자격증명 있으면 자동 재로그인. 분배 전에 막아야 슬롯 낭비가 없다
   //    (만료 세션으로 등록하면 전건 실패하고 scheduled 상태만 남아 다음에 재시도됨).
   const sess = await ensureNaverSession({ onStep: (m) => emitProgress(job, "step", { message: m }) });
@@ -162,6 +192,7 @@ async function runPublish(job: Job, signal: AbortSignal) {
   // 1) 분배 — review_done 초안을 가용 슬롯에 INSERT.
   const plan = planAndPersistSchedules(new Date());
   setSnapshot(job, { total: plan.scheduled, done: 0, failed: 0 });
+  updateRunProgress(historyId, { target: plan.scheduled, done: 0 });
   emitProgress(job, "plan", plan);
 
   const headed = boolSetting("publish_headed");
@@ -184,6 +215,7 @@ async function runPublish(job: Job, signal: AbortSignal) {
           current: undefined,
         };
         setSnapshot(job, next);
+        updateRunProgress(historyId, { target: next.total, done: next.done });
         // 누적 카운터(_total/_done/_failed)를 함께 실어 보낸다 → 클라이언트가 누적이 아니라
         // "설정"으로 처리해 history 절단·이중 구독에도 카운터가 어긋나지 않는다.
         emitProgress(job, "item-done", { ...it, _total: next.total, _done: next.done, _failed: next.failed });

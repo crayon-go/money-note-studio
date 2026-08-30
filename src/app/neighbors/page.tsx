@@ -33,11 +33,11 @@ import {
 } from "./components";
 import { SettingCheckboxField, SettingNumberField, SettingsSaveNotice } from "./setting-fields";
 import { AutoRunSection, AutoRunTimingNote } from "./auto-run";
-import { AutoRunBoard, findAutoRun, useAutoRunStatus } from "../auto-run-status";
+import { AutoRunBoard, findAutoRun, useAutoRunStatus } from "../auto-run-board";
 import { useAutomation, usePersistedState } from "./use-automation";
 import { useServerSettings, type ServerSettings } from "../use-server-settings";
 import { AUTO_RUN_KEYS, autoRunKeys } from "@/lib/neighbor-auto-run-keys";
-import type { AutoRunStatusPayload } from "@/lib/neighbor-auto-run-status";
+import type { AutoRunStatusPayload } from "@/lib/auto-run-status";
 import {
   DEFAULT_COMMENT_TEMPLATES,
   DEFAULT_NEIGHBOR_GROUP,
@@ -1143,7 +1143,8 @@ function NeighborOverview({
           <span className="text-sm font-semibold text-ink">자동실행 현황</span>
         </div>
         <div className="mt-2">
-          <AutoRunBoard status={autoRunStatus} error={autoRunError} />
+          {/* 글 발행 줄은 뺀다 — 이 화면은 이웃 활동을 다루고, 발행은 홈 현황판에서 본다. */}
+          <AutoRunBoard status={autoRunStatus} error={autoRunError} exclude={["publish"]} />
         </div>
         <div className="mt-2">
           <AutoRunTimingNote settings={settings} />

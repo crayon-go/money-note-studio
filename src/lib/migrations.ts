@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-const LATEST_VERSION = 4;
+const LATEST_VERSION = 5;
 
 const VERSION_2_TABLES = new Set(["content_entities", "topic_blueprints"]);
 
@@ -36,7 +36,14 @@ const VERSION_2_SQL_FRAGMENTS: Record<string, string[]> = {
 };
 
 // v4에서 새로 생기는 테이블. 낮은 버전 검증에서는 건너뛴다(v2 패턴과 동일).
+//
+// **v5에서 이름이 바뀌었다**(`neighbor_auto_run_history` → `auto_run_history`). 글 발행 자동
+// 운전까지 같은 표에 기록하게 되면서 "neighbor"가 거짓이 됐다. 그래서 이 이름은 v4 검증에서만
+// 요구하고 v5부터는 없어야 한다 — 아래 네 검증기가 양쪽을 버전으로 가른다.
 const VERSION_4_TABLES = new Set(["neighbor_auto_run_history"]);
+
+// v5에서 생기는(이름이 바뀐) 테이블.
+const VERSION_5_TABLES = new Set(["auto_run_history"]);
 
 const VERSION_3_COLUMNS: Record<string, string[]> = {
   drafts: ["generation_choices"],
@@ -93,7 +100,12 @@ const REQUIRED_COLUMNS: Record<string, string[]> = {
     "seasonal_context", "experience_archetype", "title_archetype", "intro_archetype", "structure_archetype",
     "fingerprint", "visual_plan", "created_at", "updated_at",
   ],
+  // v4의 이름. v5에서 auto_run_history로 바뀌었으므로 v4 검증에서만 쓰인다.
   neighbor_auto_run_history: [
+    "id", "kind", "trigger_source", "run_date", "scheduled_at", "status", "keyword", "target_count",
+    "visited_count", "done_count", "message", "log", "queued_at", "started_at", "finished_at", "duration_sec",
+  ],
+  auto_run_history: [
     "id", "kind", "trigger_source", "run_date", "scheduled_at", "status", "keyword", "target_count",
     "visited_count", "done_count", "message", "log", "queued_at", "started_at", "finished_at", "duration_sec",
   ],
@@ -134,6 +146,11 @@ const REQUIRED_INDEXES: Record<string, { table: string; columns: string[]; uniqu
   idx_topic_blueprints_fingerprint: { table: "topic_blueprints", columns: ["fingerprint"], unique: false },
   idx_neighbor_auto_run_history_kind: {
     table: "neighbor_auto_run_history",
+    columns: ["kind", "queued_at"],
+    unique: false,
+  },
+  idx_auto_run_history_kind: {
+    table: "auto_run_history",
     columns: ["kind", "queued_at"],
     unique: false,
   },
@@ -189,6 +206,9 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
     if (recordedVersions.has(4) && (!recordedVersions.has(1) || !recordedVersions.has(2) || !recordedVersions.has(3))) {
       throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 4가 있지만 version 1~3 중 빠진 버전이 있습니다.");
     }
+    if (recordedVersions.has(5) && [1, 2, 3, 4].some((version) => !recordedVersions.has(version))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 5가 있지만 version 1~4 중 빠진 버전이 있습니다.");
+    }
 
     if (!hasMigrationTable) {
       d.exec(`
@@ -232,11 +252,63 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
       d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(4, "neighbor-auto-run-history");
     }
 
+    if (!versions.some((row) => row.version === 5)) {
+      applyVersion5(d);
+      validateSchema(d, 5);
+      validateForeignKeys(d);
+      options.beforeRecordVersion?.(5);
+      d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(5, "auto-run-history");
+    }
+
     validateSchema(d, LATEST_VERSION);
     validateForeignKeys(d);
   });
 
   migrate.immediate();
+}
+
+// 자동실행 이력 표를 이웃 전용에서 **전체 자동화 공용**으로 바꾼다.
+//
+// 두 가지가 함께 필요해서 한 버전으로 묶었다. ①이름 — 글 발행 자동 운전(autopilot)도 같은 표에
+// 기록하므로 `neighbor_`가 거짓이 된다. ②status에 'warn' 추가 — 자동 운전은 단계가 여러 개라
+// "발행은 됐는데 성과 수집이 실패한" 실행이 실제로 있다. 그걸 'failed'로 적으면 성공한 발행이
+// 실패로 보이고, 'success'로 적으면 실패가 사라진다. CHECK 제약은 ALTER로 못 바꾸므로 어차피
+// 표를 다시 만들어야 하고, 그 참에 이름도 같이 바꾼다.
+//
+// 행은 그대로 옮긴다(id 포함) — 화면의 "최근 5회"가 이 마이그레이션에서 비지 않아야 한다.
+function applyVersion5(d: Database.Database): void {
+  d.exec(`
+    CREATE TABLE auto_run_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK (trim(kind) <> ''),
+      trigger_source TEXT NOT NULL CHECK (trigger_source IN ('auto', 'manual')),
+      run_date TEXT NOT NULL CHECK (trim(run_date) <> ''),
+      scheduled_at TEXT,
+      status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'success', 'warn', 'failed', 'cancelled')),
+      keyword TEXT,
+      target_count INTEGER,
+      visited_count INTEGER,
+      done_count INTEGER,
+      message TEXT,
+      log TEXT CHECK (log IS NULL OR (json_valid(log) AND json_type(log) = 'array')),
+      queued_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT,
+      duration_sec INTEGER
+    );
+
+    INSERT INTO auto_run_history (
+      id, kind, trigger_source, run_date, scheduled_at, status, keyword, target_count,
+      visited_count, done_count, message, log, queued_at, started_at, finished_at, duration_sec
+    )
+    SELECT id, kind, trigger_source, run_date, scheduled_at, status, keyword, target_count,
+           visited_count, done_count, message, log, queued_at, started_at, finished_at, duration_sec
+    FROM neighbor_auto_run_history;
+
+    DROP TABLE neighbor_auto_run_history;
+
+    CREATE INDEX idx_auto_run_history_kind ON auto_run_history(kind, queued_at);
+  `);
 }
 
 // 이웃 자동실행 1회 = 1행. 화면이 "언제 시작해 언제 끝났고 몇 개 했는지"를 보여줄 유일한
@@ -592,6 +664,9 @@ function validateSchema(d: Database.Database, version: number): void {
   for (const [table, required] of Object.entries(REQUIRED_COLUMNS)) {
     if (version < 2 && VERSION_2_TABLES.has(table)) continue;
     if (version < 4 && VERSION_4_TABLES.has(table)) continue;
+    // 이름이 바뀐 표 — v4에서만 옛 이름, v5부터 새 이름.
+    if (version >= 5 && VERSION_4_TABLES.has(table)) continue;
+    if (version < 5 && VERSION_5_TABLES.has(table)) continue;
     if (!tableExists(d, table)) throw new Error(`마이그레이션 검증 실패: 필수 테이블 ${table}이(가) 없습니다.`);
     const actual = new Set((d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((row) => row.name));
     const missing = required.filter((column) => !actual.has(column));
@@ -657,6 +732,8 @@ function validateIndexes(d: Database.Database, version: number): void {
   for (const [name, expected] of Object.entries(REQUIRED_INDEXES)) {
     if (version < 2 && VERSION_2_TABLES.has(expected.table)) continue;
     if (version < 4 && VERSION_4_TABLES.has(expected.table)) continue;
+    if (version >= 5 && VERSION_4_TABLES.has(expected.table)) continue;
+    if (version < 5 && VERSION_5_TABLES.has(expected.table)) continue;
     const row = d.prepare("SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?").get(name) as
       | { tbl_name: string }
       | undefined;
@@ -680,6 +757,9 @@ function validateUniqueKeys(d: Database.Database, version: number): void {
   for (const [table, requiredKeys] of Object.entries(REQUIRED_UNIQUE_KEYS)) {
     if (version < 2 && VERSION_2_TABLES.has(table)) continue;
     if (version < 4 && VERSION_4_TABLES.has(table)) continue;
+    // 이름이 바뀐 표 — v4에서만 옛 이름, v5부터 새 이름.
+    if (version >= 5 && VERSION_4_TABLES.has(table)) continue;
+    if (version < 5 && VERSION_5_TABLES.has(table)) continue;
     const available: string[][] = [];
     const primary = (d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string; pk: number }[])
       .filter((column) => column.pk > 0)
@@ -704,6 +784,9 @@ function validateForeignKeyDefinitions(d: Database.Database, version: number): v
   for (const [table, from, targetTable, to, onDelete] of REQUIRED_FOREIGN_KEYS) {
     if (version < 2 && VERSION_2_TABLES.has(table)) continue;
     if (version < 4 && VERSION_4_TABLES.has(table)) continue;
+    // 이름이 바뀐 표 — v4에서만 옛 이름, v5부터 새 이름.
+    if (version >= 5 && VERSION_4_TABLES.has(table)) continue;
+    if (version < 5 && VERSION_5_TABLES.has(table)) continue;
     const foreignKeys = d.prepare(`PRAGMA foreign_key_list("${table}")`).all() as {
       table: string;
       from: string;
