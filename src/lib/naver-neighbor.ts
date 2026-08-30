@@ -13,6 +13,7 @@ import {
 } from "./neighbor-job";
 import { isSafeCommentText } from "./neighbor-template-quality";
 import { breakerMessage, failureBreakerThreshold } from "./automation-pace";
+import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
 
 const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
@@ -33,6 +34,7 @@ export type NeighborEvent =
   | { type: "step"; message: string }
   | { type: "candidate"; index: number; title: string; url?: string }
   | { type: "result"; status: NeighborResultStatus; message: string; url?: string }
+  | RunTargetEvent
   | { type: "summary"; summary: NeighborSummary };
 
 export type NeighborResultStatus = "requested" | "already-neighbor" | "already-pending" | "skipped" | "failed";
@@ -44,19 +46,8 @@ export interface NeighborSummary {
   alreadyPending: number;
   skipped: number;
   failed: number;
-}
-
-/**
- * 이번 실행의 신청 목표 — 설정 개수에서 무작위 폭만큼 위아래로 흔든다(80명 ± 5명 → 75~85명).
- *
- * 발행 스케줄과 달리 재현성이 필요 없어서 `Math.random()`을 쓴다(`waitBeforeNextRequest`와 같은
- * 판단 — 매번 같은 값이 나오면 흔드는 의미가 없다). 폭이 0이면 설정 개수 그대로,
- * 폭이 설정 개수보다 커도 음수로 내려가지 않게 0에서 자른다.
- */
-export function rollRequestTarget(limit: number, spread: number): number {
-  if (spread <= 0) return limit;
-  const offset = Math.floor(Math.random() * (spread * 2 + 1)) - spread;
-  return Math.max(0, limit + offset);
+  /** 이번 실행의 목표(무작위 폭·일일 상한 적용 후). 진행률·자동실행 이력이 이 값을 쓴다. */
+  target: number;
 }
 
 // 최근 N일 내 글이 없는 블로그는 신청해도 수락 가능성이 낮다(유령 블로그 필터).
@@ -97,6 +88,7 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
     alreadyPending: 0,
     skipped: 0,
     failed: 0,
+    target: 0,
   };
 
   // 한도는 두 층이다.
@@ -117,14 +109,12 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
   // 설정 개수를 그대로 쓰지 않고 무작위 폭 안에서 흔든다(설정: neighbor_request_count_spread).
   // 매일 정확히 같은 개수로 도는 것은 사람의 사용 양상이 아니다.
   const spread = intSetting("neighbor_request_count_spread");
-  const planned = rollRequestTarget(input.limit, spread);
-  if (planned !== input.limit) {
-    input.onEvent?.({
-      type: "step",
-      message: `이번 실행 목표 ${planned}명 — 설정 ${input.limit}명에서 무작위 폭 ±${spread}명 안에서 정했습니다.`,
-    });
-  }
+  const planned = rollRunTarget(input.limit, spread);
+  const rollNotice = runTargetNotice(planned, input.limit, spread, "명");
+  if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
   const target = Math.min(planned, remainingToday);
+  input.onEvent?.({ type: "target", target, configured: input.limit });
+  summary.target = target;
   if (target < planned) {
     input.onEvent?.({
       type: "step",

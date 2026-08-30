@@ -33,9 +33,11 @@ import {
 } from "./components";
 import { SettingCheckboxField, SettingNumberField, SettingsSaveNotice } from "./setting-fields";
 import { AutoRunSection, AutoRunTimingNote } from "./auto-run";
+import { AutoRunBoard, findAutoRun, useAutoRunStatus } from "../auto-run-status";
 import { useAutomation, usePersistedState } from "./use-automation";
 import { useServerSettings, type ServerSettings } from "../use-server-settings";
 import { AUTO_RUN_KEYS, autoRunKeys } from "@/lib/neighbor-auto-run-keys";
+import type { AutoRunStatusPayload } from "@/lib/neighbor-auto-run-status";
 import {
   DEFAULT_COMMENT_TEMPLATES,
   DEFAULT_NEIGHBOR_GROUP,
@@ -109,6 +111,9 @@ export default function NeighborsPage() {
   // 브라우저에 박힌 commentVisitAll=true·commentAi=false가 더 안전해진 코드 기본값보다
   // 오래 살아남은 게 2026-07-31 어뷰징 경고(1회 429개 댓글)의 실제 원인이었다.
   const settings = useServerSettings();
+
+  // 자동실행 현황(진행 중·최근 이력·주요 로그). 다섯 패널과 홈 현황판이 같은 응답을 쓴다.
+  const { status: autoRunStatus, error: autoRunError } = useAutoRunStatus();
 
   // ── 화면 상태 (localStorage) ──
   // 남는 건 세 종류다: 목록·문구처럼 양이 많아 설정 화면에 어울리지 않는 것, 실행마다
@@ -499,6 +504,8 @@ export default function NeighborsPage() {
               running={blockedReason}
               selectedKeyword={selectedKeyword}
               settings={settings}
+              autoRunStatus={autoRunStatus}
+              autoRunError={autoRunError}
               logs={request.logs.length + feedLike.logs.length + searchLike.logs.length + comment.logs.length + searchComment.logs.length}
             />
           )}
@@ -588,6 +595,7 @@ export default function NeighborsPage() {
                 <AutoRunSection
                   settings={settings}
                   keys={autoRunKeys("neighbor-request")}
+                  status={findAutoRun(autoRunStatus, "neighbor-request")}
                   summary={`그룹 ${selectedGroup || "미지정"} · 신청 ${requestCount}명${
                     requestSpread > 0 ? `±${requestSpread}명` : ""
                   } · 메시지 ${requestMessages.length}종 · 키워드는 실행 직전에 새로 뽑습니다`}
@@ -692,6 +700,7 @@ export default function NeighborsPage() {
                 <AutoRunSection
                   settings={settings}
                   keys={autoRunKeys("neighbor-feed-like")}
+                  status={findAutoRun(autoRunStatus, "neighbor-feed-like")}
                   summary={`이웃 새 글 하트 ${likeTargetCount}개 (브라우저 화면 없이 진행)`}
                 />
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
@@ -754,6 +763,7 @@ export default function NeighborsPage() {
                 <AutoRunSection
                   settings={settings}
                   keys={autoRunKeys("neighbor-search-like")}
+                  status={findAutoRun(autoRunStatus, "neighbor-search-like")}
                   summary={`하트 ${searchLikeTargetCount}개 · 키워드는 실행 직전에 새로 뽑습니다`}
                 />
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-raised p-3">
@@ -866,6 +876,7 @@ export default function NeighborsPage() {
                 <AutoRunSection
                   settings={settings}
                   keys={autoRunKeys("neighbor-comment")}
+                  status={findAutoRun(autoRunStatus, "neighbor-comment")}
                   summary={`${commentVisitCount}명 방문 · ${
                     commentStrategy === "updated" ? "업데이트순" : "이웃추가순"
                   } · ${commentAi ? "AI 맞춤 댓글" : "저장 문구 무작위"} (전체 방문은 자동실행에서 쓰지 않습니다)`}
@@ -950,6 +961,7 @@ export default function NeighborsPage() {
                 <AutoRunSection
                   settings={settings}
                   keys={autoRunKeys("neighbor-search-comment")}
+                  status={findAutoRun(autoRunStatus, "neighbor-search-comment")}
                   summary={`댓글 ${searchCommentVisitCount}개 · ${
                     searchCommentAi ? "AI 맞춤 댓글" : "저장 문구 무작위"
                   } · 키워드는 실행 직전에 새로 뽑습니다`}
@@ -1081,24 +1093,22 @@ function NeighborOverview({
   running,
   selectedKeyword,
   settings,
+  autoRunStatus,
+  autoRunError,
   logs,
 }: {
   status: NeighborStatus | null;
   running: string | null;
   selectedKeyword: string;
   settings: ServerSettings;
+  autoRunStatus: AutoRunStatusPayload | null;
+  autoRunError: string | null;
   logs: number;
 }) {
-  // 자동실행 시간표는 개요에서 한눈에 본다. 각 패널에도 같은 스위치가 있지만, 다섯 개가
-  // 하루에 어떻게 퍼져 있는지는 모아 놓지 않으면 알 수 없다(티커는 한 번에 하나만 돌린다).
-  const schedule = AUTO_RUN_KEYS.map((keys) => ({
-    label: keys.label,
-    enabled: settings.bool(keys.enabled),
-    hour: settings.int(keys.hour),
-    minute: settings.int(keys.minute),
-    lastRun: settings.text(keys.lastRun),
-  })).sort((a, b) => a.hour * 60 + a.minute - (b.hour * 60 + b.minute));
-  const autoRunOn = schedule.filter((item) => item.enabled).length;
+  // 켜짐 개수는 **설정**에서 센다. 현황 응답이 오기 전에도 타일이 비지 않아야 하고, 스위치를
+  // 끄자마자 반영돼야 한다(현황은 15초마다 새로 온다).
+  const autoRunOn = AUTO_RUN_KEYS.filter((keys) => settings.bool(keys.enabled)).length;
+  const autoRunTotal = AUTO_RUN_KEYS.length;
   // 한도에 닿았으면 `warn`으로 올린다 — 숫자만 `48/50`으로 보여주면 다음 실행이 왜
   // 0건으로 끝나는지 화면에서 알 수 없다.
   const requestTone: StatTone = status && status.todayRequested >= status.dailyLimit ? "warn" : "neutral";
@@ -1111,7 +1121,7 @@ function NeighborOverview({
     { label: "7일 댓글", value: `${status?.activitySummary?.comments7d ?? 0}개`, desc: `이웃 ${status?.activitySummary?.neighborComments7d ?? 0} · 검색 ${status?.activitySummary?.searchComments7d ?? 0}`, tone: "neutral", icon: MessageSquareText },
     // 다섯 자동화 중 하나도 안 켜져 있으면 이 화면은 "버튼을 눌러야만 도는" 상태다 —
     // 그건 오류가 아니지만 알아야 하는 사실이라 `warn`으로 올린다.
-    { label: "자동실행", value: `${autoRunOn}/${schedule.length}개`, desc: `최근 화면 로그 ${logs}개`, tone: autoRunOn > 0 ? "neutral" : "warn", icon: Clock },
+    { label: "자동실행", value: `${autoRunOn}/${autoRunTotal}개`, desc: `최근 화면 로그 ${logs}개`, tone: autoRunOn > 0 ? "neutral" : "warn", icon: Clock },
   ];
   return (
     <div className="space-y-3">
@@ -1130,19 +1140,10 @@ function NeighborOverview({
       <div className="rounded-2xl border border-line bg-surface p-4">
         <div className="flex items-center gap-1.5">
           <Clock className="h-4 w-4 text-ink-mid" aria-hidden="true" />
-          <span className="text-sm font-semibold text-ink">자동실행 시간표</span>
+          <span className="text-sm font-semibold text-ink">자동실행 현황</span>
         </div>
-        <div className="mt-2 grid gap-1.5">
-          {schedule.map((item) => (
-            <div key={item.label} className="flex flex-wrap items-baseline gap-2 text-xs">
-              <span className="tabular w-16 font-semibold text-ink">
-                {item.hour}:{String(item.minute).padStart(2, "0")}
-              </span>
-              <span className={item.enabled ? "text-ink" : "text-ink-dim"}>{item.label}</span>
-              <span className={item.enabled ? "text-ok-fg" : "text-ink-dim"}>{item.enabled ? "켜짐" : "꺼짐"}</span>
-              {item.lastRun && <span className="tabular text-ink-dim">마지막 {item.lastRun}</span>}
-            </div>
-          ))}
+        <div className="mt-2">
+          <AutoRunBoard status={autoRunStatus} error={autoRunError} />
         </div>
         <div className="mt-2">
           <AutoRunTimingNote settings={settings} />

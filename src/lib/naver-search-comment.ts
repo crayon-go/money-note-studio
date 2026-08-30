@@ -12,6 +12,8 @@ import {
 import { isSafeCommentText } from "./neighbor-template-quality";
 import fs from "node:fs";
 import { breakerMessage, commentPace, failureBreakerThreshold, nextPaceMs } from "./automation-pace";
+import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
+import { intSetting } from "./settings";
 
 // 검색 글 댓글 작성 자동화.
 //
@@ -40,6 +42,7 @@ export type SearchCommentEvent =
   | { type: "step"; message: string }
   | { type: "candidate"; index: number; blogId: string; url: string }
   | { type: "result"; status: SearchCommentStatus; message: string; blogId?: string; postUrl?: string }
+  | RunTargetEvent
   | { type: "summary"; summary: SearchCommentSummary };
 
 export interface SearchCommentSummary {
@@ -47,6 +50,8 @@ export interface SearchCommentSummary {
   commented: number;
   skipped: number;
   failed: number;
+  /** 이번 실행의 목표(무작위 폭 적용 후). 진행률·자동실행 이력이 이 값을 쓴다. */
+  target: number;
 }
 
 const ABORT_MESSAGE = "검색 글 댓글 자동화 작업이 취소되었습니다.";
@@ -57,7 +62,14 @@ export async function runSearchComments(input: SearchCommentInput): Promise<Sear
   const keyword = input.keyword.trim();
   if (!keyword) throw new Error("검색 키워드가 비어 있습니다.");
 
-  const summary: SearchCommentSummary = { visited: 0, commented: 0, skipped: 0, failed: 0 };
+  // 설정 개수를 그대로 쓰지 않고 무작위 폭 안에서 흔든다(설정: comment_count_spread).
+  // 이웃 댓글과 같은 폭을 공유한다 — 둘 다 "오늘 댓글 몇 개"라는 한 가지 활동량이다.
+  const spread = intSetting("comment_count_spread");
+  const visitCount = rollRunTarget(input.visitCount, spread);
+  const summary: SearchCommentSummary = { visited: 0, commented: 0, skipped: 0, failed: 0, target: visitCount };
+  input.onEvent?.({ type: "target", target: visitCount, configured: input.visitCount });
+  const rollNotice = runTargetNotice(visitCount, input.visitCount, spread, "개");
+  if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
   const browser: Browser = await chromium.launch({
     headless: !input.headed,
     args: ["--disable-blink-features=AutomationControlled"],
@@ -88,16 +100,16 @@ export async function runSearchComments(input: SearchCommentInput): Promise<Sear
       signal: input.signal,
       abortMessage: ABORT_MESSAGE,
     });
-    await feeder.prefetch(input.visitCount * 2);
+    await feeder.prefetch(visitCount * 2);
     input.onEvent?.({ type: "step", message: `검색 결과 글 ${feeder.size()}개 수집 (부족하면 추가 수집)` });
 
     // 댓글(commented) 수가 목표에 도달할 때까지 반복. 비정상 상황 대비 방문 수 안전 상한.
-    const maxVisits = Math.max(input.visitCount * 5, input.visitCount + 30);
+    const maxVisits = Math.max(visitCount * 5, visitCount + 30);
     let index = 0;
     let consecutiveFailures = 0;
     const breakerThreshold = failureBreakerThreshold();
     const pace = commentPace();
-    while (summary.commented < input.visitCount) {
+    while (summary.commented < visitCount) {
       throwIfAborted(input.signal);
       if (summary.visited >= maxVisits) {
         input.onEvent?.({ type: "step", message: `방문 안전 상한(${maxVisits}개) 도달 — 작업을 종료합니다.` });

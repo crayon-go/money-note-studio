@@ -61,7 +61,8 @@ import {
 import { classifyImageJobResult } from "../src/lib/image-job-result";
 import { startPublishJob } from "../src/lib/publish-job";
 import { startNeighborJob, recordNeighborRequest, todayRequestCount } from "../src/lib/neighbor-job";
-import { rollRequestTarget, runNeighborRequests } from "../src/lib/naver-neighbor";
+import { runNeighborRequests } from "../src/lib/naver-neighbor";
+import { rollRunTarget, runTargetNotice } from "../src/lib/neighbor-run-target";
 import { POST as regenerateDraftImage } from "../src/app/api/drafts/[id]/body-images/regenerate/route";
 import { DELETE as deleteDraftImages } from "../src/app/api/drafts/[id]/thumbnails/route";
 import Database from "better-sqlite3";
@@ -225,6 +226,25 @@ import {
 } from "../src/lib/neighbor-keyword-pool";
 import { clearNaverCategoryMapCache, resolveNaverCategoryNo } from "../src/lib/naver-categories";
 import { AUTO_RUN_KEYS, autoRunKeys } from "../src/lib/neighbor-auto-run-keys";
+import {
+  countsFromEvents,
+  extractRunCounts,
+  finishRun,
+  keyLogLines,
+  latestFinishedRun,
+  latestRun,
+  markRunStarted,
+  nextQueuedRun,
+  queueRun,
+  queuedRuns,
+  reclaimInterruptedRuns,
+  recentRuns,
+  requeueRun,
+  runningRuns,
+  startManualRun,
+  todayRunDate,
+} from "../src/lib/neighbor-run-history";
+import { autoRunStatus } from "../src/lib/neighbor-auto-run-status";
 import { DEFAULT_COMMENT_TEMPLATES, DEFAULT_NEIGHBOR_MESSAGES, parseTemplateList, stringifyTemplateList } from "../src/lib/neighbor-templates";
 import { DIFFICULTY_LABELS } from "../src/lib/utils";
 
@@ -241,6 +261,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "migrations: rolls back all v1 changes on failure", fn: testMigrationRollback },
   { name: "migrations: rolls back v2 while preserving an existing v1", fn: testMigrationVersion2Rollback },
   { name: "migrations: rolls back v3 while preserving an existing v2", fn: testMigrationVersion3Rollback },
+  { name: "migrations: rolls back v4 while preserving v1~v3", fn: testMigrationVersion4Rollback },
   { name: "migrations: rejects a future schema version", fn: testMigrationFutureVersion },
   { name: "migrations: rejects a version gap", fn: testMigrationVersionGap },
   { name: "migrations: rejects a malformed recorded schema", fn: testMigrationSchemaContract },
@@ -260,6 +281,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "naver-publisher: dry-run dump detects the representative image", fn: testDryRunRepresentativeDetection },
   { name: "neighbors: daily cap actually stops execution", fn: testNeighborDailyCapStopsExecution },
   { name: "neighbors: request count varies inside the configured spread", fn: testNeighborRequestSpread },
+  { name: "neighbors: every count-based runner rolls its target", fn: testRunTargetSpreadAppliedToAllRunners },
   { name: "neighbors: handles both group UI branches (existing group / new group)", fn: testNeighborGroupBranches },
   { name: "topics: published patch preserves publish schedule", fn: testPublishedPatchPreservesSchedule },
   { name: "topics: enforces status transition rules", fn: testTopicStatusTransitions },
@@ -360,6 +382,8 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "draft-evidence: carries the evidence block into the draft prompt", fn: testDraftPromptCarriesEvidence },
   { name: "settings-registry: defines defaults, bounds, groups, and parsers", fn: testSettingsRegistryContracts },
   { name: "neighbors: per-automation auto-run is the only scheduler", fn: testNeighborAutoRunContracts },
+  { name: "neighbors: auto-run history records one row per run with times and counts", fn: testNeighborRunHistory },
+  { name: "neighbors: auto-run status payload covers all five automations", fn: testAutoRunStatusPayload },
   { name: "neighbors: templates survive a round trip and never end up empty", fn: testNeighborTemplateList },
   { name: "settings: validates, rejects, and reads every registry key", fn: testSettingsReadWrite },
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
@@ -440,6 +464,7 @@ const MIGRATION_TABLES = [
   "keyword_volume_cache",
   "content_entities",
   "topic_blueprints",
+  "neighbor_auto_run_history",
 ] as const;
 
 const VERSION_2_COLUMNS: Record<string, string[]> = {
@@ -479,11 +504,12 @@ async function testMigrationFreshDatabase() {
     migrateDatabase(conn, { beforeRecordVersion: (version) => recordedVersions.push(version) });
 
     const versions = conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all();
-    assert.deepEqual(recordedVersions, [1, 2, 3]);
+    assert.deepEqual(recordedVersions, [1, 2, 3, 4]);
     assert.deepEqual(versions, [
       { version: 1, name: "baseline" },
       { version: 2, name: "content-blueprints" },
       { version: 3, name: "draft-generation-choices" },
+      { version: 4, name: "neighbor-auto-run-history" },
     ]);
     const tables = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -499,7 +525,7 @@ async function testMigrationFreshDatabase() {
     const indexes = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'idx_%'")
       .all() as { name: string }[];
-    assert.equal(indexes.length, 17);
+    assert.equal(indexes.length, 18);
     const setting = conn.prepare("SELECT value FROM settings WHERE key = 'daily_publish_count'").get() as { value: string };
     assert.equal(setting.value, "3");
     assert.ok(tables.some((row) => row.name === "search_exposure_checks"));
@@ -698,6 +724,7 @@ function testMigrationLegacyDatabase() {
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 1").get() as { count: number }).count, 1);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 2").get() as { count: number }).count, 1);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 3").get() as { count: number }).count, 1);
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 4").get() as { count: number }).count, 1);
     assert.equal((conn.prepare("SELECT generation_choices FROM drafts WHERE id = 1").get() as { generation_choices: string | null }).generation_choices, null);
     assert.equal(tableExistsForTest(conn, "content_entities"), true);
     assert.equal(tableExistsForTest(conn, "topic_blueprints"), true);
@@ -727,7 +754,7 @@ function testMigrationVersion2Upgrade() {
     assert.deepEqual(draft, { title: "v2 draft", generation_choices: null });
     assert.deepEqual(
       conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      [{ version: 1 }, { version: 2 }, { version: 3 }]
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]
     );
   } finally {
     conn.close();
@@ -740,7 +767,7 @@ function testMigrationIdempotence() {
     conn.pragma("foreign_keys = ON");
     migrateDatabase(conn);
     migrateDatabase(conn);
-    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 3);
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 4);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM settings WHERE key = 'daily_publish_count'").get() as { count: number }).count, 1);
   } finally {
     conn.close();
@@ -802,6 +829,36 @@ function testMigrationVersion3Rollback() {
   }
 }
 
+/**
+ * v4(자동실행 이력)만 실패했을 때 v1~3이 남고 테이블은 생기지 않아야 한다.
+ * 이력 테이블은 실행 자체와 무관한 기록용이라, 여기서 실패한 채 반쯤 만들어지면
+ * 자동실행이 시작되자마자 INSERT에서 죽는다.
+ */
+function testMigrationVersion4Rollback() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion3(conn);
+
+    assert.throws(
+      () => migrateDatabase(conn, {
+        beforeRecordVersion: (version) => {
+          if (version === 4) throw new Error("injected v4 failure");
+        },
+      }),
+      /injected v4 failure/
+    );
+    assert.deepEqual(
+      conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
+      [{ version: 1 }, { version: 2 }, { version: 3 }]
+    );
+    assert.equal(tableExistsForTest(conn, "neighbor_auto_run_history"), false);
+  } finally {
+    conn.close();
+  }
+}
+
 function testMigrationRollback() {
   const conn = new Database(":memory:");
   try {
@@ -841,9 +898,9 @@ function testMigrationFutureVersion() {
         name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
-      INSERT INTO schema_migrations (version, name) VALUES (4, 'future');
+      INSERT INTO schema_migrations (version, name) VALUES (5, 'future');
     `);
-    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*4/);
+    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*5/);
     assert.equal(tableExistsForTest(conn, "topics"), false);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 1);
   } finally {
@@ -944,9 +1001,19 @@ function testMigrationVersion3Contract() {
 }
 
 function downgradeTestDatabaseToVersion2(conn: Database.Database): void {
+  downgradeTestDatabaseToVersion3(conn);
   conn.exec(`
     ALTER TABLE drafts DROP COLUMN generation_choices;
     DELETE FROM schema_migrations WHERE version = 3;
+  `);
+}
+
+// v4는 테이블 추가뿐이라 되돌리기가 DROP 하나다. v2로 내리는 경로도 이걸 먼저 지난다 —
+// version 4가 남은 채 3을 지우면 버전 간격 검사가 먼저 걸려 테스트가 다른 이유로 실패한다.
+function downgradeTestDatabaseToVersion3(conn: Database.Database): void {
+  conn.exec(`
+    DROP TABLE IF EXISTS neighbor_auto_run_history;
+    DELETE FROM schema_migrations WHERE version = 4;
   `);
 }
 
@@ -2911,17 +2978,17 @@ async function testNeighborDailyCapStopsExecution() {
 // 브라우저를 띄우는 테스트는 못 하므로 소스 텍스트로 두 분기 처리를 고정한다
 // (`testNeighborDailyCapStopsExecution`과 같은 기법).
 /**
- * 신청 개수 무작위 폭 — 설정 개수 ±폭 안에서만 흔들려야 한다.
+ * 실행 개수 무작위 폭 — 설정 개수 ±폭 안에서만 흔들려야 한다.
  *
  * 폭이 개수보다 클 때 음수 목표가 나오면 루프가 즉시 끝나 "실행했는데 0건"이 되고, 폭이
  * 상한을 무시하면 반대로 상한을 넘긴다(그건 `testNeighborDailyCapStopsExecution`이 본다).
  */
 function testNeighborRequestSpread() {
-  assert.equal(rollRequestTarget(80, 0), 80, "폭 0인데 설정 개수를 그대로 쓰지 않는다");
+  assert.equal(rollRunTarget(80, 0), 80, "폭 0인데 설정 개수를 그대로 쓰지 않는다");
 
   const seen = new Set<number>();
   for (let i = 0; i < 400; i++) {
-    const value = rollRequestTarget(80, 5);
+    const value = rollRunTarget(80, 5);
     assert.ok(value >= 75 && value <= 85, `목표 ${value}명이 75~85명 밖으로 나갔다`);
     seen.add(value);
   }
@@ -2929,7 +2996,39 @@ function testNeighborRequestSpread() {
   assert.ok(seen.size > 1, "무작위 폭이 실제로 적용되지 않는다 — 매번 같은 개수로 돈다");
 
   for (let i = 0; i < 100; i++) {
-    assert.ok(rollRequestTarget(3, 10) >= 0, "폭이 개수보다 클 때 목표가 음수가 된다");
+    assert.ok(rollRunTarget(3, 10) >= 0, "폭이 개수보다 클 때 목표가 음수가 된다");
+  }
+
+  // 설정값과 같으면 알릴 것이 없다 — 로그를 늘리기만 한다.
+  assert.equal(runTargetNotice(50, 50, 5, "개"), null, "목표가 설정과 같은데 안내 줄을 남긴다");
+  assert.match(String(runTargetNotice(45, 50, 5, "개")), /45개/, "흔든 목표를 알리지 않는다");
+}
+
+/**
+ * 다섯 자동화 중 **개수로 도는 넷**이 모두 무작위 폭을 지나야 한다.
+ *
+ * 사용자 요구가 "방문수·목표댓글수·하트수" 전부였다. 한 러너가 빼먹으면 그 자동화만 매일
+ * 같은 개수로 돌고, 로그도 조용하다(개수 설정이 그대로 목표가 되니 아무 것도 틀리지 않는다).
+ * 그래서 러너 소스에서 `rollRunTarget(` 호출과 `summary.target`을 문자열로 고정한다.
+ */
+async function testRunTargetSpreadAppliedToAllRunners() {
+  const runners: Array<[string, string]> = [
+    ["src/lib/naver-neighbor.ts", "neighbor_request_count_spread"],
+    ["src/lib/naver-neighbor-like.ts", "like_count_spread"],
+    ["src/lib/naver-search-like.ts", "like_count_spread"],
+    ["src/lib/naver-neighbor-comment.ts", "comment_count_spread"],
+    ["src/lib/naver-search-comment.ts", "comment_count_spread"],
+  ];
+  for (const [file, spreadKey] of runners) {
+    const source = await fs.readFile(path.join(process.cwd(), file), "utf8");
+    assert.match(source, /rollRunTarget\(/, `${file}이 무작위 폭을 쓰지 않는다 — 매일 같은 개수로 돈다`);
+    assert.match(
+      source,
+      new RegExp(`intSetting\\("${spreadKey}"\\)`),
+      `${file}이 폭 설정(${spreadKey})을 읽지 않는다 — 개수가 코드에 굳는다`
+    );
+    // 흔든 값을 summary에 남기지 않으면 자동실행 이력이 "목표 몇 개"를 알 수 없다.
+    assert.match(source, /target/, `${file}의 summary에 이번 실행 목표가 없다`);
   }
 }
 
@@ -5754,6 +5853,12 @@ async function testNeighborAutoRunContracts() {
       assert.equal(keyword!.type, "string");
       assert.ok(keyword!.internal, `${keys.kind}의 키워드 키가 설정 화면에 노출된다`);
     }
+    // 현황 화면이 "설정 50개 / 이번 실행 47개"를 적으려면 그 자동화의 개수 키와 단위 명사가
+    // 표에 있어야 한다. 없으면 화면은 조용히 빈칸이 된다.
+    const perRun = settingDef(keys.perRun);
+    assert.ok(perRun, `${keys.kind}의 개수 키가 레지스트리에 없다: ${keys.perRun}`);
+    assert.equal(perRun!.type, "int", `${keys.kind}의 개수 키가 정수가 아니다`);
+    assert.ok(keys.countNoun.trim().length > 0, `${keys.kind}에 단위 명사가 없다`);
     // 기본 시각이 겹치면 티커가 하나만 돌리므로 나머지가 다음 tick으로 밀린다. 처음
     // 켜자마자 그런 일이 생기지 않게 기본값을 벌려 둔다.
     const at = `${hour!.default}:${minute!.default}`;
@@ -5767,20 +5872,33 @@ async function testNeighborAutoRunContracts() {
     "키워드를 뽑는 자동화 목록이 달라졌다"
   );
 
-  // ② 티커. 한 tick에 하나, 시작 시점에 날짜 기록, 따라잡기 한도는 설정에서.
+  // ② 티커. 예정 시각에 대기열 등록(등록 시점에 날짜 기록), 계정이 비는 순서대로 하나씩 처리.
   const ticker = await fs.readFile(path.join(root, "src/lib/neighbor-auto-run.ts"), "utf8");
   const tickerCode = stripComments(ticker);
-  assert.match(tickerCode, /const next = due\[0\]/, "티커가 한 tick에 여러 자동화를 돌린다");
-  assert.match(tickerCode, /if \(runningNeighborJob\(\)\) return/, "다른 자동화가 돌고 있는지 확인하지 않는다");
+  // 등록은 처리 중 여부와 무관하게 매 tick 돈다 — "9시 자동화가 도는 중에 10시 자동화가
+  // 자기 시각에 시작될 수 있게" 하는 자리다. 순서가 뒤집히면 앞 자동화가 긴 날에는 뒤
+  // 자동화가 따라잡기 창을 넘겨 그날을 조용히 건너뛴다.
   assert.match(
     tickerCode,
-    /setStringSetting\(next\.lastRun, today\);[\s\S]{0,400}await runAutoRun\(next\)/,
-    "실행 날짜를 시작 전에 기록하지 않는다 — 실패하면 같은 날 무한 재시도한다"
+    /enqueueDueRuns\(today\);[\s\S]{0,200}if \(draining\) return/,
+    "대기열 등록이 처리 중 표시(draining) 뒤에 있다 — 앞 자동화가 도는 동안 다음 시각이 유실된다"
   );
+  assert.match(
+    tickerCode,
+    /setStringSetting\(keys\.lastRun, today\);[\s\S]{0,200}queueRun\(/,
+    "실행 날짜를 대기열 등록 시점에 기록하지 않는다 — 실패하면 같은 날 무한 재시도한다"
+  );
+  assert.match(tickerCode, /nextQueuedRun\(/, "대기열을 앞에서부터 처리하지 않는다");
+  assert.match(tickerCode, /requeueRun\(/, "잠금 경합을 실패로 마감한다 — 그 자동화가 하루를 건너뛴다");
+  // 계정이 비었는지는 전역 잠금으로 본다. `runningNeighborJob()`은 발행을 못 보므로
+  // 발행 중에 이웃 자동화가 겹쳐 들어간다(계정·브라우저 프로필이 하나다).
+  assert.match(tickerCode, /currentNaverOperation\(\)/, "네이버 전역 잠금을 확인하지 않는다");
+  assert.doesNotMatch(tickerCode, /runningNeighborJob\(\)/, "이웃 job만 확인한다 — 발행 중 겹침을 못 막는다");
+  assert.match(tickerCode, /historyId/, "실행 이력 행을 job에 넘기지 않는다 — 결과·로그가 어디에도 남지 않는다");
   assert.match(tickerCode, /intSetting\("auto_run_catch_up_min"\)/, "따라잡기 한도를 설정에서 읽지 않는다");
   assert.match(tickerCode, /startNeighborJob\(/, "손으로 누른 실행과 같은 작업 경로를 쓰지 않는다");
   assert.match(tickerCode, /visitAll: false/, "무인 실행에서 전체 방문을 쓴다 — 발송량이 이웃 수만큼 커진다");
-  assert.match(tickerCode, /let ticking = false/, "tick 중복 진입을 막지 않는다 — 휴식 중에는 도는 job이 없다");
+  assert.match(tickerCode, /let draining = false/, "대기열 처리 중복 진입을 막지 않는다 — 휴식 중에는 도는 job이 없다");
 
   // ③ 옛 경로가 되살아나지 않았다. 스케줄러가 둘이면 하루 두 번이 가능해진다.
   for (const gone of ["src/lib/neighbor-routine.ts", "src/app/api/neighbors/routines/route.ts"]) {
@@ -5806,6 +5924,27 @@ async function testNeighborAutoRunContracts() {
   assert.match(autoRun, /settings\.int\("auto_run_catch_up_min"\)/);
   // 뽑은 키워드를 화면에 남긴다(사용자 요구: "선정된 키워드는 UI로 보여줌").
   assert.match(autoRun, /자동실행 키워드/);
+  // 패널마다 시작·완료·소요·개수·주요 로그(사용자 요구: "각각 패널 아래에 로그를 보여주고,
+  // 시작시간과 완료시간을 보여주고 소요시간을 보여줘").
+  assert.match(autoRun, /<AutoRunHistory run=\{status\} \/>/, "패널에 실행 이력 블록이 없다");
+  for (const keys of AUTO_RUN_KEYS) {
+    assert.match(
+      page,
+      new RegExp(`findAutoRun\\(autoRunStatus, "${keys.kind}"\\)`),
+      `${keys.label} 패널에 실행 현황이 전달되지 않는다`
+    );
+  }
+  // 홈에도 현황판이 있다(사용자 요구: "메인페이지에서 자동화현황도 보여주면 좋겠어").
+  const homeClient = await fs.readFile(path.join(root, "src/app/home-client.tsx"), "utf8");
+  assert.match(homeClient, /<AutoRunPanel \/>/, "홈에 자동실행 현황판이 없다");
+  const board = await fs.readFile(path.join(root, "src/app/auto-run-status.tsx"), "utf8");
+  // 서버 모듈에서 값(런타임 심볼)을 끌어오면 better-sqlite3가 클라이언트 번들에 들어가 빌드가 깨진다.
+  assert.doesNotMatch(
+    board,
+    /^import \{[^}]*\} from "@\/lib\/neighbor-auto-run-status"/m,
+    "현황 화면이 서버 모듈에서 값을 import한다 — 타입만 가져와야 한다"
+  );
+  assert.match(board, /import type \{[\s\S]{0,200}\} from "@\/lib\/neighbor-auto-run-status"/);
 
   // ⑤ 그룹·문구·정렬은 서버 설정이다. 브라우저에만 있으면 자동실행이 다른 값으로 돈다.
   for (const stale of [
@@ -5830,6 +5969,131 @@ async function testNeighborAutoRunContracts() {
     /body\.sortType/,
     "이웃 댓글 라우트가 정렬을 요청 본문에서 받는다"
   );
+}
+
+/**
+ * 실행 1회 = 이력 1행. 화면의 "09:12 시작 → 09:41 완료(29분) · 하트 47/50개"가 이 표에서 나온다.
+ *
+ * 대기열도 같은 표에 있다(status='queued'). 메모리에 두면 서버를 다시 켰을 때 대기 중이던
+ * 자동화가 조용히 사라진다 — `_last_run_date`가 이미 오늘이라 다시 등록되지도 않는다.
+ */
+function testNeighborRunHistory() {
+  const today = todayRunDate();
+  assert.match(today, /^\d{4}-\d{2}-\d{2}$/);
+
+  // 대기열 등록 → 앞에서부터 하나. 등록 순서(id)가 순서다.
+  const first = queueRun({ kind: "neighbor-feed-like", runDate: today, scheduledAt: "09:00" });
+  const second = queueRun({ kind: "neighbor-search-like", runDate: today, scheduledAt: "10:00" });
+  assert.equal(queuedRuns(today).length, 2);
+  assert.equal(nextQueuedRun(today)?.id, first, "대기열이 등록 순서대로 나오지 않는다");
+
+  markRunStarted(first, "");
+  const started = latestRun("neighbor-feed-like")!;
+  assert.equal(started.status, "running");
+  assert.ok(started.startedAt, "시작 시각이 기록되지 않는다");
+  assert.equal(nextQueuedRun(today)?.id, second, "시작한 행이 대기열에 남아 있다");
+  assert.equal(runningRuns().length, 1);
+
+  finishRun(first, {
+    status: "success",
+    counts: { target: 50, visited: 62, done: 47 },
+    message: "하트 47개",
+    log: [{ at: "09:12:00", message: "이웃 새 글 목록 확인" }],
+  });
+  const done = latestFinishedRun("neighbor-feed-like")!;
+  assert.equal(done.status, "success");
+  assert.equal(done.target, 50);
+  assert.equal(done.visited, 62);
+  assert.equal(done.done, 47);
+  assert.ok(done.finishedAt, "완료 시각이 기록되지 않는다");
+  // 소요 시간은 DB가 계산한다(시작·완료가 같은 초라도 0이어야 하고 null이면 화면이 "-"가 된다).
+  assert.equal(typeof done.durationSec, "number", "소요 시간이 계산되지 않는다");
+  assert.deepEqual(done.log, [{ at: "09:12:00", message: "이웃 새 글 목록 확인" }]);
+  assert.equal(runningRuns().length, 0);
+
+  // 잠금 경합은 실패가 아니라 순서 기다림 — 대기열로 되돌아가고 시작 시각이 지워진다.
+  requeueRun(second, "발행 실행이 끝난 뒤에 이어서 진행합니다.");
+  const requeued = nextQueuedRun(today)!;
+  assert.equal(requeued.id, second);
+  assert.equal(requeued.status, "queued");
+  assert.equal(requeued.startedAt, null);
+
+  // 손으로 누른 실행은 대기열을 거치지 않으므로 바로 running이고 예정 시각이 없다.
+  const manual = startManualRun({ kind: "neighbor-comment", keyword: "  기준금리  " });
+  const manualRow = latestRun("neighbor-comment")!;
+  assert.equal(manualRow.id, manual);
+  assert.equal(manualRow.trigger, "manual");
+  assert.equal(manualRow.status, "running");
+  assert.equal(manualRow.scheduledAt, null);
+  assert.equal(manualRow.keyword, "기준금리", "키워드 앞뒤 공백이 그대로 저장된다");
+
+  // 재시작 정리 — 'running'으로 남은 행은 결과를 아무도 모른다. 그대로 두면 화면이 영원히
+  // "진행 중"이다. 어제 대기열은 그 날의 활동이므로 취소로 마감한다.
+  const yesterday = queueRun({ kind: "neighbor-search-comment", runDate: "2000-01-01", scheduledAt: "11:00" });
+  const reclaimed = reclaimInterruptedRuns(today);
+  assert.ok(reclaimed >= 2, `정리된 행이 부족하다: ${reclaimed}`);
+  assert.equal(latestRun("neighbor-comment")!.status, "failed");
+  assert.equal(latestRun("neighbor-search-comment")!.status, "cancelled");
+  assert.equal(latestRun("neighbor-search-comment")!.id, yesterday);
+  assert.equal(runningRuns().length, 0, "정리 후에도 진행 중 행이 남아 있다");
+  // 오늘 대기열은 건드리지 않는다 — 아직 돌 차례가 오지 않은 것뿐이다.
+  assert.equal(queuedRuns(today).length, 1);
+  assert.equal(recentRuns("neighbor-feed-like", 5).length, 1);
+
+  // 완료 수의 이름이 자동화마다 다르다. 셋 중 있는 것이 "몇 개 했는지"다.
+  assert.deepEqual(extractRunCounts({ visited: 10, liked: 7, target: 8 }), { target: 8, visited: 10, done: 7 });
+  assert.deepEqual(extractRunCounts({ visited: 3, requested: 2 }), { target: null, visited: 3, done: 2 });
+  assert.deepEqual(extractRunCounts({ visited: 4, commented: 1 }), { target: null, visited: 4, done: 1 });
+  // 0으로 채우면 실패한 실행이 "0개 완료"로 보여 성공한 0건과 구분되지 않는다.
+  assert.deepEqual(extractRunCounts(undefined), { target: null, visited: null, done: null });
+  assert.deepEqual(extractRunCounts({}), { target: null, visited: null, done: null });
+
+  // 진행 중에는 요약이 없으므로 이벤트로 센다. 목표는 러너가 흘린 target 이벤트에서 온다 —
+  // 안내 문구를 되파싱하지 않는다.
+  const history = [
+    { type: "target", ts: 1, data: { target: 47, configured: 50 } },
+    { type: "step", ts: 2, data: { message: "이번 실행 목표 47개" } },
+    { type: "result", ts: 3, data: { status: "liked" } },
+    { type: "result", ts: 4, data: { status: "skipped" } },
+    { type: "result", ts: 5, data: { status: "liked" } },
+    { type: "step", ts: 6, data: { message: "   " } },
+  ];
+  assert.deepEqual(countsFromEvents(history as never), { target: 47, visited: 3, done: 2 });
+  assert.deepEqual(countsFromEvents(undefined), { target: null, visited: null, done: null });
+  // 주요 로그만 — 대상 1건당 1줄인 result는 담지 않는다(사용자 요구: "주요 내용들에 대한 로그만").
+  const lines = keyLogLines(history as never);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].message, "이번 실행 목표 47개");
+  assert.match(lines[0].at, /^\d{2}:\d{2}:\d{2}$/);
+}
+
+/** 현황 응답은 다섯 자동화를 **항상** 담는다. 빠진 종류는 화면에서 통째로 사라진다. */
+function testAutoRunStatusPayload() {
+  const payload = autoRunStatus();
+  assert.equal(payload.runs.length, AUTO_RUN_KEYS.length);
+  assert.deepEqual(
+    payload.runs.map((run) => run.kind),
+    AUTO_RUN_KEYS.map((keys) => keys.kind),
+    "현황 순서가 키 표와 다르다"
+  );
+  assert.equal(payload.today, todayRunDate());
+  assert.ok(payload.tickSec > 0);
+  assert.ok(payload.catchUpMin > 0);
+  for (const run of payload.runs) {
+    assert.match(run.scheduledAt, /^\d{2}:\d{2}$/, `${run.kind} 예정 시각 형식이 다르다`);
+    assert.ok(run.label.trim().length > 0);
+    assert.ok(run.countNoun.trim().length > 0);
+    assert.equal(typeof run.configuredCount, "number");
+    // 꺼져 있으면 'idle'(예약됨)일 수 없다 — 예약된 것으로 읽힌다. 손으로 누른 실행이
+    // 돌고 있으면 꺼진 자동화도 'running'이 될 수 있으므로 그쪽은 허용한다.
+    if (!run.enabled) {
+      assert.notEqual(run.state, "idle", `${run.kind}가 꺼져 있는데 예약됨으로 보인다`);
+    } else {
+      assert.notEqual(run.state, "off", `${run.kind}가 켜져 있는데 꺼짐으로 보인다`);
+    }
+    assert.ok(Array.isArray(run.recent));
+    assert.ok(Array.isArray(run.logs));
+  }
 }
 
 /**

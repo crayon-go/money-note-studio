@@ -17,6 +17,7 @@ import { PublishSettingsControl } from "./home/publish-settings-control";
 import { PublishButton } from "./home/publish-control";
 import { ScheduleQueueControl } from "./home/schedule-queue-control";
 import { HealthIndicator } from "./home/health-indicator";
+import { AutoRunPanel } from "./home/auto-run-panel";
 import {
   collectGroupKeys,
   filterTopics,
@@ -793,6 +794,7 @@ export default function HomeClient({
         <DashboardSummary stats={dashboardStats} />
         <TopicClusterMap clusters={clusters} />
         <InflowOpportunityPanel opportunities={inflowOpportunities} />
+        <AutoRunPanel />
         {/* 사이드바의 `/#topics`가 도착하는 자리. **`scroll-mt`가 필요하다** — 상태 바가
             `sticky top-0`이라 앵커로 점프하면 섹션 머리글이 그 아래로 숨는다. */}
         <div id="topics" className="scroll-mt-16 space-y-8">

@@ -3,7 +3,9 @@
 import { Clock } from "lucide-react";
 import { settingDef } from "@/lib/settings-registry";
 import type { AutoRunKeys } from "@/lib/neighbor-auto-run-keys";
+import type { AutoRunKindStatus } from "@/lib/neighbor-auto-run-status";
 import type { ServerSettings } from "../use-server-settings";
+import { AutoRunHistory } from "../auto-run-status";
 import { CheckboxField } from "./components";
 
 // 자동화 패널 안에 들어가는 자동실행 블록 — 켜짐 여부와 매일 실행할 시각(시·분).
@@ -25,10 +27,13 @@ export function AutoRunSection({
   keys,
   /** 이 자동화가 실제로 무엇을 할지 한 줄. 개수·간격은 패널의 다른 항목이 이미 보여준다. */
   summary,
+  /** 이 종류의 실행 현황(진행 중·최근 이력·주요 로그). 아직 안 불러왔으면 undefined. */
+  status,
 }: {
   settings: ServerSettings;
   keys: AutoRunKeys;
   summary: string;
+  status?: AutoRunKindStatus;
 }) {
   const enabled = settings.bool(keys.enabled);
   const hour = settings.int(keys.hour);
@@ -45,8 +50,9 @@ export function AutoRunSection({
         <span className="text-sm font-semibold text-ink">자동실행</span>
       </div>
       <p className="mt-1 text-[11px] leading-snug text-ink-mid">
-        켜 두면 매일 정한 시각에 이 패널의 설정값으로 한 번 실행됩니다. 같은 날 두 번 돌지 않고, 다른
-        자동화가 돌고 있으면 끝난 뒤로 미룹니다.
+        켜 두면 매일 정한 시각에 이 패널의 설정값으로 한 번 실행됩니다. 같은 날 두 번 돌지 않습니다.
+        다른 자동화가 아직 돌고 있어도 정한 시각에 대기열에 들어가고, 네이버 계정이 비는 순서대로
+        시작합니다(계정이 하나라 동시에 두 개는 돌 수 없습니다).
       </p>
 
       <div className="mt-2 grid gap-2">
@@ -120,6 +126,10 @@ export function AutoRunSection({
             : "꺼져 있습니다 — 지금은 버튼을 눌러야만 실행됩니다."}
           {lastRun ? ` · 마지막 자동실행 ${lastRun}` : " · 자동실행 기록 없음"}
         </p>
+
+        {/* 시작·완료 시각과 소요 시간, 개수, 주요 로그. 손으로 누른 실행도 같은 표에 남으므로
+            자동실행이 꺼져 있어도 보여 준다. */}
+        <AutoRunHistory run={status} />
       </div>
     </div>
   );

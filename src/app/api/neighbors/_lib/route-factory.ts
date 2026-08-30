@@ -29,6 +29,9 @@ export function neighborRouteHandlers<TInput>(
 
     const result = startNeighborJob(kind, (job, signal) => run(parsed.input, job, signal), {
       detail: parsed.detail,
+      // 검색형 자동화의 키워드는 input에 있다(자동화별 파싱이 이미 정규화해 둔 값이다).
+      // 이력에 남겨야 패널이 "무엇으로 돌았는지"를 자동실행과 같은 형태로 보여준다.
+      keyword: keywordOf(parsed.input),
     });
 
     if (result.conflict) {
@@ -52,4 +55,11 @@ export function neighborRouteHandlers<TInput>(
   }
 
   return { POST, GET, DELETE };
+}
+
+// 키워드가 없는 자동화(이웃새글 하트·서로이웃 댓글)도 있으므로 없으면 undefined.
+function keywordOf(input: unknown): string | undefined {
+  if (!input || typeof input !== "object") return undefined;
+  const keyword = (input as { keyword?: unknown }).keyword;
+  return typeof keyword === "string" && keyword.trim() ? keyword.trim() : undefined;
 }

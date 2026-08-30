@@ -5,6 +5,8 @@ import { clickLikeButton } from "./naver-like-button";
 import { normalizePostIdentity, recordLikeHistory } from "./neighbor-like-history";
 import fs from "node:fs";
 import { breakerMessage, failureBreakerThreshold, likePace, nextPaceMs } from "./automation-pace";
+import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
+import { intSetting } from "./settings";
 
 export interface NeighborLikeInput {
   targetCount: number;
@@ -16,6 +18,7 @@ export interface NeighborLikeInput {
 export type NeighborLikeEvent =
   | { type: "step"; message: string }
   | { type: "result"; status: "liked" | "already-liked" | "skipped" | "failed"; message: string; pageNo: number; index: number }
+  | RunTargetEvent
   | { type: "summary"; summary: NeighborLikeSummary };
 
 export interface NeighborLikeSummary {
@@ -24,12 +27,21 @@ export interface NeighborLikeSummary {
   alreadyLiked: number;
   skipped: number;
   failed: number;
+  /** 이번 실행의 목표(무작위 폭 적용 후). 진행률·자동실행 이력이 이 값을 쓴다. */
+  target: number;
 }
 
 export async function runNeighborFeedLikes(input: NeighborLikeInput): Promise<NeighborLikeSummary> {
   if (!fs.existsSync(NAVER_SESSION_PATH)) throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
 
-  const summary: NeighborLikeSummary = { visited: 0, liked: 0, alreadyLiked: 0, skipped: 0, failed: 0 };
+  // 설정 개수를 그대로 쓰지 않고 무작위 폭 안에서 흔든다(설정: like_count_spread).
+  // 흔든 값은 summary.target에 남긴다 — 자동실행 이력이 "목표 47 / 완료 45"를 보여줄 근거다.
+  const spread = intSetting("like_count_spread");
+  const targetCount = rollRunTarget(input.targetCount, spread);
+  const summary: NeighborLikeSummary = { visited: 0, liked: 0, alreadyLiked: 0, skipped: 0, failed: 0, target: targetCount };
+  input.onEvent?.({ type: "target", target: targetCount, configured: input.targetCount });
+  const rollNotice = runTargetNotice(targetCount, input.targetCount, spread, "개");
+  if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
   const browser: Browser = await chromium.launch({
     headless: !input.headed,
     args: ["--disable-blink-features=AutomationControlled"],
@@ -49,7 +61,7 @@ export async function runNeighborFeedLikes(input: NeighborLikeInput): Promise<Ne
     let consecutiveFailures = 0;
     const breakerThreshold = failureBreakerThreshold();
     const pace = likePace();
-    for (let pageNo = 1; pageNo <= 100 && summary.liked < input.targetCount; pageNo++) {
+    for (let pageNo = 1; pageNo <= 100 && summary.liked < targetCount; pageNo++) {
       throwIfAborted(input.signal);
       input.onEvent?.({ type: "step", message: `이웃새글 ${pageNo}페이지 접속` });
 
@@ -87,7 +99,7 @@ export async function runNeighborFeedLikes(input: NeighborLikeInput): Promise<Ne
       let pageFailures = 0;
       let pageReloaded = false;
 
-      for (let index = 0; index < count && summary.liked < input.targetCount; index++) {
+      for (let index = 0; index < count && summary.liked < targetCount; index++) {
         throwIfAborted(input.signal);
 
         // 확인(visited) = 하트+이미하트+건너뜀+실패 합 (버튼 1개당 결과 1건 보장)

@@ -7,6 +7,7 @@ import { recordCommentAttempt } from "./neighbor-comment-attempt-history";
 import { isSafeCommentText, safeCommentTemplates } from "./neighbor-template-quality";
 import fs from "node:fs";
 import { breakerMessage, commentPace, failureBreakerThreshold, nextPaceMs } from "./automation-pace";
+import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
 
 export type BuddySortType = "added" | "updated";
@@ -29,6 +30,7 @@ export type NeighborCommentEvent =
   | { type: "step"; message: string }
   | { type: "candidate"; index: number; blogId: string; url: string }
   | { type: "result"; status: NeighborCommentStatus; message: string; blogId?: string; postUrl?: string }
+  | RunTargetEvent
   | { type: "summary"; summary: NeighborCommentSummary };
 
 export interface NeighborCommentSummary {
@@ -37,12 +39,21 @@ export interface NeighborCommentSummary {
   noNewPost: number;
   skipped: number;
   failed: number;
+  /** 이번 실행의 방문 목표(무작위 폭 적용 후). 진행률·자동실행 이력이 이 값을 쓴다. */
+  target: number;
 }
 
 export async function runNeighborComments(input: NeighborCommentInput): Promise<NeighborCommentSummary> {
   if (!fs.existsSync(NAVER_SESSION_PATH)) throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
 
-  const summary: NeighborCommentSummary = { visited: 0, commented: 0, noNewPost: 0, skipped: 0, failed: 0 };
+  // 설정 방문 수를 그대로 쓰지 않고 무작위 폭 안에서 흔든다(설정: comment_count_spread).
+  // 전체 방문 모드는 흔들지 않는다 — 그쪽 규모는 방문 수가 아니라 상한이 정한다.
+  const spread = intSetting("comment_count_spread");
+  const visitCount = input.visitAll ? input.visitCount : rollRunTarget(input.visitCount, spread);
+  const summary: NeighborCommentSummary = { visited: 0, commented: 0, noNewPost: 0, skipped: 0, failed: 0, target: visitCount };
+  input.onEvent?.({ type: "target", target: visitCount, configured: input.visitCount });
+  const rollNotice = input.visitAll ? null : runTargetNotice(visitCount, input.visitCount, spread, "명");
+  if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
   const browser: Browser = await chromium.launch({
     headless: !input.headed,
     args: ["--disable-blink-features=AutomationControlled"],
@@ -64,13 +75,13 @@ export async function runNeighborComments(input: NeighborCommentInput): Promise<
     // 전체 방문 모드의 상한은 설정값이다. 이전 값 500이 2026-07-31 어뷰징 경고
     // (1회 429개 댓글)의 원인이었다 — 방문 수 20으로 설정해도 500명을 돌았다.
     const visitAllCap = intSetting("comment_visit_all_cap");
-    const collectCount = input.visitAll ? visitAllCap : input.visitCount;
+    const collectCount = input.visitAll ? visitAllCap : visitCount;
     const buddies = await collectBuddyBlogIds(page, input.sortType, collectCount, input.onEvent, input.signal);
     input.onEvent?.({ type: "step", message: `이웃 후보 ${buddies.length}명 수집` });
 
     const limit = input.visitAll
       ? Math.min(visitAllCap, buddies.length)
-      : Math.min(input.visitCount, buddies.length);
+      : Math.min(visitCount, buddies.length);
     // 전체 방문은 설정된 '방문 수' 대신 상한까지 방문한다. 실제 규모를 로그로 분명히 알린다.
     if (input.visitAll) {
       input.onEvent?.({

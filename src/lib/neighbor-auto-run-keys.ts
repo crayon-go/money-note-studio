@@ -27,6 +27,10 @@ export interface AutoRunKeys {
   lastRun: string;
   /** 자동실행이 직전에 뽑은 검색 키워드. 다섯 종 모두 검색으로 대상을 찾는다. */
   keyword: string;
+  /** 1회 실행 개수 설정 키. 현황판이 "설정 50개 → 이번 47개"를 보여줄 근거다. */
+  perRun: string;
+  /** 개수의 단위 이름. 자동화마다 세는 대상이 다르다(하트·신청·댓글). */
+  countNoun: string;
 }
 
 export const AUTO_RUN_KEYS: readonly AutoRunKeys[] = [
@@ -40,6 +44,8 @@ export const AUTO_RUN_KEYS: readonly AutoRunKeys[] = [
     // 이웃 새 글 하트는 내 이웃 피드를 보므로 검색 키워드를 쓰지 않는다. 표의 모양을
     // 맞추려고 억지 키를 만들지 않고, 이 종류만 keyword를 빈 문자열로 둔다.
     keyword: "",
+    perRun: "like_feed_per_run",
+    countNoun: "하트",
   },
   {
     kind: "neighbor-request",
@@ -49,6 +55,8 @@ export const AUTO_RUN_KEYS: readonly AutoRunKeys[] = [
     minute: "auto_request_minute",
     lastRun: "auto_request_last_run_date",
     keyword: "auto_request_keyword",
+    perRun: "neighbor_request_per_run",
+    countNoun: "신청",
   },
   {
     kind: "neighbor-search-like",
@@ -58,6 +66,8 @@ export const AUTO_RUN_KEYS: readonly AutoRunKeys[] = [
     minute: "auto_search_like_minute",
     lastRun: "auto_search_like_last_run_date",
     keyword: "auto_search_like_keyword",
+    perRun: "like_search_per_run",
+    countNoun: "하트",
   },
   {
     kind: "neighbor-comment",
@@ -67,6 +77,8 @@ export const AUTO_RUN_KEYS: readonly AutoRunKeys[] = [
     minute: "auto_comment_minute",
     lastRun: "auto_comment_last_run_date",
     keyword: "",
+    perRun: "comment_neighbor_per_run",
+    countNoun: "댓글",
   },
   {
     kind: "neighbor-search-comment",
@@ -76,6 +88,8 @@ export const AUTO_RUN_KEYS: readonly AutoRunKeys[] = [
     minute: "auto_search_comment_minute",
     lastRun: "auto_search_comment_last_run_date",
     keyword: "auto_search_comment_keyword",
+    perRun: "comment_search_per_run",
+    countNoun: "댓글",
   },
 ];
 

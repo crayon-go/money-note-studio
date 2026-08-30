@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-const LATEST_VERSION = 3;
+const LATEST_VERSION = 4;
 
 const VERSION_2_TABLES = new Set(["content_entities", "topic_blueprints"]);
 
@@ -34,6 +34,9 @@ const VERSION_2_SQL_FRAGMENTS: Record<string, string[]> = {
     "json_type(visual_plan) = 'object'",
   ],
 };
+
+// v4에서 새로 생기는 테이블. 낮은 버전 검증에서는 건너뛴다(v2 패턴과 동일).
+const VERSION_4_TABLES = new Set(["neighbor_auto_run_history"]);
 
 const VERSION_3_COLUMNS: Record<string, string[]> = {
   drafts: ["generation_choices"],
@@ -90,6 +93,10 @@ const REQUIRED_COLUMNS: Record<string, string[]> = {
     "seasonal_context", "experience_archetype", "title_archetype", "intro_archetype", "structure_archetype",
     "fingerprint", "visual_plan", "created_at", "updated_at",
   ],
+  neighbor_auto_run_history: [
+    "id", "kind", "trigger_source", "run_date", "scheduled_at", "status", "keyword", "target_count",
+    "visited_count", "done_count", "message", "log", "queued_at", "started_at", "finished_at", "duration_sec",
+  ],
 };
 
 const ENSURED_COLUMNS = [
@@ -125,6 +132,11 @@ const REQUIRED_INDEXES: Record<string, { table: string; columns: string[]; uniqu
   idx_content_entities_last_seen: { table: "content_entities", columns: ["last_seen_at"], unique: false },
   idx_topic_blueprints_entity: { table: "topic_blueprints", columns: ["entity_id"], unique: false },
   idx_topic_blueprints_fingerprint: { table: "topic_blueprints", columns: ["fingerprint"], unique: false },
+  idx_neighbor_auto_run_history_kind: {
+    table: "neighbor_auto_run_history",
+    columns: ["kind", "queued_at"],
+    unique: false,
+  },
 };
 
 const REQUIRED_UNIQUE_KEYS: Record<string, string[][]> = {
@@ -174,6 +186,9 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
     if (recordedVersions.has(3) && (!recordedVersions.has(1) || !recordedVersions.has(2))) {
       throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 3이 있지만 version 1 또는 version 2가 없습니다.");
     }
+    if (recordedVersions.has(4) && (!recordedVersions.has(1) || !recordedVersions.has(2) || !recordedVersions.has(3))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 4가 있지만 version 1~3 중 빠진 버전이 있습니다.");
+    }
 
     if (!hasMigrationTable) {
       d.exec(`
@@ -209,11 +224,51 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
       d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(3, "draft-generation-choices");
     }
 
+    if (!versions.some((row) => row.version === 4)) {
+      applyVersion4(d);
+      validateSchema(d, 4);
+      validateForeignKeys(d);
+      options.beforeRecordVersion?.(4);
+      d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(4, "neighbor-auto-run-history");
+    }
+
     validateSchema(d, LATEST_VERSION);
     validateForeignKeys(d);
   });
 
   migrate.immediate();
+}
+
+// 이웃 자동실행 1회 = 1행. 화면이 "언제 시작해 언제 끝났고 몇 개 했는지"를 보여줄 유일한
+// 근거다. operation_logs로는 못 한다 — 거기엔 시작·완료가 별개 행으로 흩어져 있고 한 쌍으로
+// 묶을 키가 없다.
+//
+// 시각은 전부 `datetime('now','localtime')`으로 넣는다(다른 테이블과 같은 규칙 —
+// SQLite의 CURRENT_TIMESTAMP는 UTC라서 화면에 9시간 전으로 찍힌다). 그래서 DEFAULT를 두지
+// 않고 INSERT에서 명시한다.
+function applyVersion4(d: Database.Database): void {
+  d.exec(`
+    CREATE TABLE neighbor_auto_run_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL CHECK (trim(kind) <> ''),
+      trigger_source TEXT NOT NULL CHECK (trigger_source IN ('auto', 'manual')),
+      run_date TEXT NOT NULL CHECK (trim(run_date) <> ''),
+      scheduled_at TEXT,
+      status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'success', 'failed', 'cancelled')),
+      keyword TEXT,
+      target_count INTEGER,
+      visited_count INTEGER,
+      done_count INTEGER,
+      message TEXT,
+      log TEXT CHECK (log IS NULL OR (json_valid(log) AND json_type(log) = 'array')),
+      queued_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT,
+      duration_sec INTEGER
+    );
+
+    CREATE INDEX idx_neighbor_auto_run_history_kind ON neighbor_auto_run_history(kind, queued_at);
+  `);
 }
 
 function applyVersion3(d: Database.Database): void {
@@ -536,6 +591,7 @@ function ensureColumn(d: Database.Database, table: string, column: string, type:
 function validateSchema(d: Database.Database, version: number): void {
   for (const [table, required] of Object.entries(REQUIRED_COLUMNS)) {
     if (version < 2 && VERSION_2_TABLES.has(table)) continue;
+    if (version < 4 && VERSION_4_TABLES.has(table)) continue;
     if (!tableExists(d, table)) throw new Error(`마이그레이션 검증 실패: 필수 테이블 ${table}이(가) 없습니다.`);
     const actual = new Set((d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((row) => row.name));
     const missing = required.filter((column) => !actual.has(column));
@@ -600,6 +656,7 @@ function validateVersion3Contracts(d: Database.Database): void {
 function validateIndexes(d: Database.Database, version: number): void {
   for (const [name, expected] of Object.entries(REQUIRED_INDEXES)) {
     if (version < 2 && VERSION_2_TABLES.has(expected.table)) continue;
+    if (version < 4 && VERSION_4_TABLES.has(expected.table)) continue;
     const row = d.prepare("SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?").get(name) as
       | { tbl_name: string }
       | undefined;
@@ -622,6 +679,7 @@ function validateIndexes(d: Database.Database, version: number): void {
 function validateUniqueKeys(d: Database.Database, version: number): void {
   for (const [table, requiredKeys] of Object.entries(REQUIRED_UNIQUE_KEYS)) {
     if (version < 2 && VERSION_2_TABLES.has(table)) continue;
+    if (version < 4 && VERSION_4_TABLES.has(table)) continue;
     const available: string[][] = [];
     const primary = (d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string; pk: number }[])
       .filter((column) => column.pk > 0)
@@ -645,6 +703,7 @@ function validateUniqueKeys(d: Database.Database, version: number): void {
 function validateForeignKeyDefinitions(d: Database.Database, version: number): void {
   for (const [table, from, targetTable, to, onDelete] of REQUIRED_FOREIGN_KEYS) {
     if (version < 2 && VERSION_2_TABLES.has(table)) continue;
+    if (version < 4 && VERSION_4_TABLES.has(table)) continue;
     const foreignKeys = d.prepare(`PRAGMA foreign_key_list("${table}")`).all() as {
       table: string;
       from: string;

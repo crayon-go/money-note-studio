@@ -24,6 +24,13 @@ import {
   type NeighborJobKind,
 } from "./job-registry";
 import { logOperation } from "./operation-log";
+import {
+  countsFromEvents,
+  extractRunCounts,
+  finishRun,
+  keyLogLines,
+  startManualRun,
+} from "./neighbor-run-history";
 import { ensureNaverSession } from "./ensure-naver-session";
 import { db } from "./db";
 import { intSetting } from "./settings";
@@ -66,6 +73,18 @@ export function runningNeighborJob(): Job | undefined {
   return findRunningJob((job) => isNeighborKind(job.kind));
 }
 
+export interface StartNeighborJobOptions {
+  detail?: Record<string, unknown>;
+  /**
+   * 이 실행을 기록할 자동실행 이력 행. 자동실행(대기열)이 미리 만들어 둔 행을 넘긴다.
+   * 없으면 손으로 누른 실행으로 보고 여기서 행을 만든다 — 두 경로의 기록이 한 표에 모여야
+   * 패널이 "언제 무엇을 얼마나 했는지"를 한 줄로 보여줄 수 있다.
+   */
+  historyId?: number;
+  /** 검색형 자동화가 쓴 키워드. 이력에 남겨 "오늘 무엇으로 돌았는지"를 보여준다. */
+  keyword?: string;
+}
+
 export interface StartNeighborJobResult {
   job?: Job;
   created: boolean;       // true면 새로 시작, false면 기존 job에 재접속
@@ -77,7 +96,7 @@ export interface StartNeighborJobResult {
 export function startNeighborJob(
   kind: NeighborJobKind,
   runner: (job: Job, signal: AbortSignal) => Promise<unknown>,
-  options?: { detail?: Record<string, unknown> }
+  options?: StartNeighborJobOptions
 ): StartNeighborJobResult {
   const key = neighborJobKey(kind);
 
@@ -121,6 +140,9 @@ export function startNeighborJob(
     throw error;
   }
 
+  // 이력 행 — 자동실행은 대기열이 만든 행을 이어 쓰고, 손으로 누른 실행은 여기서 만든다.
+  const historyId = options?.historyId ?? startManualRun({ kind, keyword: options?.keyword });
+
   const signal = job.abort!.signal;
   // 네이버 작업 시작 직전 세션 확인 — 만료됐고 자격증명이 있으면 1회 자동 재로그인.
   // 만료 + 자격증명 없음/캡차면 작업을 시작하지 않고 실패로 마감(만료 세션 강행은 통째 실패).
@@ -138,6 +160,12 @@ export function startNeighborJob(
         message: `${kindLabel(kind)} ${signal.aborted ? "취소됨" : "완료"}`,
         detail: { ...options?.detail, summary },
       });
+      finishRun(historyId, {
+        status: signal.aborted ? "cancelled" : "success",
+        counts: extractRunCounts(summary),
+        message: signal.aborted ? "작업이 취소되었습니다." : null,
+        log: keyLogLines(job.history),
+      });
       emitFinal(
         job,
         signal.aborted ? "cancelled" : "done",
@@ -154,6 +182,14 @@ export function startNeighborJob(
         status: cancelled ? "cancelled" : "failed",
         message: `${kindLabel(kind)} ${cancelled ? "취소됨" : "실패"}: ${message}`,
         detail: options?.detail,
+      });
+      finishRun(historyId, {
+        // 실패·취소는 요약이 없다 — 그때까지 흐른 이벤트로 개수를 센다. 아무 것도 못 하고
+        // 끝났는지, 40개 하고 끊겼는지가 다음 조치를 정하는 정보다.
+        status: cancelled ? "cancelled" : "failed",
+        counts: countsFromEvents(job.history),
+        message,
+        log: keyLogLines(job.history),
       });
       if (cancelled) emitFinal(job, "cancelled", "cancelled", { message: "작업이 취소되었습니다." });
       else emitFinal(job, "error", "error", { message });
