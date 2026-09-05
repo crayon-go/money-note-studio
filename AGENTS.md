@@ -67,6 +67,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 | `recordAccountEvent()` 누락 | 사건이 안 남아도 작업은 성공한다. 보호조치가 걸린 뒤 "그 시각에 무엇을 하고 있었나"를 되짚을 자리가 사라진다(`account_events`가 유일한 기록이다) |
 | `neighbor-job.ts`의 `syncAcceptedNeighbors()` 호출 | 신청은 계속 되고 이력도 쌓이는데 전부 `requested`로 남아 **수락률이 0으로 보인다.** 루틴을 걷어낸 뒤 이 호출이 어느 경로에도 없던 동안 신청을 하루 100건(네이버 상한)까지 올렸다 |
 | `publish_register_per_run` 상한 제거 | 예약이 쌓인 날 한 실행이 수십 건을 몰아 올린다. 등록은 성공하고 로그도 조용하다 |
+| 시각 컬럼의 기준 시간대 | 테이블 DEFAULT는 전부 `CURRENT_TIMESTAMP`(**UTC**)인데 명시적으로 `datetime('now','localtime')`(**KST**)을 넘기는 자리가 18곳이다. 같은 사건이 `operation_logs`에서는 UTC, `neighbor_request_history`·`account_events`에서는 KST로 남아 **화면끼리 9시간 어긋난다.** 크래시도 경고도 없고, 사고를 되짚을 때 순서를 잘못 읽게 만든다. 새 시각 컬럼은 `datetime('now','localtime')`을 명시한다 |
 
 키 집합 일치(`CATEGORY_OPTIONS`/`CATEGORY_GUIDES`/`CATEGORY_THEMES`, `EXPERIENCE_PROFILES`/`EXPERIENCE_ARCHETYPES`, `TopicIntent`/`INTENT_LABELS`/`ANGLES`/`INTENT_PATTERNS`)는 사람이 지키는 규칙으로 두지 않는다. `scripts/test.ts`의 단정으로 고정한다.
 
