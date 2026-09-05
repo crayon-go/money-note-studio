@@ -32,6 +32,7 @@ import {
   startRunNow,
 } from "./auto-run-history";
 import { ensureNaverSession } from "./ensure-naver-session";
+import { syncAcceptedNeighbors } from "./neighbor-accept-sync";
 import { db } from "./db";
 import { intSetting } from "./settings";
 import {
@@ -150,7 +151,30 @@ export function startNeighborJob(
   const guarded = runWithNaverOperation(lease, async () => {
     const sess = await ensureNaverSession({ onStep: (m) => emitProgress(job, "step", { message: m }) });
     if (!sess.ok) throw new Error(sess.message);
-    return runner(job, signal);
+    const summary = await runner(job, signal);
+    // 서로이웃 신청 실행 뒤 수락 동기화를 1회 돌린다.
+    //
+    // 왜 여기인가: 예전에는 `neighbor_routines` 루틴이 완주할 때마다 돌았고, 루틴을 걷어낸 뒤
+    // **아무 경로에서도 호출되지 않았다.** 그 결과 신청 이력 366건이 전부 `requested`로 남아
+    // 수락률이 0으로 보였다 — 수락률은 "신청을 계속 늘려도 되는가"를 판단하는 유일한 근거이고,
+    // 그게 안 보이는 동안 신청 수를 하루 100건(네이버 상한)까지 올렸다.
+    //
+    // 잠금은 새로 잡지 않는다 — 이미 이 작업의 잠금 안이라 `runNaverOperation`이 재진입으로
+    // 통과한다. 실패해도 신청 실행은 성공으로 마감한다(내 이웃 목록 조회가 실패했을 뿐이다).
+    if (kind === "neighbor-request" && !signal.aborted) {
+      try {
+        emitProgress(job, "step", { message: "수락 동기화 중…" });
+        const sync = await syncAcceptedNeighbors();
+        emitProgress(job, "step", {
+          message: `수락 동기화 완료: 이웃 ${sync.buddies}명, 신규 수락 ${sync.newlyAccepted}건`,
+        });
+      } catch (err) {
+        emitProgress(job, "step", {
+          message: `수락 동기화 실패(신청 결과에는 영향 없음): ${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+    return summary;
   });
   guarded
     .then((summary) => {

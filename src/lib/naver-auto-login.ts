@@ -10,6 +10,17 @@
 //   selector는 probe(2026-06-13)로 확정: #id, #pw, .btn_login(id=log.login).
 //
 // 가드 ③은 **두 조각**이다. 섞어 두면 UI가 못 쓰게 된다(아래 `AutoLoginGate` 주석 참고).
+//
+// 2026-09-05 추가 — 보호조치가 두 번 걸린 뒤 세 가지를 더 넣었다:
+//   ④ **기기 쿠키를 이어받는다.** 이전에는 매 재로그인이 storageState 없는 새 컨텍스트였다.
+//      네이버는 기기 쿠키(NNB 등)로 기기를 식별하므로, 세션이 만료될 때마다 "처음 보는
+//      기기에서의 로그인"이 반복됐다. 그게 보호조치의 가장 큰 재료다.
+//   ⑤ **"로그인 상태 유지"를 켠다.** 로그인 횟수 자체를 줄이는 것이 가장 확실한 완화다.
+//   ⑥ **보호조치 화면을 따로 알아본다**(`naver-page-state.ts`). 예전에는 이 화면이
+//      "아이디/비밀번호 불일치"로 오분류돼, 안내가 "자격증명을 다시 저장하세요"였고 그러면
+//      잠금이 풀려 **이미 걸린 계정에 로그인을 또 밀어넣었다.** 그래서 보호조치는 연속 실패
+//      카운터가 아니라 **별도 홀드 파일**로 잠근다 — 자격증명을 다시 저장해도 풀리지 않고,
+//      사람이 네이버에서 직접 해제하고 화면에서 "해제 확인"을 눌러야 풀린다.
 
 import { chromium } from "playwright";
 import { desktopUserAgent } from "./browser-ua";
@@ -17,9 +28,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { getCredentials } from "./naver-credentials";
 import { NAVER_SESSION_PATH } from "./naver-session";
+import { recordAccountEvent } from "./account-events";
+import {
+  classifyNaverPage,
+  naverPageStateAdvice,
+  probeNaverPage,
+  type NaverPageState,
+} from "./naver-page-state";
 
 const SESSION_DIR = path.join(process.cwd(), ".playwright-session");
 const BACKOFF_PATH = path.join(SESSION_DIR, "login-backoff.json");
+// 보호조치 홀드. 연속 실패 카운터(`login-backoff.json`)와 **다른 파일**인 이유는 해제 경로가
+// 달라야 하기 때문이다(위 ⑥ 참고).
+const PROTECTION_HOLD_PATH = path.join(SESSION_DIR, "protection-hold.json");
 
 const LOGIN_URL = "https://nid.naver.com/nidlogin.login";
 // PostWriteForm.naver는 세션이 죽어도 리다이렉트 없이 에러 페이지를 보여줘 검증이 새기 때문에
@@ -45,6 +66,7 @@ export type AutoLoginCode =
   | "captcha" // 캡차/2FA/신규기기 — 사람이 풀어야 함
   | "bad-credentials" // 아이디/비번 틀림(추정)
   | "backoff" // 연속 실패로 잠김 — 수동 로그인 필요
+  | "protected" // 계정에 보호조치 — 사람이 네이버에서 풀어야 함(재시도 금지)
   | "error"; // 그 외 오류
 
 export interface AutoLoginResult {
@@ -71,6 +93,78 @@ function writeBackoff(state: BackoffState) {
   fs.writeFileSync(BACKOFF_PATH, JSON.stringify(state), { mode: 0o600 });
 }
 
+// 보호조치 홀드 — 네이버가 계정을 붙잡은 상태. 이 파일이 있으면 자동·수동 모두 로그인하지 않는다.
+//
+// **수동까지 막는 이유**가 백오프 대기와 정반대라는 점이 중요하다. 백오프는 사람이 보고 있으면
+// 건너뛰어도 되는 값이었다(고칠 방법을 찾으러 온 사용자를 막을 이유가 없다). 보호조치는 반대다 —
+// 이 상태에서 자동 입력으로 로그인을 더 시도하는 것이 정확히 계정을 더 위험하게 만드는 행동이고,
+// 사람이 할 일은 이 화면에서 버튼을 누르는 게 아니라 **브라우저에서 직접 네이버에 들어가
+// 본인 확인을 마치는 것**이다. 그걸 끝냈다는 신호만 이 홀드를 지운다.
+export interface ProtectionHold {
+  detectedAt: number;
+  state: NaverPageState;
+  message: string;
+  /** 감지 순간 계정을 쓰고 있던 작업(있으면). 원인 추적의 출발점이다. */
+  operation: string | null;
+}
+
+export function readProtectionHold(): ProtectionHold | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(PROTECTION_HOLD_PATH, "utf8")) as ProtectionHold;
+    return parsed && typeof parsed.detectedAt === "number" ? parsed : null;
+  } catch {
+    // 파일이 없거나 깨졌으면 홀드 없음으로 본다. 깨진 파일 때문에 영구히 잠기면
+    // 사용자가 지울 파일을 찾아야 하고, 그건 화면에서 안내할 수 있는 상태가 아니다.
+    return null;
+  }
+}
+
+/** 보호조치 감지 — 홀드를 세우고 계정 기록에 남긴다. 이미 홀드가 있으면 첫 감지 시각을 유지한다. */
+export function setProtectionHold(input: {
+  state: NaverPageState;
+  message: string;
+  operation?: string | null;
+  url?: string | null;
+  nowMs?: number;
+}): ProtectionHold {
+  const existing = readProtectionHold();
+  const hold: ProtectionHold = {
+    detectedAt: existing?.detectedAt ?? (input.nowMs ?? Date.now()),
+    state: input.state,
+    message: input.message,
+    operation: input.operation ?? null,
+  };
+  fs.mkdirSync(SESSION_DIR, { recursive: true });
+  fs.writeFileSync(PROTECTION_HOLD_PATH, JSON.stringify(hold), { mode: 0o600 });
+  if (!existing) {
+    recordAccountEvent({
+      kind: "protection",
+      action: "보호조치 화면 감지 — 자동 로그인 잠금",
+      outcome: "detected",
+      pageState: input.state,
+      url: input.url ?? null,
+      message: input.message,
+      operation: input.operation ?? undefined,
+    });
+  }
+  return hold;
+}
+
+/** 사람이 네이버에서 보호조치를 해제했다고 알린 경우에만 호출한다. */
+export function clearProtectionHold(): void {
+  const hold = readProtectionHold();
+  if (fs.existsSync(PROTECTION_HOLD_PATH)) fs.rmSync(PROTECTION_HOLD_PATH);
+  if (hold) {
+    recordAccountEvent({
+      kind: "protection",
+      action: "보호조치 해제 확인 — 자동 로그인 잠금 해제",
+      outcome: "info",
+      pageState: hold.state,
+      message: `홀드 유지 ${Math.round((Date.now() - hold.detectedAt) / 60_000)}분`,
+    });
+  }
+}
+
 // 지금 자동 로그인이 허용되는가. **잠금과 대기를 분리해 돌려준다** — 이 둘은 막는 이유가
 // 다르고, 하나로 뭉쳐 두면(예전 `autoLoginCooldownMs`가 잠김을 Infinity로 표현했다) 호출부가
 // 구분할 수 없어 UI까지 같이 막혔다.
@@ -85,6 +179,9 @@ export interface AutoLoginGate {
   locked: boolean;
   waitMs: number;
   failures: number;
+  // 보호조치 홀드. `locked`와 **함께** 싣는 이유: 화면이 잠긴 이유를 구분해야 안내가 달라진다.
+  // 연속 실패 잠금은 "자격증명을 다시 저장"으로 풀리고, 보호조치는 그걸로 풀리지 않는다.
+  protection: ProtectionHold | null;
   // 잠금까지의 상한. UI가 "3회 중 1회 실패"를 적으려면 필요한데, 화면에 숫자를 박아 두면
   // 여기 값을 바꿨을 때 안내만 조용히 낡는다. 그래서 서버가 함께 내려보낸다.
   maxFailures: number;
@@ -93,9 +190,14 @@ export interface AutoLoginGate {
 export function autoLoginGate(nowMs: number): AutoLoginGate {
   const state = readBackoff();
   const max = MAX_CONSECUTIVE_FAILURES;
-  if (state.failures === 0) return { locked: false, waitMs: 0, failures: 0, maxFailures: max };
+  const protection = readProtectionHold();
+  // 보호조치는 실패 횟수와 무관하게 잠근다.
+  if (protection) {
+    return { locked: true, waitMs: 0, failures: state.failures, maxFailures: max, protection };
+  }
+  if (state.failures === 0) return { locked: false, waitMs: 0, failures: 0, maxFailures: max, protection: null };
   if (state.failures >= max) {
-    return { locked: true, waitMs: 0, failures: state.failures, maxFailures: max };
+    return { locked: true, waitMs: 0, failures: state.failures, maxFailures: max, protection: null };
   }
   const waitMin = BASE_BACKOFF_MIN * Math.pow(2, state.failures - 1);
   const readyAt = state.lastAttempt + waitMin * 60_000;
@@ -104,6 +206,7 @@ export function autoLoginGate(nowMs: number): AutoLoginGate {
     waitMs: Math.max(0, readyAt - nowMs),
     failures: state.failures,
     maxFailures: max,
+    protection: null,
   };
 }
 
@@ -147,6 +250,52 @@ async function clickLoginButton(page: import("playwright").Page): Promise<void> 
   await page.locator("#pw").press("Enter").catch(() => {});
 }
 
+// "로그인 상태 유지" 체크박스를 켠다.
+//
+// 왜 켜는가: 세션이 오래 살아 있으면 재로그인 횟수가 줄고, 재로그인 한 번이 곧 "로그인 시도
+// 1회"라는 신호다. 2026-08~09 보호조치 구간에서 세션 만료 → 자동 재로그인이 하루에 여러 번
+// 일어났고, 그 빈도 자체가 사람의 사용 패턴과 달랐다.
+//
+// 못 켜도 계속 진행한다(조용한 폴백을 허용하는 이유): 체크박스를 못 찾는 경우는 네이버가 화면을
+// 바꾼 경우뿐이고, 그때도 로그인 자체는 된다. 실패하는 것보다 세션이 짧아지는 편이 낫다.
+// 대신 켜졌는지 여부를 성공 기록의 detail에 남겨, 조용히 꺼진 채로 오래 가지 않게 한다.
+async function enableKeepLogin(page: import("playwright").Page): Promise<boolean> {
+  try {
+    const keep = page.locator("#keep").first();
+    if ((await keep.count()) === 0) return false;
+    if (await keep.isChecked().catch(() => false)) return true;
+    // 체크박스는 CSS로 숨겨져 있을 수 있어 라벨을 먼저 누른다.
+    const label = page.locator("label[for='keep']").first();
+    if (await label.isVisible({ timeout: 1_000 }).catch(() => false)) {
+      await label.click({ timeout: 3_000 });
+    } else {
+      await keep.check({ force: true, timeout: 3_000 });
+    }
+    return await keep.isChecked().catch(() => false);
+  } catch {
+    return false;
+  }
+}
+
+// 화면 상태를 로그인 결과 코드로. 보호조치만 별도 코드(`protected`)로 가른다 — 나머지는
+// 기존 동작(캡차·2FA는 `captcha`, 문구상 불일치는 `bad-credentials`)을 그대로 유지한다.
+function resultForState(state: NaverPageState): AutoLoginResult {
+  const advice = naverPageStateAdvice(state);
+  switch (state) {
+    case "protection":
+      return { ok: false, code: "protected", message: advice };
+    case "captcha":
+    case "two-factor":
+      return { ok: false, code: "captcha", message: advice };
+    case "login-error":
+      return { ok: false, code: "bad-credentials", message: advice };
+    case "login-required":
+      return { ok: false, code: "error", message: "로그인이 완료되지 않았습니다. 잠시 후 다시 시도하거나 수동 로그인을 이용하세요." };
+    case "ok":
+      return { ok: true, code: "ok", message: "" };
+  }
+}
+
 // 자동 로그인 수행. nowMs는 호출부에서 Date.now()를 받아 넘긴다(백오프 계산·타이핑 흔들림용).
 export async function runAutoLogin(opts: {
   nowMs: number;
@@ -159,123 +308,219 @@ export async function runAutoLogin(opts: {
     return { ok: false, code: "no-credentials", message: "저장된 네이버 자격증명이 없습니다. 대시보드에서 아이디/비밀번호를 먼저 저장하세요." };
   }
 
+  // 보호조치 홀드 — 자동·수동을 **모두** 막는다(위 ProtectionHold 주석 참고).
+  const hold = readProtectionHold();
+  if (hold) {
+    const message = `계정 보호조치로 자동 로그인을 잠갔습니다(${new Date(hold.detectedAt).toLocaleString("ko-KR")} 감지). ${hold.message}`;
+    recordAccountEvent({
+      kind: "login",
+      action: "자동 로그인 시도 차단(보호조치 홀드)",
+      outcome: "blocked",
+      triggerSource: trigger,
+      pageState: hold.state,
+      message,
+    });
+    return { ok: false, code: "protected", message };
+  }
+
   // 백오프 가드 — 연속 실패가 쌓였으면 시도 자체를 막아 계정 잠금을 방지한다.
   const gate = autoLoginGate(opts.nowMs);
   if (gate.locked) {
-    return {
-      ok: false,
-      code: "backoff",
-      message: `자동 로그인 연속 실패 ${MAX_CONSECUTIVE_FAILURES}회 — 잠금. 자격증명을 다시 저장하거나 수동 로그인(npm run naver:login)으로 해제하세요.`,
-    };
+    const message = `자동 로그인 연속 실패 ${MAX_CONSECUTIVE_FAILURES}회 — 잠금. 자격증명을 다시 저장하거나 수동 로그인(npm run naver:login)으로 해제하세요.`;
+    recordAccountEvent({
+      kind: "login",
+      action: "자동 로그인 시도 차단(연속 실패 잠금)",
+      outcome: "blocked",
+      triggerSource: trigger,
+      message,
+      detail: { failures: gate.failures },
+    });
+    return { ok: false, code: "backoff", message };
   }
   // 대기 간격은 **자동 경로에만** 적용한다. 사람이 누른 시도까지 막으면, 고칠 방법을 찾으러
   // 온 사용자가 정확히 그 순간 아무것도 못 하게 된다(비밀번호를 방금 바로잡았어도 5분·10분을
   // 기다려야 했다). 시도 횟수는 위 `locked`가 이미 3회로 묶으므로 상한은 그대로다.
   if (gate.waitMs > 0 && trigger === "auto") {
-    return {
-      ok: false,
-      code: "backoff",
-      message: `최근 로그인 실패로 대기 중입니다. ${Math.ceil(gate.waitMs / 60_000)}분 후 다시 시도하거나, 대시보드에서 "지금 재로그인"을 누르세요.`,
-    };
+    const message = `최근 로그인 실패로 대기 중입니다. ${Math.ceil(gate.waitMs / 60_000)}분 후 다시 시도하거나, 대시보드에서 "지금 재로그인"을 누르세요.`;
+    recordAccountEvent({
+      kind: "login",
+      action: "자동 로그인 대기(다음 시도까지 간격)",
+      outcome: "blocked",
+      triggerSource: trigger,
+      message,
+      detail: { failures: gate.failures, waitMinutes: Math.ceil(gate.waitMs / 60_000) },
+    });
+    return { ok: false, code: "backoff", message };
   }
+
+  // 기기 쿠키를 이어받는다. 세션 파일에는 만료된 인증 쿠키와 **기기 식별 쿠키가 함께** 있고,
+  // 후자를 버리면 네이버 입장에서는 매번 처음 보는 기기다(2026-09-05 보호조치 원인 ①).
+  // 파일이 깨져 있으면 그대로 던지지 않고 새 컨텍스트로 진행한다 — 세션 파일 손상 때문에
+  // 로그인 자체를 못 하면 복구 경로가 사라진다.
+  const reuseSession = fs.existsSync(NAVER_SESSION_PATH);
+  recordAccountEvent({
+    kind: "login",
+    action: "자동 로그인 시도",
+    outcome: "info",
+    triggerSource: trigger,
+    detail: { reuseSession, headed: Boolean(opts.headed) },
+  });
 
   const browser = await chromium.launch({
     headless: !opts.headed,
     args: ["--disable-blink-features=AutomationControlled"],
   });
   try {
-    const context = await browser.newContext({
+    let context: import("playwright").BrowserContext;
+    const contextOptions = {
       viewport: { width: 1280, height: 900 },
       locale: "ko-KR",
       timezoneId: "Asia/Seoul",
       userAgent: desktopUserAgent(browser),
-    });
+    } as const;
+    try {
+      context = await browser.newContext(
+        reuseSession ? { ...contextOptions, storageState: NAVER_SESSION_PATH } : contextOptions
+      );
+    } catch {
+      context = await browser.newContext(contextOptions);
+    }
     const page = await context.newPage();
     await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.waitForTimeout(800);
 
-    // 입력 — 사람처럼 타이핑.
-    await humanType(page, "#id", creds.id, opts.nowMs);
-    await page.waitForTimeout(300);
-    await humanType(page, "#pw", creds.password, opts.nowMs);
-    await page.waitForTimeout(400);
+    // 로그인 화면에 도착하기 전에 이미 보호조치·캡차 화면이면 입력하지 않는다.
+    const before = classifyNaverPage(await probeNaverPage(page));
+    if (before === "protection") {
+      return failProtection(before, page.url(), trigger, opts.nowMs, context);
+    }
 
-    // 로그인 버튼 클릭 후 네비게이션 대기.
-    // 네이버가 반응형 개편(2026-07 실측)으로 버튼을 #loginBtn_row / #loginBtn_column 두 개로
-    // 나눴고, 뷰포트에 따라 하나만 visible이다. 기존 .btn_login / #log.login은 사라졌다.
-    // 보이는 버튼을 먼저 누르고, 안 되면 나머지 후보를 순서대로 시도한다.
-    await Promise.all([
-      page.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => {}),
-      clickLoginButton(page),
-    ]);
-    await page.waitForTimeout(2500);
+    // 이어받은 쿠키로 이미 로그인 상태일 수 있다(만료 판정이 캐시·타이밍으로 어긋난 경우).
+    // 그때는 타이핑을 아예 하지 않는다 — 자동 입력이 탐지의 대상이므로 건너뛸 수 있으면 이득이다.
+    const needsForm = await page.locator("#id").first().isVisible({ timeout: 3_000 }).catch(() => false);
+    let keepLogin = false;
+    if (needsForm) {
+      keepLogin = await enableKeepLogin(page);
 
-    // 캡차/2FA/신규기기/오류 화면 감지 — 봇은 못 푸므로 즉시 실패.
-    const verdict = await classifyPostLogin(page);
-    if (verdict.code !== "ok") {
+      // 입력 — 사람처럼 타이핑.
+      await humanType(page, "#id", creds.id, opts.nowMs);
+      await page.waitForTimeout(300);
+      await humanType(page, "#pw", creds.password, opts.nowMs);
+      await page.waitForTimeout(400);
+
+      // 로그인 버튼 클릭 후 네비게이션 대기.
+      // 네이버가 반응형 개편(2026-07 실측)으로 버튼을 #loginBtn_row / #loginBtn_column 두 개로
+      // 나눴고, 뷰포트에 따라 하나만 visible이다. 기존 .btn_login / #log.login은 사라졌다.
+      // 보이는 버튼을 먼저 누르고, 안 되면 나머지 후보를 순서대로 시도한다.
+      await Promise.all([
+        page.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => {}),
+        clickLoginButton(page),
+      ]);
+      await page.waitForTimeout(2500);
+    }
+
+    // 보호조치/캡차/2FA/오류 화면 감지 — 봇은 못 푸므로 즉시 실패.
+    const state = classifyNaverPage(await probeNaverPage(page));
+    if (state !== "ok") {
+      if (state === "protection") {
+        return failProtection(state, page.url(), trigger, opts.nowMs, context);
+      }
+      const verdict = resultForState(state);
       recordFailure(opts.nowMs);
+      recordAccountEvent({
+        kind: "login",
+        action: "자동 로그인 실패",
+        outcome: "fail",
+        triggerSource: trigger,
+        pageState: state,
+        url: page.url(),
+        message: verdict.message,
+      });
       await context.close().catch(() => {});
       return verdict;
     }
 
-    // 세션 검증 — 글쓰기 페이지가 nidlogin으로 튕기지 않으면 성공.
+    // 세션 검증 — 내 블로그가 열리면 성공.
     await page.goto(VERIFY_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.waitForTimeout(2000);
+    const verifyState = classifyNaverPage(await probeNaverPage(page));
     const finalUrl = page.url();
-    const verifyBody = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "");
-    if (
-      /nid\.naver\.com\/nidlogin/.test(finalUrl) ||
-      !/naver\.com/.test(finalUrl) ||
-      /유효하지 않은 요청|로그인이 필요|페이지를 찾을 수 없/.test(verifyBody)
-    ) {
+    if (verifyState === "protection") {
+      return failProtection(verifyState, finalUrl, trigger, opts.nowMs, context);
+    }
+    if (verifyState !== "ok" || !/naver\.com/.test(finalUrl)) {
       recordFailure(opts.nowMs);
+      const message =
+        verifyState === "ok"
+          ? `로그인 후 내 블로그 접근에 실패했습니다(예상하지 못한 URL: ${finalUrl}).`
+          : `로그인 후 내 블로그 접근에 실패했습니다. ${naverPageStateAdvice(verifyState)}`;
+      recordAccountEvent({
+        kind: "login",
+        action: "자동 로그인 후 검증 실패",
+        outcome: "fail",
+        triggerSource: trigger,
+        pageState: verifyState,
+        url: finalUrl,
+        message,
+      });
       await context.close().catch(() => {});
-      return { ok: false, code: "bad-credentials", message: "로그인 후 내 블로그 접근에 실패했습니다. 아이디/비밀번호를 확인하세요." };
+      return { ok: false, code: verifyState === "login-error" ? "bad-credentials" : "error", message };
     }
 
     await context.storageState({ path: NAVER_SESSION_PATH });
     clearLoginBackoff(); // 성공 — 실패 카운터 리셋.
+    recordAccountEvent({
+      kind: "login",
+      action: needsForm ? "자동 로그인 성공" : "기존 기기 쿠키로 세션 복구(입력 없음)",
+      outcome: "ok",
+      triggerSource: trigger,
+      detail: { reuseSession, keepLogin, typed: needsForm },
+    });
     await context.close().catch(() => {});
     return { ok: true, code: "ok", message: "자동 로그인 성공. 세션을 저장했습니다." };
   } catch (err) {
     recordFailure(opts.nowMs);
-    return { ok: false, code: "error", message: err instanceof Error ? err.message : String(err) };
+    const message = err instanceof Error ? err.message : String(err);
+    recordAccountEvent({
+      kind: "login",
+      action: "자동 로그인 오류",
+      outcome: "fail",
+      triggerSource: trigger,
+      message,
+    });
+    return { ok: false, code: "error", message };
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
+// 보호조치 감지 시 공통 처리 — 홀드를 세우고 컨텍스트를 닫는다.
+//
+// 연속 실패 카운터는 **올리지 않는다.** 홀드가 이미 잠금이고, 두 카운터가 함께 올라가면
+// 사용자에게 "연속 실패 3회" 안내가 같이 떠서 조치(자격증명 재저장)를 틀린 쪽으로 유도한다.
+async function failProtection(
+  state: NaverPageState,
+  url: string,
+  trigger: AutoLoginTrigger,
+  nowMs: number,
+  context: import("playwright").BrowserContext
+): Promise<AutoLoginResult> {
+  const advice = naverPageStateAdvice(state);
+  setProtectionHold({ state, message: advice, url, nowMs });
+  recordAccountEvent({
+    kind: "login",
+    action: "자동 로그인 중 보호조치 화면",
+    outcome: "detected",
+    triggerSource: trigger,
+    pageState: state,
+    url,
+    message: advice,
+  });
+  await context.close().catch(() => {});
+  return { ok: false, code: "protected", message: advice };
+}
+
 function recordFailure(nowMs: number) {
   const state = readBackoff();
   writeBackoff({ failures: state.failures + 1, lastAttempt: nowMs });
-}
-
-// 로그인 시도 후 페이지를 보고 캡차/2FA/오류를 분류. 봇이 풀 수 없는 화면은 전부 실패.
-async function classifyPostLogin(page: import("playwright").Page): Promise<AutoLoginResult> {
-  const info = await page.evaluate(`(function () {
-    var bodyText = (document.body && document.body.innerText) ? document.body.innerText : "";
-    return {
-      hasCaptcha: Boolean(document.querySelector("#captcha, .captcha, #chptcha_img, img[src*='captcha']")),
-      // 2단계 인증/신규기기 등록 화면 흔적(텍스트 기반 — 네이버 문구).
-      twoFactor: /2단계 인증|일회용 인증번호|새로운 기기|기기 등록|인증이 필요/.test(bodyText),
-      // 로그인 실패 안내 문구.
-      loginError: /아이디 또는 비밀번호|로그인에 실패|일치하지 않습니다|다시 로그인/.test(bodyText),
-      stillLogin: /nidlogin/.test(location.href),
-    };
-  })()`) as { hasCaptcha: boolean; twoFactor: boolean; loginError: boolean; stillLogin: boolean };
-
-  if (info.hasCaptcha) {
-    return { ok: false, code: "captcha", message: "캡차가 표시됐습니다. 자동 입력으로는 진행할 수 없어요. 수동 로그인(npm run naver:login)으로 한 번 풀어주세요." };
-  }
-  if (info.twoFactor) {
-    return { ok: false, code: "captcha", message: "2단계 인증/신규기기 등록 화면입니다. 수동 로그인으로 한 번 인증해 기기를 등록해주세요." };
-  }
-  if (info.loginError) {
-    return { ok: false, code: "bad-credentials", message: "아이디 또는 비밀번호가 일치하지 않는 것 같습니다. 자격증명을 다시 저장하세요." };
-  }
-  // 여전히 로그인 페이지인데 캡차/오류 문구도 없으면(드묾) 일반 실패로.
-  if (info.stillLogin) {
-    return { ok: false, code: "error", message: "로그인이 완료되지 않았습니다. 잠시 후 다시 시도하거나 수동 로그인을 이용하세요." };
-  }
-  return { ok: true, code: "ok", message: "" };
 }

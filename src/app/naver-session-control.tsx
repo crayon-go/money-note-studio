@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { KeyRound, Settings, X } from "lucide-react";
+import { KeyRound, Settings, ShieldAlert, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -60,7 +60,16 @@ export function NaverSessionControl() {
 
   // 헤더 버튼 라벨은 **잠금일 때만** 바꾼다. 백오프 대기는 사람이 누르면 건너뛰므로
   // "재로그인 대기"라고 적으면 지금 할 수 있는 일을 못 하는 것처럼 보인다.
-  const buttonLabel = ctl.saved && ctl.lockedText ? "재로그인 잠김" : "네이버 세션";
+  // 보호조치는 잠금 중에서도 조치가 다른 상태라 라벨을 따로 쓴다 — "재로그인 잠김"으로
+  // 뭉치면 사용자는 자격증명을 다시 저장하려 들고, 그건 이 상태에서 정확히 하지 말아야 하는
+  // 행동이다(자격증명 재저장은 보호조치 홀드를 풀지 않는다).
+  const buttonLabel = !ctl.saved
+    ? "네이버 세션"
+    : ctl.protectionText
+      ? "계정 보호조치"
+      : ctl.lockedText
+        ? "재로그인 잠김"
+        : "네이버 세션";
 
   return (
     <div className="relative">
@@ -160,6 +169,36 @@ export function NaverSessionControl() {
                 비밀번호는 암호화되어 로컬에만 저장되며, 저장 후 화면·로그에 다시 표시되지 않습니다.
               </p>
             </div>
+
+            {/* 보호조치 — 다른 안내보다 위에 둔다. 이 상태에서는 아래 재로그인 버튼이
+                눌리지 않고, 사용자가 할 일이 이 블록 안에 전부 있다. */}
+            {ctl.protectionText && (
+              <div
+                role="alert"
+                className="space-y-2 rounded-md border border-fail/40 bg-fail/15 p-2.5 text-[11px] leading-snug text-fail-fg"
+              >
+                <p className="flex items-start gap-1.5 font-semibold">
+                  <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {ctl.protectionText}
+                </p>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="outline"
+                    onClick={() => void ctl.releaseProtection()}
+                    disabled={ctl.releasing}
+                    title="네이버에서 본인 확인을 끝낸 뒤에만 누르세요. 이 버튼은 로그인하지 않습니다."
+                  >
+                    {ctl.releasing ? "해제 중..." : "네이버에서 해제했습니다"}
+                  </Button>
+                  <Link
+                    href="/account"
+                    className="text-[10px] underline transition-colors duration-150 hover:text-ink"
+                  >
+                    계정 기록 보기
+                  </Link>
+                </div>
+              </div>
+            )}
 
             {/* 지금 재로그인 */}
             <div className="space-y-1.5 border-t border-line pt-3">

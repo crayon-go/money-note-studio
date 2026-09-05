@@ -46,6 +46,8 @@ import { scoreRelatedPost } from "../src/lib/related-posts";
 import { findNearDuplicate } from "../src/lib/topic-dedupe";
 import { analyzeImageQuality, scoreImageQualityItem } from "../src/lib/image-quality";
 import { dataPath } from "../src/lib/data-path";
+import { classifyNaverPage, naverPageStateAdvice } from "../src/lib/naver-page-state";
+import { listAccountEvents, maskAccountSecrets, recordAccountEvent } from "../src/lib/account-events";
 import { canTransitionTopicStatus, reviewCompletionIssues } from "../src/lib/topic-state";
 import { syncPublishedStatus } from "../src/lib/topics-query";
 import {
@@ -263,6 +265,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "migrations: rolls back v3 while preserving an existing v2", fn: testMigrationVersion3Rollback },
   { name: "migrations: rolls back v4 while preserving v1~v3", fn: testMigrationVersion4Rollback },
   { name: "migrations: rolls back v5 while preserving v1~v4", fn: testMigrationVersion5Rollback },
+  { name: "migrations: rolls back v6 while preserving v1~v5", fn: testMigrationVersion6Rollback },
   { name: "migrations: v5 rename keeps rows and accepts the warn status", fn: testMigrationVersion5KeepsRows },
   { name: "migrations: rejects a future schema version", fn: testMigrationFutureVersion },
   { name: "migrations: rejects a version gap", fn: testMigrationVersionGap },
@@ -400,6 +403,10 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "titles: length bands agree between studio and quality scorers", fn: testTitleLengthBandsAgree },
   { name: "fixtures: sample archetypes exist in the real archetype arrays", fn: testSampleArchetypeMembership },
   { name: "ui: difficulty labels stay text, not emoji", fn: testDifficultyLabelsWithoutEmoji },
+  { name: "account: classifies the screens that need a human", fn: testNaverPageStateClassification },
+  { name: "account: records masked events with that day's activity", fn: testAccountEventLog },
+  { name: "publish: registration is capped and spaced per run", fn: testPublishRegistrationPacing },
+  { name: "neighbors: request runs re-sync accepted neighbors", fn: testNeighborAcceptSyncWired },
 ];
 
 async function main() {
@@ -470,6 +477,7 @@ const MIGRATION_TABLES = [
   "content_entities",
   "topic_blueprints",
   "auto_run_history",
+  "account_events",
 ] as const;
 
 const VERSION_2_COLUMNS: Record<string, string[]> = {
@@ -509,13 +517,14 @@ async function testMigrationFreshDatabase() {
     migrateDatabase(conn, { beforeRecordVersion: (version) => recordedVersions.push(version) });
 
     const versions = conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all();
-    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5]);
+    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5, 6]);
     assert.deepEqual(versions, [
       { version: 1, name: "baseline" },
       { version: 2, name: "content-blueprints" },
       { version: 3, name: "draft-generation-choices" },
       { version: 4, name: "neighbor-auto-run-history" },
       { version: 5, name: "auto-run-history" },
+      { version: 6, name: "account-events" },
     ]);
     const tables = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -531,7 +540,7 @@ async function testMigrationFreshDatabase() {
     const indexes = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'idx_%'")
       .all() as { name: string }[];
-    assert.equal(indexes.length, 18);
+    assert.equal(indexes.length, 20);
     const setting = conn.prepare("SELECT value FROM settings WHERE key = 'daily_publish_count'").get() as { value: string };
     assert.equal(setting.value, "3");
     assert.ok(tables.some((row) => row.name === "search_exposure_checks"));
@@ -760,7 +769,7 @@ function testMigrationVersion2Upgrade() {
     assert.deepEqual(draft, { title: "v2 draft", generation_choices: null });
     assert.deepEqual(
       conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]
     );
   } finally {
     conn.close();
@@ -773,7 +782,7 @@ function testMigrationIdempotence() {
     conn.pragma("foreign_keys = ON");
     migrateDatabase(conn);
     migrateDatabase(conn);
-    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 5);
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 6);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM settings WHERE key = 'daily_publish_count'").get() as { count: number }).count, 1);
   } finally {
     conn.close();
@@ -898,6 +907,36 @@ function testMigrationVersion5Rollback() {
 }
 
 /**
+ * v6(계정 보호 기록)이 실패하면 v1~5가 남고 표는 생기지 않아야 한다.
+ * 반쯤 만들어진 채 서버가 뜨면 로그인·보호조치 기록이 매번 INSERT에서 죽고, **그 기록이
+ * 없는 것이 정확히 이 표를 만든 이유**라 조용히 예전 상태로 되돌아간다.
+ */
+function testMigrationVersion6Rollback() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion5(conn);
+
+    assert.throws(
+      () => migrateDatabase(conn, {
+        beforeRecordVersion: (version) => {
+          if (version === 6) throw new Error("injected v6 failure");
+        },
+      }),
+      /injected v6 failure/
+    );
+    assert.deepEqual(
+      conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]
+    );
+    assert.equal(tableExistsForTest(conn, "account_events"), false);
+  } finally {
+    conn.close();
+  }
+}
+
+/**
  * 개명은 행을 그대로 옮긴다 — 화면의 "최근 5회"가 이 마이그레이션에서 비면 안 된다.
  * 그리고 새 표는 'warn'을 받는다: 글 발행 자동 운전은 "글은 나갔는데 한 단계가 실패한" 실행이
  * 실제로 나오고, 그걸 failed로 적으면 나간 글이 실패로 보인다.
@@ -980,9 +1019,9 @@ function testMigrationFutureVersion() {
         name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
-      INSERT INTO schema_migrations (version, name) VALUES (6, 'future');
+      INSERT INTO schema_migrations (version, name) VALUES (7, 'future');
     `);
-    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*6/);
+    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*7/);
     assert.equal(tableExistsForTest(conn, "topics"), false);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 1);
   } finally {
@@ -1101,8 +1140,17 @@ function downgradeTestDatabaseToVersion3(conn: Database.Database): void {
   `);
 }
 
+// v6은 표 추가뿐이라 되돌리기가 DROP 하나다.
+function downgradeTestDatabaseToVersion5(conn: Database.Database): void {
+  conn.exec(`
+    DROP TABLE IF EXISTS account_events;
+    DELETE FROM schema_migrations WHERE version = 6;
+  `);
+}
+
 // v5는 이력 표의 개명이라 되돌리기가 이름을 되돌리는 것이다(옛 이름의 인덱스까지).
 function downgradeTestDatabaseToVersion4(conn: Database.Database): void {
+  downgradeTestDatabaseToVersion5(conn);
   if (!tableExistsForTest(conn, "auto_run_history")) return;
   conn.exec(`
     DROP INDEX IF EXISTS idx_auto_run_history_kind;
@@ -2331,14 +2379,47 @@ async function testNaverSessionGuardCoverage() {
   // 자동 로그인의 안전 가드 3개. 하나라도 사라지면 봇 감지/계정 잠금 위험이 올라간다.
   const autoLogin = await fs.readFile(path.join(root, "src/lib/naver-auto-login.ts"), "utf8");
   assert.match(autoLogin, /MAX_CONSECUTIVE_FAILURES\s*=\s*\d+/, "연속 실패 상한이 없다 — 계정 잠금 위험");
-  assert.match(autoLogin, /hasCaptcha/, "캡차 감지가 없다 — 봇이 못 푸는 화면을 성공으로 오판한다");
   assert.match(autoLogin, /waitForTimeout\(jitter\)/, "글자당 지연(humanType)이 없다 — 자동 입력 패턴이 그대로 드러난다");
-  // 캡차/2FA를 감지했는데 통과시키면 가드가 무의미해진다.
+  // 화면 분류는 `naver-page-state.ts` 하나가 한다(2026-09-05). 로그인·세션 검증·이웃이
+  // 같은 판정을 쓰지 않으면 한쪽만 보호조치를 알아보고 다른 쪽이 계속 두드린다.
+  assert.match(autoLogin, /classifyNaverPage/, "캡차·보호조치 판정이 없다 — 봇이 못 푸는 화면을 성공으로 오판한다");
+  // 감지했는데 통과시키면 가드가 무의미해진다. `ok`가 아닌 모든 상태가 실패로 나가야 한다.
   assert.match(
     autoLogin,
-    /if \(info\.hasCaptcha\) \{\s*\n\s*return \{ ok: false/,
-    "캡차 감지 후 실패로 반환하지 않는다"
+    /if \(state !== "ok"\) \{/,
+    "로그인 후 화면 상태가 ok가 아닐 때 실패로 갈라지지 않는다"
   );
+  assert.match(
+    autoLogin,
+    /case "captcha":\s*\n\s*case "two-factor":\s*\n\s*return \{ ok: false/,
+    "캡차·2단계 인증을 실패로 반환하지 않는다"
+  );
+
+  // 보호조치 홀드(2026-09-05). 이 홀드가 하는 일은 **이미 걸린 계정에 로그인을 더
+  // 밀어넣지 않는 것**이고, 그래서 백오프 대기와 반대로 자동·수동을 모두 막는다.
+  // 자격증명 재저장으로 풀리면 예전 상태로 돌아간다(그 안내가 사고를 키웠다).
+  assert.match(autoLogin, /readProtectionHold\(\)/, "보호조치 홀드를 읽지 않는다");
+  assert.match(
+    autoLogin,
+    /const hold = readProtectionHold\(\);\s*\n\s*if \(hold\) \{/,
+    "보호조치 홀드가 로그인 시도를 막지 않는다"
+  );
+  assert.doesNotMatch(
+    autoLogin,
+    /trigger === "manual"[\s\S]{0,200}?clearProtectionHold/,
+    "수동 트리거가 보호조치 홀드를 건너뛴다 — 걸린 계정에 로그인을 더 밀어넣는다"
+  );
+  const credentialsRoute = await fs.readFile(path.join(root, "src/app/api/naver-credentials/route.ts"), "utf8");
+  assert.doesNotMatch(
+    credentialsRoute,
+    /clearProtectionHold/,
+    "자격증명 저장이 보호조치 홀드를 푼다 — 해제 경로는 사람의 확인뿐이어야 한다"
+  );
+  // 홀드 해제는 로그인하지 않는다. 해제 직후 자동 입력으로 로그인하면 보호조치가 다시 걸린다.
+  const pageState = await fs.readFile(path.join(root, "src/lib/naver-page-state.ts"), "utf8");
+  for (const phrase of ["보호조치", "비정상적", "본인\\s*확인"]) {
+    assert.ok(pageState.includes(phrase), `보호조치 문구 패턴이 빠졌다: ${phrase}`);
+  }
 
   // 가드 ③의 두 조각이 섞이지 않는지. **잠금은 어느 경로에서도 통과시키지 않고**, 대기 간격은
   // 사람이 누른 시도(trigger: "manual")만 건너뛴다. 두 분기가 하나로 합쳐지면 한쪽이 조용히
@@ -7147,3 +7228,130 @@ main().catch((err) => {
   console.error(err instanceof Error ? err.stack ?? err.message : String(err));
   process.exitCode = 1;
 });
+
+/**
+ * 사람을 붙잡는 화면 판정. 이 분류가 틀리면 **조용히** 틀린다 — 보호조치 화면을
+ * "아이디/비밀번호 불일치"로 읽었을 때 안내가 "자격증명을 다시 저장하세요"였고, 그러면
+ * 잠금이 풀려 이미 걸린 계정에 로그인을 또 밀어넣었다(2026-08~09 사고의 핵심 경로).
+ *
+ * 순서도 계약이다: 보호조치를 **먼저** 본다. 보호조치 화면에는 "본인 확인"·"인증" 같은
+ * 캡차·2단계 인증 문구가 함께 있어서, 순서를 뒤집으면 보호조치가 캡차로 분류되고
+ * "npm run naver:login으로 직접 풀어라"라는 (이 상황에서는 위험한) 안내가 나간다.
+ */
+function testNaverPageStateClassification() {
+  const cases: Array<[string, string, ReturnType<typeof classifyNaverPage>]> = [
+    [
+      "보호조치 안내 문구",
+      "회원님의 아이디를 보호하기 위해 이용이 일시적으로 제한되었습니다. 비밀번호를 변경해 주세요.",
+      "protection",
+    ],
+    ["비정상 로그인 문구", "비정상적인 로그인 시도가 감지되었습니다.", "protection"],
+    ["어뷰징 경고", "스팸 활동이 확인되어 사용이 정지되었습니다.", "protection"],
+    ["캡차", "보안을 위해 아래 자동입력 방지 문자를 입력해 주세요.", "captcha"],
+    ["2단계 인증", "2단계 인증 코드를 입력하세요.", "two-factor"],
+    ["로그인 오류", "아이디 또는 비밀번호를 잘못 입력했습니다.", "login-error"],
+    ["정상", "블로그 관리 홈입니다.", "ok"],
+  ];
+  for (const [why, bodyText, expected] of cases) {
+    assert.equal(
+      classifyNaverPage({ url: "https://blog.naver.com/MyBlog.naver", bodyText }),
+      expected,
+      `${why} 판정이 틀렸다`
+    );
+  }
+  // URL만으로도 보호조치를 알아본다(본문이 스크립트로 늦게 채워지는 화면이 있다).
+  assert.equal(
+    classifyNaverPage({ url: "https://nid.naver.com/user2/help/idSafetyRelease", bodyText: "" }),
+    "protection"
+  );
+  // 보호조치 화면에 캡차 문구가 섞여 있어도 보호조치가 이긴다.
+  assert.equal(
+    classifyNaverPage({
+      url: "https://nid.naver.com/nidlogin.login",
+      bodyText: "회원님의 계정을 보호하기 위해 본인 확인이 필요합니다. 자동입력 방지 문자를 입력하세요.",
+      hasCaptchaElement: true,
+    }),
+    "protection"
+  );
+  // 상태마다 안내가 달라야 한다 — 같은 문구면 조치도 같아진다.
+  const advices = new Set(
+    (["protection", "captcha", "two-factor", "login-error", "login-required"] as const).map((state) =>
+      naverPageStateAdvice(state)
+    )
+  );
+  assert.equal(advices.size, 5, "화면 상태별 안내가 겹친다 — 사용자가 할 일이 구분되지 않는다");
+}
+
+/**
+ * 계정 사건 기록. 이 표가 없던 동안 보호조치의 원인 추적은 "그 시각 발행 로그를 눈으로
+ * 훑는 것"이 유일한 방법이었고, 로그인·세션은 아예 남지 않았다.
+ *
+ * 두 가지를 고정한다: ①자격증명이 사건 본문·URL로 새지 않는다 ②그날 활동량을 **기록
+ * 시점에** 함께 저장한다(사후 재집계면 어제 사건 옆에 오늘 숫자가 붙는다).
+ */
+function testAccountEventLog() {
+  assert.equal(maskAccountSecrets("계정 sample_id 로그인", "sample_id"), "계정 sa*** 로그인");
+  assert.equal(
+    maskAccountSecrets("https://nid.naver.com/nidlogin?pw=secret&next=1"),
+    "https://nid.naver.com/nidlogin?pw=***&next=1"
+  );
+  // 두 글자 이하 아이디는 마스킹해도 남는 게 없어 원문을 그대로 둔다(자격증명 최소 길이는
+  // 네이버가 강제한다). 여기서 던지면 로그 자체가 안 남는다.
+  assert.equal(maskAccountSecrets("ab 로그인", "ab"), "ab 로그인");
+
+  recordAccountEvent({
+    kind: "protection",
+    action: "테스트 보호조치 감지",
+    outcome: "detected",
+    pageState: "protection",
+    message: "테스트 안내",
+    detail: { probe: "test" },
+  });
+  const rows = listAccountEvents({ kind: "protection", limit: 5 });
+  assert.ok(rows.length >= 1, "보호조치 사건이 기록되지 않았다");
+  const row = rows[0];
+  assert.equal(row.action, "테스트 보호조치 감지");
+  assert.equal(row.page_state, "protection");
+  const detail = JSON.parse(row.detail ?? "{}") as { probe?: string; activity?: Record<string, number> };
+  assert.equal(detail.probe, "test");
+  assert.ok(detail.activity, "그날 활동량이 사건에 함께 저장되지 않았다");
+  for (const key of ["requests", "likes", "comments", "publishes", "logins"]) {
+    assert.equal(typeof detail.activity?.[key], "number", `활동량에 ${key}가 없다`);
+  }
+}
+
+/**
+ * 예약 등록의 개수 상한과 간격. 실측으로 35편이 30분 안에 등록된 날이 두 번 있었고
+ * (8/22·8/31), 그 폭발이 보호조치 신호와 겹쳤다. 상한이 사라지면 같은 일이 조용히
+ * 되돌아온다 — 등록은 성공하고 로그도 조용하다.
+ */
+async function testPublishRegistrationPacing() {
+  const worker = await fs.readFile(path.join(process.cwd(), "src/lib/naver-worker.ts"), "utf8");
+  assert.match(worker, /publish_register_per_run/, "한 실행 등록 상한을 설정에서 읽지 않는다");
+  assert.match(worker, /LIMIT \?/, "pending 예약을 전부 뽑는다 — 한 실행 상한이 없다");
+  assert.match(worker, /publishRegisterPace\(\)/, "등록 사이 간격을 설정에서 읽지 않는다");
+  assert.match(worker, /nextPaceMs\(pace\)/, "등록 사이에 기다리지 않는다");
+  // 숫자를 코드에 박으면 사용자가 지정할 수 없다(레지스트리 계약).
+  for (const key of [
+    "publish_register_per_run",
+    "publish_register_pace_min_sec",
+    "publish_register_pace_extra_sec",
+  ]) {
+    assert.equal(typeof intSetting(key), "number", `${key}가 레지스트리에 없다`);
+  }
+}
+
+/**
+ * 서로이웃 신청 뒤 수락 동기화. 루틴을 걷어낸 뒤 이 호출이 **어느 경로에도 없어서**
+ * 신청 이력이 전부 `requested`로 남았고, 수락률이 0으로 보이는 동안 신청 수를 하루
+ * 100건(네이버 상한)까지 올렸다. 수락률은 신청을 늘려도 되는지 판단하는 유일한 근거다.
+ */
+async function testNeighborAcceptSyncWired() {
+  const job = await fs.readFile(path.join(process.cwd(), "src/lib/neighbor-job.ts"), "utf8");
+  assert.match(job, /syncAcceptedNeighbors/, "신청 실행이 수락 동기화를 부르지 않는다");
+  assert.match(
+    job,
+    /kind === "neighbor-request"[\s\S]{0,400}?syncAcceptedNeighbors\(\)/,
+    "수락 동기화가 신청 실행 뒤에 붙어 있지 않다"
+  );
+}

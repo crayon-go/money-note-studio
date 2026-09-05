@@ -47,6 +47,21 @@ export function commentPace(): Pace {
 }
 
 /**
+ * 예약 등록 사이 간격(2026-09-05 추가).
+ *
+ * 왜 발행에도 간격이 필요한가: 예전에는 `pending` 예약을 전부 뽑아 **간격 없이** 연속으로
+ * 올렸다. 실측으로 35편이 30분 안에 등록된 날이 두 번 있었다(8/22·8/31) — 사람이 글을
+ * 쓰는 속도가 아니고, 로그인 이상 신호와 겹치면 보호조치의 재료가 된다. 한 실행의 개수
+ * 상한(`publish_register_per_run`)과 이 간격이 함께 그 폭발을 없앤다.
+ */
+export function publishRegisterPace(): Pace {
+  return {
+    minSec: intSetting("publish_register_pace_min_sec"),
+    extraSec: intSetting("publish_register_pace_extra_sec"),
+  };
+}
+
+/**
  * 다음 동작까지 기다릴 ms(`page.waitForTimeout()`에 그대로 넘긴다). `extraMs`는 실패 직후
  * 백오프처럼 상황에 따라 더하는 시간이라 호출부의 단위(ms)를 유지한다.
  *

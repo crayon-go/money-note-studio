@@ -1,7 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { KeyRound, ShieldCheck } from "lucide-react";
+import Link from "next/link";
+import { KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -60,6 +61,39 @@ export function NaverCredentialCard() {
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {/* 보호조치 배너 — 카드 맨 위. 이 상태에서는 아래 "자격증명 업데이트"·"지금 재로그인"이
+            둘 다 하지 말아야 하는 행동이라, 사용자가 폼을 만지기 전에 읽어야 한다. */}
+        {ctl.protectionText && (
+          <div
+            role="alert"
+            className="space-y-2 rounded-md border border-fail/40 bg-fail/15 p-3 text-xs leading-snug text-fail-fg"
+          >
+            <p className="flex items-start gap-2 font-semibold">
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+              {ctl.protectionText}
+            </p>
+            <p className="font-normal">
+              자격증명을 다시 저장해도 이 잠금은 풀리지 않습니다. 브라우저에서 네이버에 직접
+              로그인해 본인 확인을 마친 뒤 아래 버튼을 누르세요. 이 상태에서 자동 로그인을 더
+              시도하는 것이 보호조치가 다시 걸리는 가장 빠른 길입니다.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="md"
+                onClick={() => void ctl.releaseProtection()}
+                disabled={ctl.releasing}
+                title="네이버에서 본인 확인을 끝낸 뒤에만 누르세요. 이 버튼은 로그인하지 않습니다."
+              >
+                {ctl.releasing ? "해제 중…" : "네이버에서 해제했습니다"}
+              </Button>
+              <Link href="/account" className="text-[11px] underline transition-colors duration-150 hover:text-ink">
+                계정 보호 기록에서 당시 작업 보기
+              </Link>
+            </div>
+          </div>
+        )}
+
         {/* 현재 저장 상태 */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-line p-3 text-xs">
           {ctl.saved ? (

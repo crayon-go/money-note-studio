@@ -1,4 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { recordAccountEvent } from "./account-events";
+
+// ⚠️ `account-events.ts`와 서로를 import한다(그쪽은 `currentNaverOperation()`을 쓴다).
+// 순환이지만 **양쪽 모두 모듈 최상위에서 상대를 부르지 않는다** — 함수 안에서만 부르므로
+// 로드 순서와 무관하다. db.ts ↔ settings-store.ts 사례처럼 최상위에서 부르면 깨진다.
+//
+// 계정 점유를 여기서 기록하는 이유: 보호조치가 걸린 시각에 **무엇이 돌고 있었는지**가
+// 사후 판단의 출발점이고, 잠금을 지나지 않는 네이버 작업은 없다. 잡·라우트마다 기록하면
+// 새 경로가 하나 빠져도 아무 표시가 없다.
 
 export interface NaverOperation {
   id: symbol;
@@ -54,17 +63,44 @@ export function tryAcquireNaverOperation(owner: string, label: string): NaverOpe
   if (activeContext && globalThis.__naverOperation__ === activeContext) {
     return { operation: activeContext, reentrant: true };
   }
-  reclaimStaleOperation(Date.now());
+  const reclaimed = reclaimStaleOperation(Date.now());
+  if (reclaimed) {
+    recordAccountEvent({
+      kind: "guard",
+      action: "멈춘 작업 잠금 회수",
+      outcome: "fail",
+      operation: reclaimed.label,
+      message: `${reclaimed.label}이 ${Math.round((Date.now() - reclaimed.startedAt) / 60_000)}분째 잠금을 쥐고 있어 회수했습니다.`,
+      detail: { owner: reclaimed.owner },
+    });
+  }
   if (globalThis.__naverOperation__) return null;
 
   const operation: NaverOperation = { id: Symbol(owner), owner, label, startedAt: Date.now() };
   globalThis.__naverOperation__ = operation;
+  recordAccountEvent({
+    kind: "operation",
+    action: `${label} 시작`,
+    outcome: "info",
+    operation: label,
+    detail: { owner },
+  });
   return { operation, reentrant: false };
 }
 
 export function releaseNaverOperation(lease: NaverOperationLease): void {
   if (!lease.reentrant && globalThis.__naverOperation__ === lease.operation) {
     globalThis.__naverOperation__ = undefined;
+    recordAccountEvent({
+      kind: "operation",
+      action: `${lease.operation.label} 종료`,
+      outcome: "info",
+      operation: lease.operation.label,
+      detail: {
+        owner: lease.operation.owner,
+        elapsedMinutes: Math.round((Date.now() - lease.operation.startedAt) / 60_000),
+      },
+    });
   }
 }
 

@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-const LATEST_VERSION = 5;
+const LATEST_VERSION = 6;
 
 const VERSION_2_TABLES = new Set(["content_entities", "topic_blueprints"]);
 
@@ -44,6 +44,9 @@ const VERSION_4_TABLES = new Set(["neighbor_auto_run_history"]);
 
 // v5에서 생기는(이름이 바뀐) 테이블.
 const VERSION_5_TABLES = new Set(["auto_run_history"]);
+
+// v6에서 생기는 테이블 — 계정 보호 기록(`account_events`).
+const VERSION_6_TABLES = new Set(["account_events"]);
 
 const VERSION_3_COLUMNS: Record<string, string[]> = {
   drafts: ["generation_choices"],
@@ -109,6 +112,10 @@ const REQUIRED_COLUMNS: Record<string, string[]> = {
     "id", "kind", "trigger_source", "run_date", "scheduled_at", "status", "keyword", "target_count",
     "visited_count", "done_count", "message", "log", "queued_at", "started_at", "finished_at", "duration_sec",
   ],
+  account_events: [
+    "id", "occurred_at", "kind", "action", "outcome", "trigger_source", "operation", "page_state",
+    "url", "message", "detail",
+  ],
 };
 
 const ENSURED_COLUMNS = [
@@ -154,6 +161,8 @@ const REQUIRED_INDEXES: Record<string, { table: string; columns: string[]; uniqu
     columns: ["kind", "queued_at"],
     unique: false,
   },
+  idx_account_events_at: { table: "account_events", columns: ["occurred_at"], unique: false },
+  idx_account_events_kind: { table: "account_events", columns: ["kind", "occurred_at"], unique: false },
 };
 
 const REQUIRED_UNIQUE_KEYS: Record<string, string[][]> = {
@@ -209,6 +218,9 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
     if (recordedVersions.has(5) && [1, 2, 3, 4].some((version) => !recordedVersions.has(version))) {
       throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 5가 있지만 version 1~4 중 빠진 버전이 있습니다.");
     }
+    if (recordedVersions.has(6) && [1, 2, 3, 4, 5].some((version) => !recordedVersions.has(version))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 6이 있지만 version 1~5 중 빠진 버전이 있습니다.");
+    }
 
     if (!hasMigrationTable) {
       d.exec(`
@@ -260,11 +272,56 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
       d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(5, "auto-run-history");
     }
 
+    if (!versions.some((row) => row.version === 6)) {
+      applyVersion6(d);
+      validateSchema(d, 6);
+      validateForeignKeys(d);
+      options.beforeRecordVersion?.(6);
+      d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(6, "account-events");
+    }
+
     validateSchema(d, LATEST_VERSION);
     validateForeignKeys(d);
   });
 
   migrate.immediate();
+}
+
+// 계정 보호 기록(`account_events`) — 로그인·세션·보호조치·계정을 쓴 작업을 한 줄씩 남긴다.
+//
+// 왜 `operation_logs`로 안 하는가: 그 표의 `kind`는 콘텐츠 파이프라인(draft·images·publish·
+// neighbor)이고, 로그인·세션 확인은 **어느 파이프라인에도 속하지 않는다**. 2026-08~09 보호조치
+// 때 남은 기록이 `login-backoff.json`의 실패 횟수 하나뿐이어서 "무엇을 하다가 걸렸는지"를
+// 재구성할 수 없었다. 그래서 이 표는 계정 관점의 시간표다 — 이 시각에 어떤 작업이 계정을 쓰고
+// 있었고(`operation`), 네이버가 어떤 화면을 돌려줬는지(`page_state`)를 함께 적는다.
+//
+// `detail`에는 그 순간의 활동량(오늘 신청·하트·댓글·발행 수)을 넣는다. 보호조치는 단일 사건이
+// 아니라 누적 신호로 걸리므로, 사후 판단에는 시각보다 그 직전 활동량이 중요하다.
+//
+// 시각은 `datetime('now','localtime')`으로 넣는다(다른 표와 같은 규칙 — CURRENT_TIMESTAMP는
+// UTC라서 화면에 9시간 전으로 찍힌다). 그래서 DEFAULT를 두지 않고 INSERT에서 명시한다.
+//
+// 외래키를 두지 않는다: 이 표는 초안·예약과 무관하고, 계정 사건은 관련 행이 지워진 뒤에도
+// 남아야 하는 기록이다.
+function applyVersion6(d: Database.Database): void {
+  d.exec(`
+    CREATE TABLE account_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      occurred_at TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('login', 'session', 'protection', 'operation', 'guard')),
+      action TEXT NOT NULL CHECK (trim(action) <> ''),
+      outcome TEXT NOT NULL CHECK (outcome IN ('ok', 'fail', 'blocked', 'detected', 'info')),
+      trigger_source TEXT CHECK (trigger_source IS NULL OR trigger_source IN ('auto', 'manual')),
+      operation TEXT,
+      page_state TEXT,
+      url TEXT,
+      message TEXT,
+      detail TEXT CHECK (detail IS NULL OR (json_valid(detail) AND json_type(detail) = 'object'))
+    );
+
+    CREATE INDEX idx_account_events_at ON account_events(occurred_at);
+    CREATE INDEX idx_account_events_kind ON account_events(kind, occurred_at);
+  `);
 }
 
 // 자동실행 이력 표를 이웃 전용에서 **전체 자동화 공용**으로 바꾼다.
@@ -667,6 +724,7 @@ function validateSchema(d: Database.Database, version: number): void {
     // 이름이 바뀐 표 — v4에서만 옛 이름, v5부터 새 이름.
     if (version >= 5 && VERSION_4_TABLES.has(table)) continue;
     if (version < 5 && VERSION_5_TABLES.has(table)) continue;
+    if (version < 6 && VERSION_6_TABLES.has(table)) continue;
     if (!tableExists(d, table)) throw new Error(`마이그레이션 검증 실패: 필수 테이블 ${table}이(가) 없습니다.`);
     const actual = new Set((d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((row) => row.name));
     const missing = required.filter((column) => !actual.has(column));
@@ -734,6 +792,7 @@ function validateIndexes(d: Database.Database, version: number): void {
     if (version < 4 && VERSION_4_TABLES.has(expected.table)) continue;
     if (version >= 5 && VERSION_4_TABLES.has(expected.table)) continue;
     if (version < 5 && VERSION_5_TABLES.has(expected.table)) continue;
+    if (version < 6 && VERSION_6_TABLES.has(expected.table)) continue;
     const row = d.prepare("SELECT tbl_name FROM sqlite_schema WHERE type = 'index' AND name = ?").get(name) as
       | { tbl_name: string }
       | undefined;
@@ -760,6 +819,7 @@ function validateUniqueKeys(d: Database.Database, version: number): void {
     // 이름이 바뀐 표 — v4에서만 옛 이름, v5부터 새 이름.
     if (version >= 5 && VERSION_4_TABLES.has(table)) continue;
     if (version < 5 && VERSION_5_TABLES.has(table)) continue;
+    if (version < 6 && VERSION_6_TABLES.has(table)) continue;
     const available: string[][] = [];
     const primary = (d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string; pk: number }[])
       .filter((column) => column.pk > 0)
@@ -787,6 +847,7 @@ function validateForeignKeyDefinitions(d: Database.Database, version: number): v
     // 이름이 바뀐 표 — v4에서만 옛 이름, v5부터 새 이름.
     if (version >= 5 && VERSION_4_TABLES.has(table)) continue;
     if (version < 5 && VERSION_5_TABLES.has(table)) continue;
+    if (version < 6 && VERSION_6_TABLES.has(table)) continue;
     const foreignKeys = d.prepare(`PRAGMA foreign_key_list("${table}")`).all() as {
       table: string;
       from: string;

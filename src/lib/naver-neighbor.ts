@@ -15,6 +15,8 @@ import { isSafeCommentText } from "./neighbor-template-quality";
 import { breakerMessage, failureBreakerThreshold } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
+import { recordAccountEvent } from "./account-events";
+import { classifyNaverPage, naverPageStateAdvice } from "./naver-page-state";
 
 const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 
@@ -288,6 +290,15 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
             type: "step",
             message: `한도 안내 문구 감지(네이버 원문: "${err.matchedText}") — 오늘 신청 ${doneToday}/${NAVER_HARD_DAILY_LIMIT}.`,
           });
+          // 계정 기록에도 남긴다. 한도 안내는 네이버가 속도를 문제 삼은 첫 신호이고,
+          // 이력 표(neighbor_request_history)에는 "실패 1건"으로만 남아 사후에 안 보인다.
+          recordAccountEvent({
+            kind: "guard",
+            action: "서로이웃 신청 한도 안내 감지",
+            outcome: doneToday >= NAVER_HARD_DAILY_LIMIT ? "blocked" : "detected",
+            message: `네이버 원문: "${err.matchedText}" — 오늘 신청 ${doneToday}/${NAVER_HARD_DAILY_LIMIT}`,
+            detail: { keyword: input.keyword, doneToday, hardLimit: NAVER_HARD_DAILY_LIMIT },
+          });
           if (doneToday >= NAVER_HARD_DAILY_LIMIT) {
             fatal = err; // 카운터도 한도 → 진짜 한도. 중단.
           } else {
@@ -436,6 +447,22 @@ export function resolveGroupOverflow(
 // - 진행중:     "서로이웃 신청 진행중입니다. 서로이웃 신청을 취소하시겠습니까?"
 // 둘 다 페이지 본문(레이어)으로 뜨지만, 환경에 따라 alert/confirm 다이얼로그로 뜰 수도 있어 양쪽 모두 본다.
 function classifyBuddyAddText(text: string): { status: NeighborResultStatus; message: string } | null {
+  // 보호조치·이용제한 안내가 뜬 경우. **후보를 바꿔도 소용없으니 즉시 중단한다** —
+  // 이 상태에서 신청을 더 보내는 것이 계정을 더 위험하게 만드는 행동이다. 여기서 잡는 것은
+  // "이웃 신청을 하던 중에 걸렸다"를 계정 기록에 남기는 유일한 경로이기도 하다.
+  // 로그인 홀드는 세우지 않는다 — 로그인 화면에서 확인한 것이 아니고, 자동 로그인을 잠그는
+  // 판단은 로그인 경로(`naver-auto-login.ts`)가 실제 화면을 보고 한다.
+  const pageState = classifyNaverPage({ url: "", bodyText: text });
+  if (pageState === "protection") {
+    recordAccountEvent({
+      kind: "protection",
+      action: "서로이웃 신청 중 이용제한 안내",
+      outcome: "detected",
+      pageState,
+      message: text.slice(0, 300),
+    });
+    throw new NeighborFatalError(`네이버가 이용 제한 안내를 표시했습니다. ${naverPageStateAdvice(pageState)}`);
+  }
   if (text.includes("신청 진행중입니다")) {
     return { status: "already-pending", message: "서로이웃 신청 진행중" };
   }

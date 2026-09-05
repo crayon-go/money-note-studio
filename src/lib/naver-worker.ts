@@ -20,6 +20,8 @@ import { logOperation } from "./operation-log";
 import { ensureNaverSession } from "./ensure-naver-session";
 import { parseNaverTags } from "./tags";
 import { dataPath } from "./data-path";
+import { intSetting } from "./settings";
+import { nextPaceMs, publishRegisterPace } from "./automation-pace";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -60,6 +62,8 @@ export interface WorkerSummary {
   total: number;
   success: number;
   failed: number;
+  /** 한 실행 상한에 걸려 다음 실행으로 넘긴 예약 수. 0이면 남은 게 없다. */
+  deferred: number;
 }
 
 export interface WorkerHooks {
@@ -80,6 +84,18 @@ export async function runScheduledRegistrations(
 ): Promise<WorkerSummary> {
   const conn = db();
 
+  // 한 실행에서 올릴 개수 상한과 항목 사이 간격(2026-09-05).
+  //
+  // 이전에는 `pending` 전부를 한 번에 등록했다. 초안이 쌓여 있으면 한 실행이 수십 건이 되고,
+  // 실측으로 35편이 30분 안에 등록된 날이 두 번 있었다(8/22·8/31). 넘긴 예약은 사라지지
+  // 않는다 — `pending`으로 남아 다음 발행 실행이 같은 순서로 이어받는다.
+  const perRun = intSetting("publish_register_per_run");
+  const pace = publishRegisterPace();
+
+  const pendingTotal = (conn
+    .prepare(`SELECT COUNT(*) as n FROM publish_schedules WHERE status = 'pending'`)
+    .get() as { n: number }).n;
+
   const items = conn
     .prepare(
       `SELECT ps.id as schedule_id, ps.draft_id, ps.scheduled_at,
@@ -91,9 +107,10 @@ export async function runScheduledRegistrations(
        JOIN topics t ON t.id = d.topic_id
        LEFT JOIN draft_body_images dbi ON dbi.draft_id = d.id
        WHERE ps.status = 'pending'
-       ORDER BY ps.scheduled_at ASC, ps.id ASC`
+       ORDER BY ps.scheduled_at ASC, ps.id ASC
+       LIMIT ?`
     )
-    .all() as PendingItem[];
+    .all(perRun) as PendingItem[];
 
   const updateOk = conn.prepare(
     `UPDATE publish_schedules
@@ -118,7 +135,16 @@ export async function runScheduledRegistrations(
     total: items.length,
     success: 0,
     failed: 0,
+    deferred: Math.max(0, pendingTotal - items.length),
   };
+  if (summary.deferred > 0) {
+    logOperation({
+      kind: "publish",
+      status: "progress",
+      message: `대기 중인 예약 ${pendingTotal}건 중 ${items.length}건만 이번에 등록합니다(나머지 ${summary.deferred}건은 다음 실행).`,
+      detail: { perRun },
+    });
+  }
 
   // 발행할 게 있으면 블로그 ID를 먼저 확정한다. 항목 루프 안에서 던지면
   // claim된 예약이 'processing'으로 남아 다음 run에서도 집히지 않는다.
@@ -138,9 +164,24 @@ export async function runScheduledRegistrations(
     await backfillPostUrls().catch(() => {});
   }
 
+  let itemIndex = 0;
   for (const it of items) {
     // 취소 요청을 받았으면 다음 항목을 시작하지 않는다(진행 중 1건은 이미 끝난 상태).
     if (options.signal?.aborted) break;
+    // 두 번째 항목부터는 앞 건과 간격을 둔다. 취소 중에는 기다리지 않는다.
+    if (itemIndex > 0) {
+      const waitMs = nextPaceMs(pace);
+      if (waitMs > 0) {
+        hooks.onItemStep?.({
+          schedule_id: it.schedule_id,
+          draft_id: it.draft_id,
+          step: `다음 등록까지 ${Math.round(waitMs / 1000)}초 대기`,
+        });
+        await sleep(waitMs, options.signal);
+        if (options.signal?.aborted) break;
+      }
+    }
+    itemIndex++;
     const claimed = claim.run(it.schedule_id);
     if (claimed.changes === 0) continue;
     logOperation({
@@ -272,6 +313,21 @@ export async function runScheduledRegistrations(
   }
 
   return summary;
+
+  // 간격 대기. 취소 신호가 오면 즉시 깨어난다 — 몇 분짜리 대기를 붙이면서 취소가 그만큼
+  // 늦게 먹히면 사용자는 "중지 버튼이 안 듣는다"로 읽는다.
+  function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal?.aborted) return resolve();
+      const timer = setTimeout(finish, ms);
+      function finish() {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        resolve();
+      }
+      signal?.addEventListener("abort", finish, { once: true });
+    });
+  }
 
   // 실패 후 배치를 계속할지 판단. 세션성 오류면 재로그인을 시도해 복구되면 계속,
   // 복구 불가면 중단. 원인 불명이라도 3연속 실패면 중단(서킷브레이커) — 같은 원인으로

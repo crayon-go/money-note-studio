@@ -27,6 +27,14 @@ export interface CredentialStatus {
 //           **서버가 내려보낸 값을 쓴다** — 화면에 3을 박으면 엔진 값을 바꿨을 때 안내만 낡는다.
 //   running: 다른 로그인 작업이 진행 중(동시 1개 가드).
 //   blockedBy: 로그인이 아닌 다른 네이버 작업이 락을 점유 중일 때 그 정체(없으면 null).
+/** 보호조치 홀드(GET /api/naver-login). 있으면 자동·수동 로그인이 모두 잠긴다. */
+export interface ProtectionHoldStatus {
+  detectedAt: number;
+  state: string;
+  message: string;
+  operation: string | null;
+}
+
 export interface LoginStatus {
   hasCredentials: boolean;
   locked: boolean;
@@ -35,12 +43,16 @@ export interface LoginStatus {
   maxFailures: number;
   running: boolean;
   blockedBy: { label: string; owner: string; elapsedMs: number } | null;
+  //   protection: 계정 보호조치로 잠긴 상태. `locked`가 켜지는 두 번째 이유이고, 조치가
+  //           연속 실패와 **정반대**다 — 자격증명을 다시 저장해도 풀리지 않고, 사람이
+  //           네이버에서 본인 확인을 끝낸 뒤 "해제 확인"을 눌러야 한다.
+  protection: ProtectionHoldStatus | null;
 }
 
 /** POST /api/naver-login 응답 — 자동 로그인 엔진(runAutoLogin)의 AutoLoginResult 그대로. */
 export interface LoginResult {
   ok: boolean;
-  code: "ok" | "no-credentials" | "captcha" | "bad-credentials" | "backoff" | "error";
+  code: "ok" | "no-credentials" | "captcha" | "bad-credentials" | "backoff" | "protected" | "error";
   message: string;
 }
 
@@ -56,6 +68,13 @@ export interface NaverCredentialControl {
   tone: CredentialTone;
   /** 연속 실패 잠금 안내(없으면 null). 이 값이 있을 때만 재로그인이 막힌다. */
   lockedText: string | null;
+  /** 보호조치 잠금 안내(없으면 null). 자격증명 재저장으로는 풀리지 않는다. */
+  protectionText: string | null;
+  /** 보호조치 홀드 원본(배너에서 감지 시각·작업을 보여줄 때 쓴다). */
+  protection: ProtectionHoldStatus | null;
+  releasing: boolean;
+  /** 사람이 네이버에서 보호조치를 해제했다고 알린다. 로그인은 하지 않는다. */
+  releaseProtection: () => Promise<void>;
   /** 자동 재시도 대기 안내(없으면 null). **막는 문구가 아니다** — 지금 눌러도 된다. */
   waitText: string | null;
   /** 다른 네이버 작업이 락을 쥐고 있을 때의 안내(없으면 null). */
@@ -103,6 +122,7 @@ export function useNaverCredentials(): NaverCredentialControl {
   const [pwInput, setPwInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [relogging, setRelogging] = useState(false);
+  const [releasing, setReleasing] = useState(false);
   const [notice, setNotice] = useState<{ tone: CredentialTone; text: string } | null>(null);
 
   // 아이디 칸은 저장된 값으로 미리 채운다 — 어느 계정이 설정돼 있는지 화면에서 확인해야
@@ -206,9 +226,33 @@ export function useNaverCredentials(): NaverCredentialControl {
     }
   }, [refresh, relogging]);
 
+  const releaseProtection = useCallback(async () => {
+    if (releasing) return;
+    setReleasing(true);
+    setNotice(null);
+    try {
+      const res = await fetch("/api/naver-login", { method: "DELETE" });
+      const data = (await res.json()) as { ok: boolean; message: string };
+      setNotice({ tone: data.ok ? "ok" : "warn", text: data.message });
+      await refresh();
+    } catch (err) {
+      setNotice({ tone: "warn", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setReleasing(false);
+    }
+  }, [refresh, releasing]);
+
   const saved = cred?.saved ?? false;
+  const protection = login?.protection ?? null;
   const locked = login?.locked ?? false;
-  const lockedText = locked
+  // 보호조치가 있으면 연속 실패 문구를 **띄우지 않는다.** 둘이 함께 뜨면 "자격증명을 다시
+  // 저장하면 풀립니다"가 같이 읽혀, 이미 걸린 계정에 로그인을 더 밀어넣는 쪽으로 유도한다.
+  const protectionText = protection
+    ? `계정 보호조치로 자동 로그인을 잠갔습니다(${new Date(protection.detectedAt).toLocaleString("ko-KR")} 감지${protection.operation ? `, 당시 작업: ${protection.operation}` : ""}). ${protection.message}`
+    : null;
+  const lockedText = protection
+    ? null
+    : locked
     ? `자동 로그인 연속 실패 ${login?.failures ?? 0}회로 잠겼습니다 — 자격증명을 다시 저장하면 풀립니다.`
     : null;
   const waitText = locked
@@ -226,7 +270,7 @@ export function useNaverCredentials(): NaverCredentialControl {
 
   const tone: CredentialTone = !saved
     ? "idle"
-    : lockedText || waitText || login?.running || blockedBy
+    : protectionText || lockedText || waitText || login?.running || blockedBy
       ? "warn"
       : "ok";
 
@@ -241,7 +285,7 @@ export function useNaverCredentials(): NaverCredentialControl {
     ? "자격증명을 먼저 저장하세요."
     : login?.running
       ? "다른 로그인 작업이 진행 중입니다."
-      : blockedText ?? lockedText;
+      : protectionText ?? blockedText ?? lockedText;
 
   return {
     cred,
@@ -249,6 +293,10 @@ export function useNaverCredentials(): NaverCredentialControl {
     saved,
     tone,
     lockedText,
+    protectionText,
+    protection,
+    releasing,
+    releaseProtection,
     waitText,
     blockedText,
     idInput,
