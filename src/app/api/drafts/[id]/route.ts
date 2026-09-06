@@ -4,6 +4,7 @@ import { buildTitleCandidates } from "@/lib/content-quality";
 import { buildNarrativeMetadata, getNarrativeProfile, type NarrativeMetadata } from "@/lib/narrative-archetypes";
 import type { TopicBlueprintShadow } from "@/lib/topic-universe";
 import { loadTopicBlueprint } from "@/lib/topic-universe-store";
+import { SQL_NOW } from "@/lib/kst";
 
 function metadataForBlueprint(blueprint: TopicBlueprintShadow | null): NarrativeMetadata | null {
   if (!blueprint) return null;
@@ -87,7 +88,7 @@ export async function PATCH(
     fields.push("title_candidates = ?");
     values.push(titlePayload.title_candidates);
   }
-  fields.push("updated_at = datetime('now')");
+  fields.push(`updated_at = ${SQL_NOW}`);
   values.push(Number(id));
   conn.transaction(() => {
     conn.prepare(`UPDATE drafts SET ${fields.join(", ")} WHERE id = ?`).run(...values);

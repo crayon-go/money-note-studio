@@ -24,6 +24,7 @@ import { intSetting } from "./settings";
 import { nextPaceMs, publishRegisterPace } from "./automation-pace";
 import fs from "node:fs";
 import path from "node:path";
+import { parseKstStamp, SQL_NOW } from "./kst";
 
 interface PendingItem {
   schedule_id: number;
@@ -114,7 +115,7 @@ export async function runScheduledRegistrations(
 
   const updateOk = conn.prepare(
     `UPDATE publish_schedules
-     SET status='submitted', naver_post_url=?, error_message=NULL, submitted_at=datetime('now')
+     SET status='submitted', naver_post_url=?, error_message=NULL, submitted_at=${SQL_NOW}
      WHERE id=?`
   );
   const updateFail = conn.prepare(
@@ -235,7 +236,7 @@ export async function runScheduledRegistrations(
         relatedUrls,
         visibility: "전체공개",
         mode: "reserve",
-        scheduledAt: new Date(it.scheduled_at),
+        scheduledAt: parseKstStamp(it.scheduled_at),
         headed: options.headed ?? false,
         onStep: (step) => hooks.onItemStep?.({
           schedule_id: it.schedule_id,

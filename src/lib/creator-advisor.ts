@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { blogId, requireBlogId } from "./blog-id";
 import { NAVER_SESSION_PATH } from "./naver-session";
 import { db } from "./db";
+import { kstDateKey, kstStamp, parseKstStamp } from "./kst";
 import { CREATOR_ADVISOR_CATEGORY } from "./creator-advisor-category";
 
 export interface CreatorAdvisorSnapshot {
@@ -148,6 +149,9 @@ export async function fetchCreatorAdvisorSnapshot(): Promise<CreatorAdvisorSnaps
   }
 }
 
+// `fetchedAt`은 응답에서는 ISO(Z)이고 **DB 컬럼에서는 KST 문자열**이다(`kst.ts`의 두 줄 규칙).
+// 경계가 이 함수들이라 여기서 한 번만 바꾼다 — 다른 시각 컬럼과 같은 형태여야
+// `measured_date`와 나란히 놓고 읽을 수 있다.
 export function saveCreatorAdvisorSnapshot(snapshot: CreatorAdvisorSnapshot): number | null {
   if (!snapshot.ok) return null;
   const result = db()
@@ -158,7 +162,7 @@ export function saveCreatorAdvisorSnapshot(snapshot: CreatorAdvisorSnapshot): nu
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      snapshot.fetchedAt,
+      kstStamp(parseKstStamp(snapshot.fetchedAt)),
       snapshot.finalUrl ?? null,
       snapshot.todayViews,
       snapshot.todaySearchInflow,
@@ -210,7 +214,7 @@ export function getLatestCreatorAdvisorSnapshot(): StoredCreatorAdvisorSnapshot 
   return {
     id: row.id,
     ok: true,
-    fetchedAt: row.fetchedAt,
+    fetchedAt: parseKstStamp(row.fetchedAt).toISOString(),
     finalUrl: row.finalUrl ?? undefined,
     todayViews: row.todayViews,
     todaySearchInflow: row.todaySearchInflow,
@@ -221,19 +225,12 @@ export function getLatestCreatorAdvisorSnapshot(): StoredCreatorAdvisorSnapshot 
   };
 }
 
-function formatDate(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}
-
 function dateRange(days: number): { startDate: string; endDate: string } {
   const end = new Date();
   end.setDate(end.getDate() - 1);
   const start = new Date(end);
   start.setDate(end.getDate() - Math.max(1, days) + 1);
-  return { startDate: formatDate(start), endDate: formatDate(end) };
+  return { startDate: kstDateKey(start), endDate: kstDateKey(end) };
 }
 
 // 어드바이저 내부 API 호출.
@@ -439,8 +436,9 @@ export function saveCreatorAdvisorArticleMetrics(rows: CreatorAdvisorArticleMetr
        like_count = excluded.like_count,
        fetched_at = excluded.fetched_at`
   );
+  const stamp = kstStamp(parseKstStamp(fetchedAt));
   const tx = db().transaction((items: CreatorAdvisorArticleMetric[]) => {
-    for (const row of items) stmt.run(row.draftId, row.postUrl, row.measuredDate, row.views, row.averageDuration, row.likeCount, fetchedAt);
+    for (const row of items) stmt.run(row.draftId, row.postUrl, row.measuredDate, row.views, row.averageDuration, row.likeCount, stamp);
   });
   tx(rows);
 }
@@ -535,24 +533,25 @@ export function saveCreatorAdvisorDetailSnapshot(snapshot: CreatorAdvisorDetailS
       conn.prepare("DELETE FROM creator_advisor_trend_keywords WHERE measured_date = ? AND category = ?").run(date, category);
     }
 
+    const stamp = kstStamp(parseKstStamp(snapshot.fetchedAt));
     const daily = conn.prepare(
       `INSERT INTO creator_advisor_daily_metrics (measured_date, views, visits, visitors, avg_duration, fetched_at)
        VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(measured_date) DO UPDATE SET views = excluded.views, visits = excluded.visits, visitors = excluded.visitors, avg_duration = excluded.avg_duration, fetched_at = excluded.fetched_at`
     );
-    for (const row of snapshot.dailyMetrics) daily.run(row.date, row.views, row.visits, row.visitors, row.avgDuration, snapshot.fetchedAt);
+    for (const row of snapshot.dailyMetrics) daily.run(row.date, row.views, row.visits, row.visitors, row.avgDuration, stamp);
     const ref = conn.prepare(
       `INSERT INTO creator_advisor_referrer_domains (measured_date, referrer_domain, is_search_engine, ratio, fetched_at)
        VALUES (?, ?, ?, ?, ?)
        ON CONFLICT(measured_date, referrer_domain) DO UPDATE SET is_search_engine = excluded.is_search_engine, ratio = excluded.ratio, fetched_at = excluded.fetched_at`
     );
-    for (const row of snapshot.referrers) ref.run(row.measuredDate, row.referrerDomain, row.isSearchEngine ? 1 : 0, row.ratio, snapshot.fetchedAt);
+    for (const row of snapshot.referrers) ref.run(row.measuredDate, row.referrerDomain, row.isSearchEngine ? 1 : 0, row.ratio, stamp);
     const trend = conn.prepare(
       `INSERT INTO creator_advisor_trend_keywords (measured_date, category, query, rank, rank_change, ratio, fetched_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(measured_date, category, query) DO UPDATE SET rank = excluded.rank, rank_change = excluded.rank_change, ratio = excluded.ratio, fetched_at = excluded.fetched_at`
     );
-    for (const row of snapshot.trendKeywords) trend.run(row.measuredDate, row.category, row.query, row.rank, row.rankChange, row.ratio, snapshot.fetchedAt);
+    for (const row of snapshot.trendKeywords) trend.run(row.measuredDate, row.category, row.query, row.rank, row.rankChange, row.ratio, stamp);
   });
   tx();
 }

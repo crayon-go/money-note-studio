@@ -7,11 +7,12 @@
 // 다시 켰을 때 대기 중이던 자동화가 조용히 사라진다(`_last_run_date`는 이미 오늘로 찍혀 있어서
 // 다시 등록되지도 않는다).
 //
-// 시각은 전부 `datetime('now','localtime')`. SQLite의 CURRENT_TIMESTAMP는 UTC라 화면에 9시간
-// 전으로 찍힌다(다른 이력 테이블과 같은 규칙).
+// 시각은 전부 KST다 — `kst.ts`의 `SQL_NOW`만 지난다(SQLite의 CURRENT_TIMESTAMP는 UTC라
+// 화면에 9시간 전으로 찍힌다).
 
 import { db } from "./db";
 import type { JobEvent, NeighborJobKind } from "./job-registry";
+import { SQL_JULIAN_NOW, SQL_NOW } from "./kst";
 
 /**
  * 이력에 남는 자동실행 종류. 이웃 job 종류 + 글 발행이다.
@@ -136,7 +137,7 @@ export function queueRun(input: {
   const result = db()
     .prepare(
       `INSERT INTO auto_run_history (kind, trigger_source, run_date, scheduled_at, status, queued_at)
-       VALUES (?, ?, ?, ?, 'queued', datetime('now', 'localtime'))`
+       VALUES (?, ?, ?, ?, 'queued', ${SQL_NOW})`
     )
     .run(input.kind, input.trigger ?? "auto", input.runDate, input.scheduledAt);
   return Number(result.lastInsertRowid);
@@ -160,7 +161,7 @@ export function startRunNow(input: {
     .prepare(
       `INSERT INTO auto_run_history
          (kind, trigger_source, run_date, scheduled_at, status, keyword, queued_at, started_at)
-       VALUES (?, ?, ?, ?, 'running', ?, datetime('now', 'localtime'), datetime('now', 'localtime'))`
+       VALUES (?, ?, ?, ?, 'running', ?, ${SQL_NOW}, ${SQL_NOW})`
     )
     .run(
       input.kind,
@@ -177,7 +178,7 @@ export function markRunStarted(id: number, keyword?: string | null): void {
     .prepare(
       `UPDATE auto_run_history
        SET status = 'running',
-           started_at = datetime('now', 'localtime'),
+           started_at = ${SQL_NOW},
            keyword = COALESCE(?, keyword)
        WHERE id = ?`
     )
@@ -253,10 +254,10 @@ export function finishRun(
     .prepare(
       `UPDATE auto_run_history
        SET status = ?,
-           finished_at = datetime('now', 'localtime'),
+           finished_at = ${SQL_NOW},
            duration_sec = CASE
              WHEN started_at IS NULL THEN NULL
-             ELSE CAST(round((julianday(datetime('now', 'localtime')) - julianday(started_at)) * 86400) AS INTEGER)
+             ELSE CAST(round((${SQL_JULIAN_NOW} - julianday(started_at)) * 86400) AS INTEGER)
            END,
            target_count = COALESCE(?, target_count),
            visited_count = COALESCE(?, visited_count),
@@ -392,7 +393,7 @@ export function reclaimInterruptedRuns(runDate: string): number {
     .prepare(
       `UPDATE auto_run_history
        SET status = 'cancelled',
-           finished_at = datetime('now', 'localtime'),
+           finished_at = ${SQL_NOW},
            message = '실행 전에 날이 바뀌어 취소했습니다.'
        WHERE status = 'queued' AND run_date <> ?`
     )
@@ -401,10 +402,10 @@ export function reclaimInterruptedRuns(runDate: string): number {
     .prepare(
       `UPDATE auto_run_history
        SET status = 'failed',
-           finished_at = datetime('now', 'localtime'),
+           finished_at = ${SQL_NOW},
            duration_sec = CASE
              WHEN started_at IS NULL THEN NULL
-             ELSE CAST(round((julianday(datetime('now', 'localtime')) - julianday(started_at)) * 86400) AS INTEGER)
+             ELSE CAST(round((${SQL_JULIAN_NOW} - julianday(started_at)) * 86400) AS INTEGER)
            END,
            message = '서버가 다시 시작돼 결과를 확인하지 못했습니다.'
        WHERE status = 'running'`

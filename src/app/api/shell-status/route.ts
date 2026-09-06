@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
+import { kstDateKey } from "@/lib/kst";
 import { NAVER_SESSION_PATH } from "@/lib/naver-session";
 import { currentNaverOperation } from "@/lib/naver-operation-lock";
 import { boolSetting } from "@/lib/settings";
@@ -31,12 +32,14 @@ type SessionState = "none" | "stale" | "present";
 
 export async function GET() {
   const conn = db();
-  const today = new Date().toISOString().slice(0, 10);
+  const today = kstDateKey();
 
   // 오늘 발행 완료 / 오늘 예약된 전체.
   //
-  // `substr(scheduled_at, 1, 10)`으로 날짜를 자르는 건 scheduled_at이 `YYYY-MM-DD HH:MM`
-  // 로컬 문자열이라 그렇다(`date()`를 씌우면 UTC로 해석해 자정 근처 날짜가 밀린다).
+  // `substr(scheduled_at, 1, 10)`으로 날짜를 자르는 건 scheduled_at이 `YYYY-MM-DD HH:MM:SS`
+  // **KST 문자열**이라 그렇다(`date()`를 씌우면 UTC로 해석해 자정 근처 날짜가 밀린다).
+  // 오늘 날짜도 `kstDateKey()`로 만든다 — `toISOString().slice(0,10)`은 KST 00:00~09:00에
+  // 어제 날짜를 주므로, 그 시간대에 이 화면이 **어제 예약을 오늘로** 세고 있었다.
   //
   // ⚠️ 완료 상태는 **`submitted`와 `submitted_unverified` 둘**이다. 처음에 `'done'`으로
   // 썼는데 이 테이블에 그런 값은 아예 없어서 **오류 없이 항상 0을 반환했다.** 실제 값은

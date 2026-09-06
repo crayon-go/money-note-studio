@@ -45,6 +45,7 @@ import {
   selectDiverseTopicPortfolio,
 } from "@/lib/topic-diversity";
 import { loadRecentDiversityProfile } from "@/lib/topic-diversity-store";
+import { SQL_SINCE } from "@/lib/kst";
 
 // 데이터랩(Playwright) + 자동완성 + LLM이라 넉넉히.
 export const maxDuration = 180;
@@ -500,7 +501,7 @@ function recentTopicCountsByCategory(days: number): Record<string, number> {
     .prepare(
       `SELECT category, COUNT(*) AS count FROM topics
        WHERE status != 'archived'
-         AND created_at >= datetime('now', ?)
+         AND created_at >= ${SQL_SINCE}
        GROUP BY category`
     )
     .all(`-${Math.max(1, Math.floor(days))} days`) as { category: string; count: number }[];

@@ -21,6 +21,7 @@ import { requireBlogId } from "../src/lib/blog-id";
 import { db } from "../src/lib/db";
 import { recordRelatedLinkUsage, selectRelatedPosts } from "../src/lib/related-posts";
 import { appendToExistingPost } from "../src/lib/naver-publisher";
+import { SQL_NOW } from "../src/lib/kst";
 
 const BLOG_ID = requireBlogId().toLowerCase();
 
@@ -46,7 +47,7 @@ function fetchPublished(
        JOIN topics t ON t.id = d.topic_id
        WHERE ps.status IN ('submitted', 'submitted_unverified')
          AND ps.naver_post_url IS NOT NULL AND ps.naver_post_url <> ''
-         AND ps.scheduled_at <= datetime('now')`;
+         AND ps.scheduled_at <= ${SQL_NOW}`;
   const args: unknown[] = [];
   if (onlyDraft !== null) {
     sql += ` AND d.id = ?`;
@@ -65,7 +66,7 @@ function fetchPublished(
 // 관련글 추가 완료 플래그 기록.
 function markRelatedAdded(scheduleId: number) {
   db()
-    .prepare(`UPDATE publish_schedules SET related_added_at = datetime('now') WHERE id = ?`)
+    .prepare(`UPDATE publish_schedules SET related_added_at = ${SQL_NOW} WHERE id = ?`)
     .run(scheduleId);
 }
 

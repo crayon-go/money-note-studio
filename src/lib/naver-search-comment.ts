@@ -14,6 +14,7 @@ import fs from "node:fs";
 import { breakerMessage, commentPace, failureBreakerThreshold, nextPaceMs } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
+import { SQL_NOW } from "./kst";
 
 // 검색 글 댓글 작성 자동화.
 //
@@ -283,11 +284,11 @@ function saveSearchCommentHistory(blogId: string, logNo: string, postUrl: string
   db()
     .prepare(
       `INSERT INTO search_comment_history (blog_id, log_no, post_url, comment_text, commented_at)
-       VALUES (?, ?, ?, ?, datetime('now'))
+       VALUES (?, ?, ?, ?, ${SQL_NOW})
        ON CONFLICT(blog_id, log_no) DO UPDATE SET
          post_url = excluded.post_url,
          comment_text = excluded.comment_text,
-         commented_at = datetime('now')`
+         commented_at = ${SQL_NOW}`
     )
     .run(blogId, logNo, postUrl, commentText);
 }

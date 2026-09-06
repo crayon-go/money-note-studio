@@ -18,8 +18,15 @@
 //   2) 내일부터 미래로 가며 가용 슬롯 생성. 이미 publish_schedules에 잡힌 슬롯이 있는 날은
 //      capacity에서 차감하고, 그만큼 앞 구간을 건너뛴다. 휴무일은 통째로 건너뛴다.
 //   3) 슬롯 ↔ 초안 1:1 매칭 → publish_schedules INSERT + topic.status='scheduled'
+//
+// scheduled_at은 **KST 문자열**(`YYYY-MM-DD HH:MM:SS`, `kstStamp()`)로 넣는다. 예전에는
+// `toISOString()`으로 ISO-Z를 넣어서, 같은 컬럼을 문자열로 자르는 쪽(`substr(scheduled_at,1,10)`)이
+// UTC 날짜를 읽었다 — KST 00:00~09:00 슬롯이 하루 전으로 세어졌다. 미리보기가 내려보내는
+// scheduled_at도 같은 형태다(화면이 두 포맷을 구분할 이유가 없다). 반면 `startedFrom`은
+// DB 컬럼이 아니라 응답 전용 필드라 ISO-Z를 유지한다.
 
 import { db, type PublishSlotKind } from "./db";
+import { kstDateKey, kstStamp, parseKstStamp } from "./kst";
 import { boolSetting, intSetting } from "./settings";
 
 interface AvailableSlot {
@@ -153,7 +160,7 @@ export function planAndPersistSchedules(now: Date = new Date()): ScheduleResult 
       deleteOldPending.run(draft.draft_id);
       insertSchedule.run(
         draft.draft_id,
-        slot.scheduledAt.toISOString(),
+        kstStamp(slot.scheduledAt),
         slot.slotKind
       );
       updateTopic.run(draft.topic_id);
@@ -202,7 +209,7 @@ export function previewSchedules(now: Date = new Date()): SchedulePreviewResult 
       draft_id: draft.draft_id,
       topic_id: draft.topic_id,
       title: draft.title,
-      scheduled_at: usable[i].scheduledAt.toISOString(),
+      scheduled_at: kstStamp(usable[i].scheduledAt),
       slot_kind: usable[i].slotKind,
     })),
     remaining: drafts.length - usable.length,
@@ -223,7 +230,7 @@ function orderDraftsForCategoryDiversity<T extends DraftToSchedule>(
 
   for (const slot of slots) {
     if (remaining.length === 0) break;
-    const day = ymd(slot.scheduledAt);
+    const day = kstDateKey(slot.scheduledAt);
     const used = usedByDay.get(day) ?? new Set<string>();
     let idx = remaining.findIndex((draft) => !used.has(draft.category));
     if (idx < 0) idx = 0;
@@ -252,9 +259,9 @@ export function nextPublishDayOpening(now: Date = new Date()): NextPublishDayOpe
   for (let dayOffset = 1; dayOffset <= settings.lookaheadDays; dayOffset++) {
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);
     if (settings.restDayEnabled && isRestDay(day)) continue; // 주 1일 휴무는 발행일이 아니다
-    const taken = takenByDay.get(ymd(day)) ?? 0;
+    const taken = takenByDay.get(kstDateKey(day)) ?? 0;
     return {
-      day: ymd(day),
+      day: kstDateKey(day),
       capacity: settings.dailyPublishCount,
       taken,
       open: Math.max(0, settings.dailyPublishCount - taken),
@@ -271,10 +278,10 @@ function scheduledCountByDay(conn: ReturnType<typeof db>, now: Date): Map<string
        WHERE status IN ('pending','processing','submitted','submitted_unverified')
          AND scheduled_at >= ?`
     )
-    .all(now.toISOString()) as { scheduled_at: string }[];
+    .all(kstStamp(now)) as { scheduled_at: string }[];
   const map = new Map<string, number>();
   for (const row of rows) {
-    const key = ymd(new Date(row.scheduled_at));
+    const key = kstDateKey(parseKstStamp(row.scheduled_at));
     map.set(key, (map.get(key) ?? 0) + 1);
   }
   return map;
@@ -290,11 +297,11 @@ function existingCategoriesByDay(conn: ReturnType<typeof db>, now: Date): Map<st
        WHERE ps.status IN ('pending','processing','submitted','submitted_unverified')
          AND ps.scheduled_at >= ?`
     )
-    .all(now.toISOString()) as { scheduled_at: string; category: string }[];
+    .all(kstStamp(now)) as { scheduled_at: string; category: string }[];
 
   const map = new Map<string, Set<string>>();
   for (const row of rows) {
-    const day = ymd(new Date(row.scheduled_at));
+    const day = kstDateKey(parseKstStamp(row.scheduled_at));
     const set = map.get(day) ?? new Set<string>();
     set.add(row.category);
     map.set(day, set);
@@ -317,7 +324,7 @@ function collectAvailableSlots(
   for (let dayOffset = 1; dayOffset <= settings.lookaheadDays && out.length < needed; dayOffset++) {
     const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset);
     if (settings.restDayEnabled && isRestDay(day)) continue; // 주 1일 휴무 — 정속 발행 패턴 완화
-    const key = ymd(day);
+    const key = kstDateKey(day);
     const existing = existingByDay.get(key) ?? 0;
 
     // 이 날의 capacity (설정). 이미 차있는 만큼 차감.
@@ -367,7 +374,7 @@ function pickSlotsForDay(
   let candidates = intervals.slice(existing);
 
   // 오늘이면 현재 시각이 이미 지난(=구간 시작이 now 이전인) 구간도 건너뛴다.
-  const isToday = ymd(day) === ymd(now);
+  const isToday = kstDateKey(day) === kstDateKey(now);
   if (isToday) {
     const nowMin = now.getHours() * 60 + now.getMinutes();
     candidates = candidates.filter((iv) => nowMin < iv.startMin);
@@ -459,9 +466,3 @@ function dayIntervalHash(day: Date, intervalIndex: number): number {
   return Math.abs(ordinal * 2_654_435_761 + intervalIndex * 40_503) % 100_003;
 }
 
-function ymd(d: Date): string {
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
-}

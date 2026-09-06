@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-const LATEST_VERSION = 6;
+const LATEST_VERSION = 7;
 
 const VERSION_2_TABLES = new Set(["content_entities", "topic_blueprints"]);
 
@@ -221,6 +221,9 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
     if (recordedVersions.has(6) && [1, 2, 3, 4, 5].some((version) => !recordedVersions.has(version))) {
       throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 6이 있지만 version 1~5 중 빠진 버전이 있습니다.");
     }
+    if (recordedVersions.has(7) && [1, 2, 3, 4, 5, 6].some((version) => !recordedVersions.has(version))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 7이 있지만 version 1~6 중 빠진 버전이 있습니다.");
+    }
 
     if (!hasMigrationTable) {
       d.exec(`
@@ -278,6 +281,14 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
       validateForeignKeys(d);
       options.beforeRecordVersion?.(6);
       d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(6, "account-events");
+    }
+
+    if (!versions.some((row) => row.version === 7)) {
+      applyVersion7(d);
+      validateSchema(d, 7);
+      validateForeignKeys(d);
+      options.beforeRecordVersion?.(7);
+      d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(7, "kst-timestamps");
     }
 
     validateSchema(d, LATEST_VERSION);
@@ -704,6 +715,90 @@ function applyVersion1(d: Database.Database): void {
   `);
 
   d.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('daily_publish_count', '3')").run();
+}
+
+// 저장된 시각을 전부 KST로 옮긴다(2026-09-06).
+//
+// 무엇이 어긋나 있었나: 테이블 DEFAULT는 `CURRENT_TIMESTAMP`(**UTC**)인데, 이웃 이력 몇 개는
+// 명시적으로 `datetime('now','localtime')`(**KST**)을 넘겼다. 그래서 같은 사건이
+// `search_comment_history`에는 `2026-08-11 05:38:50`, `neighbor_comment_attempt_history`에는
+// `2026-08-11 14:38:50`으로 — 정확히 9시간 차이로 — 남아 있었다(실측). 보호조치 사고를 되짚을 때
+// 두 화면의 순서를 잘못 읽게 만드는 종류의 어긋남이고, 크래시도 경고도 없다.
+// 여기서부터는 `src/lib/kst.ts`의 상수만 지나므로 새로 쓰는 값은 전부 KST다.
+//
+// 변환식은 `datetime(col, 'localtime')`이다 — SQLite는 인자를 UTC로 읽고 기기 지역 시각으로
+// 바꾼다. ISO-Z(`2026-09-10T05:40:00.000Z`)도 같은 함수가 `2026-09-10 14:40:00`으로 정규화해서,
+// 형식 통일까지 한 번에 된다.
+//
+// 조건 셋은 각각 이유가 있다:
+//   - `COALESCE(datetime(...), col)` — 읽을 수 없는 값이면 `datetime()`이 NULL을 준다. 그대로
+//     쓰면 원본이 지워지고 복구할 근거가 사라진다. 옛 값을 남기는 편이 낫다(폴백을 두는 이유:
+//     손실이 되돌릴 수 없고, 남겨 두면 다음에 눈으로 볼 수 있다).
+//   - `col LIKE '%:%'` — 시각 성분이 있는 값만. 날짜만 든 값(`2026-08-11`)에 씌우면
+//     `2026-08-11 09:00:00`이 되어 없던 시각이 생긴다.
+//   - ISO 컬럼은 `col LIKE '%T%'`까지 좁힌다. 이 컬럼들은 예전 코드가 `toISOString()`으로만
+//     채웠으니, 새 코드가 이미 KST로 적은 행이 섞여 있어도 건드리지 않는다.
+//
+// **KST로 이미 적혀 있던 컬럼은 목록에 없다** — `neighbor_request_history`,
+// `neighbor_like_history`, `neighbor_comment_attempt_history`, `account_events`,
+// `auto_run_history`. 한 번 더 더하면 9시간이 앞으로 밀린다.
+// 네이버가 준 값(`neighbor_comment_history.post_published_at`)과 날짜 컬럼(`measured_date`·
+// `checked_date`·`run_date`), 시:분 문자열(`auto_run_history.scheduled_at`)도 대상이 아니다.
+//
+// 표를 다시 만들지 않으므로 `DEFAULT CURRENT_TIMESTAMP`는 그대로 남는다(SQLite는 컬럼 기본값을
+// ALTER로 못 바꾸고, 이 마이그레이션은 `foreign_keys = ON`인 트랜잭션 안에서 돈다 — 그 안에서는
+// PRAGMA를 끌 수 없어 부모 표를 재생성할 수 없다). 대신 **어느 경로도 기본값에 기대지 않는다**:
+// 시각을 쓰는 자리는 전부 `SQL_NOW`를 명시하고, `scripts/test.ts`가 그것을 단정으로 막는다.
+const VERSION_7_UTC_COLUMNS: Record<string, string[]> = {
+  schema_migrations: ["applied_at"],
+  content_entities: ["first_seen_at", "last_seen_at"],
+  topic_blueprints: ["created_at", "updated_at"],
+  topics: ["created_at"],
+  drafts: ["generated_at", "updated_at"],
+  draft_body_images: ["generated_at"],
+  trend_cache: ["fetched_at"],
+  keyword_volume_cache: ["fetched_at"],
+  publish_schedules: ["created_at", "submitted_at", "related_added_at"],
+  settings: ["updated_at"],
+  operation_logs: ["created_at"],
+  neighbor_comment_history: ["commented_at"],
+  search_comment_history: ["commented_at"],
+  neighbor_routines: ["created_at"],
+  post_metrics: ["measured_at"],
+  related_link_usage: ["last_used_at"],
+  search_exposure_checks: ["checked_at"],
+};
+
+// `toISOString()`으로 채워진 컬럼. 위와 같은 변환이지만 ISO 형태인 행만 손댄다.
+const VERSION_7_ISO_COLUMNS: Record<string, string[]> = {
+  publish_schedules: ["scheduled_at"],
+  creator_advisor_snapshots: ["fetched_at"],
+  creator_advisor_daily_metrics: ["fetched_at"],
+  creator_advisor_referrer_domains: ["fetched_at"],
+  creator_advisor_trend_keywords: ["fetched_at"],
+  creator_advisor_article_metrics: ["fetched_at"],
+};
+
+function applyVersion7(d: Database.Database): void {
+  const convert = (table: string, column: string, isoOnly: boolean) => {
+    // 표·컬럼이 없는 DB도 있다(옛 백업에서 되살린 경우). 없으면 조용히 건너뛴다 —
+    // 이 마이그레이션은 값의 기준 시간대만 바꾸므로 대상이 없으면 할 일도 없다.
+    if (!tableExists(d, table)) return;
+    const columns = d.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[];
+    if (!columns.some((item) => item.name === column)) return;
+    const isoGuard = isoOnly ? ` AND "${column}" LIKE '%T%'` : "";
+    d.exec(
+      `UPDATE "${table}"
+       SET "${column}" = COALESCE(datetime("${column}", 'localtime'), "${column}")
+       WHERE "${column}" IS NOT NULL AND "${column}" LIKE '%:%'${isoGuard}`
+    );
+  };
+  for (const [table, columns] of Object.entries(VERSION_7_UTC_COLUMNS)) {
+    for (const column of columns) convert(table, column, false);
+  }
+  for (const [table, columns] of Object.entries(VERSION_7_ISO_COLUMNS)) {
+    for (const column of columns) convert(table, column, true);
+  }
 }
 
 function tableExists(d: Database.Database, table: string): boolean {

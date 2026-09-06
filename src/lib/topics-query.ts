@@ -3,6 +3,7 @@
 // 부수효과: scheduled_at이 지난 확인 완료 항목은 'published'로 자동 전환.
 
 import { db } from "./db";
+import { SQL_JULIAN_NOW } from "./kst";
 
 export interface TopicListRow {
   id: number;
@@ -28,8 +29,9 @@ export interface TopicListRow {
 }
 
 // 발행 시각 지난 submitted 항목 → published 자동 전환.
-// ISO("2026-05-22T01:40:00.000Z")와 datetime('now')("2026-05-22 06:10:34") 형식 차이 때문에
-// 단순 문자열 비교 대신 julianday로 시각 비교.
+// 시각 비교는 julianday로 한다. scheduled_at은 이제 다른 컬럼과 같은 KST 문자열이라
+// 문자열 비교도 맞지만, 예전 ISO-Z 값이 남아 있어도(백업에서 되살린 DB 등) 같은 결과가
+// 나오는 편이 안전하다 — julianday는 두 형식을 모두 읽는다.
 //
 // listTopics()가 호출될 때(페이지 로드/topics API)뿐 아니라, 백그라운드 ticker(autopilot 등)도
 // 호출할 수 있도록 분리. 페이지를 열지 않아도 상태가 최신으로 유지된다.
@@ -44,7 +46,7 @@ export function syncPublishedStatus(): number {
            JOIN drafts d ON d.topic_id = t.id
            JOIN publish_schedules ps ON ps.draft_id = d.id
             WHERE ps.status = 'submitted'
-             AND julianday(ps.scheduled_at) < julianday('now')
+             AND julianday(ps.scheduled_at) < ${SQL_JULIAN_NOW}
          )`
     )
     .run();

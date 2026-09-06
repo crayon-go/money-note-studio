@@ -1,5 +1,6 @@
 import { db } from "./db";
 import { intSetting } from "./settings";
+import { SQL_NOW, SQL_SINCE } from "./kst";
 
 export type CommentAttemptSource = "neighbor" | "search";
 export type CommentAttemptStatus = "commented" | "no-new-post" | "skipped" | "failed";
@@ -28,7 +29,7 @@ export function hasRecentSearchCommentForBlog(blogId: string, days?: number): bo
        WHERE source = 'search'
          AND blog_id = ?
          AND status = 'commented'
-         AND attempted_at >= datetime('now', ?)
+         AND attempted_at >= ${SQL_SINCE}
        LIMIT 1`
     )
     .get(blogId, `-${window} days`);
@@ -40,7 +41,7 @@ export function recordCommentAttempt(input: CommentAttemptInput): void {
     .prepare(
       `INSERT INTO neighbor_comment_attempt_history
          (source, blog_id, log_no, post_url, keyword, status, message, comment_text, attempted_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW})`
     )
     .run(
       input.source,

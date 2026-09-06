@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import { db } from "./db";
+import { SQL_NOW, sqlSince } from "./kst";
 
 const API_BASE = "https://api.searchad.naver.com";
 const KEYWORD_TOOL_PATH = "/keywordstool";
@@ -52,7 +53,7 @@ function readCache(keywords: string[]): Map<string, KeywordVolume> {
       `SELECT keyword, monthly_pc, monthly_mobile, comp_idx, fetched_at
        FROM keyword_volume_cache
        WHERE keyword IN (${keywords.map(() => "?").join(",")})
-         AND fetched_at >= datetime('now', '-${CACHE_TTL_HOURS} hours')`
+         AND fetched_at >= ${sqlSince(`-${CACHE_TTL_HOURS} hours`)}`
     )
     .all(...keywords) as { keyword: string; monthly_pc: number; monthly_mobile: number; comp_idx: string | null }[];
   for (const r of rows) {
@@ -71,7 +72,7 @@ function writeCache(volumes: KeywordVolume[]): void {
   if (volumes.length === 0) return;
   const stmt = db().prepare(
     `INSERT INTO keyword_volume_cache (keyword, monthly_pc, monthly_mobile, comp_idx, fetched_at)
-     VALUES (?, ?, ?, ?, datetime('now'))
+     VALUES (?, ?, ?, ?, ${SQL_NOW})
      ON CONFLICT(keyword) DO UPDATE SET
        monthly_pc = excluded.monthly_pc,
        monthly_mobile = excluded.monthly_mobile,

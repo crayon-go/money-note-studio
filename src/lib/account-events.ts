@@ -22,6 +22,7 @@ import { db } from "./db";
 import { getCredentialStatus } from "./naver-credentials";
 import { currentNaverOperation } from "./naver-operation-lock";
 import type { NaverPageState } from "./naver-page-state";
+import { SQL_NOW, SQL_SINCE, SQL_TODAY } from "./kst";
 
 export type AccountEventKind =
   /** 로그인 시도·결과(자동·수동). */
@@ -109,7 +110,7 @@ export function todayAccountActivity(): AccountActivity {
       return 0;
     }
   };
-  const today = "date('now', 'localtime')";
+  const today = SQL_TODAY;
   return {
     requests: count(`SELECT COUNT(*) AS c FROM neighbor_request_history WHERE date(requested_at) = ${today}`),
     likes: count(`SELECT COUNT(*) AS c FROM neighbor_like_history WHERE date(liked_at) = ${today} AND status = 'liked'`),
@@ -136,7 +137,7 @@ export function recordAccountEvent(input: AccountEventInput): void {
       .prepare(
         `INSERT INTO account_events
            (occurred_at, kind, action, outcome, trigger_source, operation, page_state, url, message, detail)
-         VALUES (datetime('now', 'localtime'), ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (${SQL_NOW}, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.kind,
@@ -170,7 +171,7 @@ export function listAccountEvents(options: ListAccountEventsOptions = {}): Accou
     params.push(options.kind);
   }
   if (options.days != null) {
-    conditions.push("occurred_at >= datetime('now', 'localtime', ?)");
+    conditions.push(`occurred_at >= ${SQL_SINCE}`);
     params.push(`-${Math.max(1, Math.floor(options.days))} days`);
   }
   const where = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
@@ -211,7 +212,7 @@ export function accountEventSummary(days = 7): AccountEventSummary {
     .prepare(
       `SELECT kind, outcome, COUNT(*) AS c
        FROM account_events
-       WHERE occurred_at >= datetime('now', 'localtime', ?)
+       WHERE occurred_at >= ${SQL_SINCE}
        GROUP BY kind, outcome`
     )
     .all(`-${Math.max(1, Math.floor(days))} days`) as { kind: string; outcome: string; c: number }[];

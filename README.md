@@ -124,6 +124,14 @@ npm run restore -- --list   # 백업 목록 확인
 
 네이버가 계정을 붙잡은 화면(아이디 보호조치·이용 제한)을 만나면 자동 로그인이 잠긴다(`.playwright-session/protection-hold.json`). **자격증명을 다시 저장해도 풀리지 않는다.** 브라우저에서 네이버에 직접 로그인해 본인 확인을 마친 뒤 화면의 "네이버에서 해제했습니다"를 누르거나, `npm run naver:login`으로 헤드풀 로그인에 성공하면 풀린다.
 
+## 시각 기준 — 전부 한국시간(KST)
+
+DB에 저장하는 모든 시각 컬럼은 **KST 문자열**(`YYYY-MM-DD HH:MM:SS`)이고, 그 값을 만드는 자리는 `src/lib/kst.ts` 하나다(`SQL_NOW`·`SQL_TODAY`·`SQL_SINCE`·`sqlSince()`·`kstStamp()`·`kstDateKey()`). API가 내려보내는 JSON은 그대로 ISO-8601(`Z`)을 쓴다 — 경계는 DB이지 화면이 아니다.
+
+예전에는 기준이 세 가지였다. 테이블 DEFAULT와 대부분의 INSERT는 `CURRENT_TIMESTAMP`(**UTC**), 이웃·계정 이력 일부는 `datetime('now','localtime')`(**KST**), 예약 시각은 `toISOString()`(**ISO-Z**)이었다. 같은 댓글 사건이 `search_comment_history`에는 `05:38`, `neighbor_comment_attempt_history`에는 `14:38`로 남아 **화면끼리 9시간 어긋났고**, 사고를 되짚을 때 순서를 잘못 읽게 만들었다. 날짜로 자르는 자리(`substr(scheduled_at,1,10)`, `toISOString().slice(0,10)`)는 KST 00:00~09:00에 하루를 앞당겨 세기까지 했다.
+
+기존 데이터는 migration v7(`kst-timestamps`)이 옮긴다. 이미 KST로 저장돼 있던 컬럼과 날짜만 든 값은 손대지 않으며, **v7은 멱등이 아니다**(두 번 적용하면 18시간이 밀린다). `CURRENT_TIMESTAMP`·`datetime('now')`·`date('now')`·`julianday('now')`가 `kst.ts`·`migrations.ts` 밖에 등장하면 `npm test`가 실패한다.
+
 ## 백업/복구
 
 로컬 운영 데이터는 `backups/<timestamp>/` 아래로 백업된다.
@@ -174,6 +182,7 @@ npm run content:backfill       # 기존 topics의 entity·Blueprint shadow를 �
   - `brand.ts` 블로그 이름·태그라인의 단일 출처 (인사말은 없다). **순수 상수만. DB·node:\* import 금지 — 클라이언트 번들에 들어간다**
   - `blog-id.ts` 블로그 ID 해석(env → DB 설정). 서버 전용
   - `settings-store.ts` `settings` 테이블 읽기·쓰기 저수준 레이어
+  - `kst.ts` 저장하는 시각의 단일 출처(KST). SQL 조각·`kstStamp()`·`kstDateKey()`·`parseKstStamp()`. **순수 문자열/Date만 — DB를 열지 않는다**
   - `anthropic.ts` 글 생성 프롬프트·카테고리 가이드/테마·금융 안전 규칙
   - `draft-generation.ts` · `image-generation.ts` 초안·이미지 background job 서비스
   - `trends.ts` 주제 발굴 데이터 소스 통합(데이터랩·검색광고·뉴스·구글·Creator Advisor)

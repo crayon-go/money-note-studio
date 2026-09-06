@@ -8,6 +8,7 @@ import { db } from "./db";
 import { collectMyBuddyIds } from "./naver-neighbor-comment";
 import { logOperation } from "./operation-log";
 import { runNaverOperation } from "./naver-operation-lock";
+import { SQL_NOW } from "./kst";
 
 export async function syncAcceptedNeighbors(): Promise<{ buddies: number; newlyAccepted: number }> {
   return runNaverOperation("neighbor-accept-sync", "서로이웃 수락 동기화", runSyncAcceptedNeighbors);
@@ -18,7 +19,7 @@ async function runSyncAcceptedNeighbors(): Promise<{ buddies: number; newlyAccep
   const result = db()
     .prepare(
       `UPDATE neighbor_request_history
-       SET status = 'accepted', accepted_at = datetime('now', 'localtime')
+       SET status = 'accepted', accepted_at = ${SQL_NOW}
        WHERE status = 'requested'
          AND blog_id IN (${buddyIds.map(() => "?").join(",") || "''"})`
     )

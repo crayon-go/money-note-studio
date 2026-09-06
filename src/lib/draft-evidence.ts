@@ -25,6 +25,7 @@
 
 import { fetchKeywordVolumes, searchAdConfigured } from "./naver-searchad";
 import { isFinanceHeadline } from "./trends";
+import { kstDateKey } from "./kst";
 
 /** 근거로 쓸 기사 하나. 원문을 가공하지 않는다(수치가 사라지면 존재 이유가 없다). */
 export interface EvidenceArticle {
@@ -74,10 +75,6 @@ function stripHtml(value: string): string {
     .replace(/&amp;/g, "&")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function ymd(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 /**
@@ -147,7 +144,7 @@ export async function collectDraftEvidence(input: {
     .slice(0, EVIDENCE_MAX_ARTICLES);
 
   const evidence: DraftEvidence = {
-    collectedOn: ymd(input.today),
+    collectedOn: kstDateKey(input.today),
     articles,
     failures,
   };
@@ -222,7 +219,7 @@ function toEvidenceArticle(
   if (!valid) return null;
   if (pub < cutoff) return null;
   // 미래 날짜는 파싱 사고다(타임존 경계에서 하루 앞서는 경우가 있다). 오늘로 눌러 둔다.
-  const date = pub > today ? ymd(today) : ymd(pub);
+  const date = pub > today ? kstDateKey(today) : kstDateKey(pub);
   return { title, summary: summary.slice(0, SUMMARY_MAX_CHARS), date };
 }
 

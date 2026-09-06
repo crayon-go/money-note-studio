@@ -234,9 +234,11 @@ function groupSchedulesByDay(rows: ScheduleQueueRow[]) {
   }));
 }
 
-function dayKey(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 10);
+// scheduled_at은 KST 문자열이다. 공백 형식을 그대로 `new Date()`에 넘기면 엔진에 따라
+// NaN이 되어 날짜 묶음이 통째로 어긋나므로 `T`로 바꿔서 넘긴다.
+function dayKey(value: string): string {
+  const d = new Date(value.includes("T") ? value : value.replace(" ", "T"));
+  if (Number.isNaN(d.getTime())) return value.slice(0, 10);
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");

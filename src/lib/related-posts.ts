@@ -14,6 +14,7 @@
 
 import { blogIdLower } from "./blog-id";
 import { db } from "./db";
+import { SQL_NOW } from "./kst";
 
 // 최대 3개까지 붙인다. 후보가 부족하면 있는 만큼만(1~2개) 붙인다.
 const PICK_COUNT = 3;
@@ -157,10 +158,10 @@ export function recordRelatedLinkUsage(draftIds: number[]): void {
   if (draftIds.length === 0) return;
   const stmt = db().prepare(
     `INSERT INTO related_link_usage (draft_id, used_count, last_used_at)
-     VALUES (?, 1, datetime('now'))
+     VALUES (?, 1, ${SQL_NOW})
      ON CONFLICT(draft_id) DO UPDATE SET
        used_count = used_count + 1,
-       last_used_at = datetime('now')`
+       last_used_at = ${SQL_NOW}`
   );
   const tx = db().transaction((ids: number[]) => {
     for (const id of ids) stmt.run(id);

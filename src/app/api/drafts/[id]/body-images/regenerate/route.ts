@@ -9,6 +9,7 @@ import type { VisualSceneRole } from "@/lib/topic-universe";
 import { splitBodyForImages } from "@/lib/markdown";
 import { logOperation } from "@/lib/operation-log";
 import { dataPath } from "@/lib/data-path";
+import { SQL_NOW } from "@/lib/kst";
 import {
   currentDraftImageOperation,
   releaseDraftImageLock,
@@ -184,10 +185,10 @@ export async function POST(
     conn
       .prepare(
         `INSERT INTO draft_body_images (draft_id, payload, generated_at)
-         VALUES (?, ?, datetime('now'))
+         VALUES (?, ?, ${SQL_NOW})
          ON CONFLICT(draft_id) DO UPDATE SET
            payload = excluded.payload,
-           generated_at = datetime('now')`
+           generated_at = ${SQL_NOW}`
       )
       .run(draftId, JSON.stringify(cached));
     conn

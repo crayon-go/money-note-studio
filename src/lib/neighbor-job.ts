@@ -35,6 +35,7 @@ import { ensureNaverSession } from "./ensure-naver-session";
 import { syncAcceptedNeighbors } from "./neighbor-accept-sync";
 import { db } from "./db";
 import { intSetting } from "./settings";
+import { SQL_NOW, SQL_TODAY } from "./kst";
 import {
   currentNaverOperation,
   releaseNaverOperation,
@@ -331,7 +332,7 @@ export function requestDailyCap(): number {
 export function todayRequestCount(): number {
   const row = db()
     .prepare(
-      "SELECT COUNT(*) AS cnt FROM neighbor_request_history WHERE requested_at >= date('now', 'localtime')"
+      `SELECT COUNT(*) AS cnt FROM neighbor_request_history WHERE requested_at >= ${SQL_TODAY}`
     )
     .get() as { cnt: number };
   return row.cnt;
@@ -341,10 +342,10 @@ export function recordNeighborRequest(blogId: string, keyword: string) {
   db()
     .prepare(
       `INSERT INTO neighbor_request_history (blog_id, keyword, status, requested_at)
-       VALUES (?, ?, 'requested', datetime('now', 'localtime'))
+       VALUES (?, ?, 'requested', ${SQL_NOW})
        ON CONFLICT(blog_id) DO UPDATE SET
          keyword = excluded.keyword,
-         requested_at = datetime('now', 'localtime')`
+         requested_at = ${SQL_NOW}`
     )
     .run(blogId, keyword);
 }

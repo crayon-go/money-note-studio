@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { HEALTH_TIMEOUT_MS, ServiceHealth, timed } from "../_lib/types";
+import { kstDateKey } from "@/lib/kst";
 
 export const maxDuration = 30;
 
@@ -14,8 +15,10 @@ async function check(): Promise<ServiceHealth> {
       detail: "API 키 미설정",
     };
   }
-  const today = new Date().toISOString().slice(0, 10);
-  const start = new Date(Date.now() - 7 * 86400_000).toISOString().slice(0, 10);
+  // 데이터랩은 한국 서비스라 조회 구간도 KST 날짜다. `toISOString()`은 UTC라서
+  // KST 00:00~09:00에는 하루 전 구간을 물어보게 된다.
+  const today = kstDateKey();
+  const start = kstDateKey(new Date(Date.now() - 7 * 86400_000));
   const result = await timed(async () => {
     return await fetch("https://openapi.naver.com/v1/datalab/search", {
       method: "POST",

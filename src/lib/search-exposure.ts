@@ -11,6 +11,7 @@
 
 import { blogIdLower } from "./blog-id";
 import { db } from "./db";
+import { kstDateKey, SQL_JULIAN_NOW, SQL_NOW, SQL_SINCE_DATE } from "./kst";
 import { logOperation } from "./operation-log";
 
 const SEARCH_TIMEOUT = 8_000;
@@ -19,11 +20,6 @@ export interface SearchExposureResult {
   checked: number;
   exposed: number;
   missing: number;
-}
-
-function todayLocal(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 }
 
 interface ExposureTarget {
@@ -36,7 +32,7 @@ interface ExposureTarget {
 // 발행 24시간 경과 ~ 30일 이내 글 중, 오늘 아직 체크 안 한 글.
 // 최근 발행분 우선 — 신규 글의 노출 여부가 가장 중요한 신호다.
 function fetchTargets(limit: number): ExposureTarget[] {
-  const today = todayLocal();
+  const today = kstDateKey();
   const rows = db()
     .prepare(
       `WITH latest_draft AS (
@@ -50,7 +46,7 @@ function fetchTargets(limit: number): ExposureTarget[] {
        WHERE t.status = 'published'
          AND ps.naver_post_url IS NOT NULL AND ps.naver_post_url <> ''
          AND ps.submitted_at IS NOT NULL
-         AND julianday('now') - julianday(ps.submitted_at) BETWEEN 1 AND 30
+         AND ${SQL_JULIAN_NOW} - julianday(ps.submitted_at) BETWEEN 1 AND 30
          AND NOT EXISTS (
            SELECT 1 FROM search_exposure_checks sec
            WHERE sec.draft_id = ld.draft_id AND sec.checked_date = ?
@@ -126,13 +122,13 @@ export async function checkSearchExposure(limit = 20): Promise<SearchExposureRes
   const myBlogId = blogIdLower();
   if (!myBlogId) return { checked: 0, exposed: 0, missing: 0 };
   const targets = fetchTargets(limit);
-  const today = todayLocal();
+  const today = kstDateKey();
   let exposed = 0;
   let missing = 0;
   const upsert = db().prepare(
     `INSERT INTO search_exposure_checks (draft_id, naver_post_url, query, exposed, checked_date)
      VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT(draft_id, checked_date) DO UPDATE SET exposed = excluded.exposed, checked_at = CURRENT_TIMESTAMP`
+     ON CONFLICT(draft_id, checked_date) DO UPDATE SET exposed = excluded.exposed, checked_at = ${SQL_NOW}`
   );
   for (let i = 0; i < targets.length; i++) {
     const target = targets[i];
@@ -165,7 +161,7 @@ export function getExposureSummary(days = 7): { checked: number; exposed: number
     .prepare(
       `SELECT COUNT(*) AS checked, SUM(exposed) AS exposed
        FROM search_exposure_checks
-       WHERE checked_date >= date('now', ?)`
+       WHERE checked_date >= ${SQL_SINCE_DATE}`
     )
     .get(`-${days} days`) as { checked: number; exposed: number | null };
   const checked = row.checked;

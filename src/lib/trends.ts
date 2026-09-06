@@ -19,6 +19,7 @@
 import { db } from "./db";
 import { fetchKeywordVolumes, searchAdConfigured } from "./naver-searchad";
 import { intSetting, stringSetting } from "./settings";
+import { SQL_NOW, kstDateKey, sqlSince } from "./kst";
 import {
   DEFAULT_TREND_GOOGLE_SEEDS,
   DEFAULT_TREND_NEWS_SEEDS,
@@ -53,10 +54,10 @@ export async function getTrends(force: boolean): Promise<TrendsBundle> {
     const ttlMinutes = intSetting("trend_cache_ttl_min");
     const row = db()
       .prepare(
-        // TTL이 설정값이라 바인딩할 수 없다(SQLite의 datetime modifier는 파라미터를 못 받는다).
-        // intSetting이 레지스트리 min/max로 클램프한 정수만 돌려주므로 보간해도 안전하다.
+        // 기준 시각은 KST다(`kst.ts` — 저장된 fetched_at도 KST라 둘이 같아야 비교가 맞는다).
+        // `sqlSince()`가 modifier 형태를 검사하므로 보간이 그대로 SQL로 새지 않는다.
         `SELECT payload FROM trend_cache
-         WHERE cache_key = ? AND fetched_at > datetime('now', '-${ttlMinutes} minutes')`
+         WHERE cache_key = ? AND fetched_at > ${sqlSince(`-${ttlMinutes} minutes`)}`
       )
       .get(CACHE_KEY) as { payload: string } | undefined;
     if (row) return JSON.parse(row.payload) as TrendsBundle;
@@ -90,8 +91,8 @@ export async function getTrends(force: boolean): Promise<TrendsBundle> {
   db()
     .prepare(
       `INSERT INTO trend_cache (cache_key, payload, fetched_at)
-       VALUES (?, ?, datetime('now'))
-       ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, fetched_at = datetime('now')`
+       VALUES (?, ?, ${SQL_NOW})
+       ON CONFLICT(cache_key) DO UPDATE SET payload = excluded.payload, fetched_at = ${SQL_NOW}`
     )
     .run(CACHE_KEY, JSON.stringify(bundle));
 
@@ -110,10 +111,6 @@ function naverOpenApiCredentials(): { id: string; secret: string } {
   const secret = process.env.NAVER_CLIENT_SECRET;
   if (!id || !secret) throw new Error("NAVER_CLIENT_ID/SECRET 환경변수 없음");
   return { id, secret };
-}
-
-function ymd(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 // =====================================================================
@@ -137,8 +134,8 @@ async function fetchNaverFinanceTrend(): Promise<TrendItem[]> {
       "X-Naver-Client-Secret": secret,
     },
     body: JSON.stringify({
-      startDate: ymd(start),
-      endDate: ymd(today),
+      startDate: kstDateKey(start),
+      endDate: kstDateKey(today),
       timeUnit: "week",
       keywordGroups: groups,
     }),
@@ -475,7 +472,7 @@ async function fetchNaverNews(): Promise<TrendItem[]> {
         const pub = item.pubDate ? new Date(item.pubDate) : null;
         const valid = pub && !Number.isNaN(pub.getTime());
         if (valid && pub < cutoff) continue;
-        const date = valid ? ymd(pub) : ymd(new Date());
+        const date = valid ? kstDateKey(pub) : kstDateKey(new Date());
         // 한 기사가 같은 구절을 두 번 내놓을 수 있다(2·3토큰 창이 겹칠 때는 아니지만
         // 시드가 달라 같은 기사를 다시 받을 때가 있다). 기사 단위로 중복을 없앤다 —
         // 안 그러면 mentions가 "기사 수"가 아니라 "구절 생성 횟수"가 된다.

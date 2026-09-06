@@ -121,10 +121,14 @@ export function subCategory(category: string): string {
   return idx >= 0 ? category.slice(idx + 2) : category;
 }
 
-// scheduled_at(ISO) → "5/19 (월) 09:30" 같은 짧은 표기
-export function formatScheduledAt(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
+// scheduled_at → "5/19 (월) 09:30" 같은 짧은 표기.
+//
+// 값은 KST 문자열(`2026-09-10 14:40:00`)이다. 공백 형식은 규격에 없어 엔진에 따라 NaN이
+// 되므로 `T`로 바꿔 넘긴다(오프셋이 없으면 지역 시각으로 읽히는 것이 보장된다). 예전 ISO-Z
+// 값이 들어와도 그대로 파싱된다.
+export function formatScheduledAt(value: string): string {
+  const d = new Date(value.includes("T") ? value : value.replace(" ", "T"));
+  if (Number.isNaN(d.getTime())) return value;
   const m = d.getMonth() + 1;
   const day = d.getDate();
   const dow = ["일", "월", "화", "수", "목", "금", "토"][d.getDay()];

@@ -26,6 +26,7 @@ import { buildNarrativePrompt, getNarrativeProfile, resolveNarrativePlan } from 
 import { assembleSectionStructure, buildSectionStructurePrompt } from "./section-structure";
 import { inferTopicIntent } from "./topic-strategy";
 import { buildTopicBlueprint, type TopicBlueprintShadow } from "./topic-universe";
+import { SQL_NOW } from "./kst";
 import {
   insertTopicBlueprint,
   loadRecentDraftNarrativeArchetypes,
@@ -387,7 +388,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
            `INSERT INTO drafts (
              topic_id, title, body_md, tags, meta_description, tistory_category,
              title_candidates, generation_choices, generated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW})`
         )
         .run(
           topic.id,

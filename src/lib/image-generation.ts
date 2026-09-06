@@ -21,6 +21,7 @@ import { loadSceneRoleResolver, type SceneRoleResolver } from "./image-scene-rol
 import { splitBodyForImages } from "./markdown";
 import { logOperation } from "./operation-log";
 import { generateImagesStreaming, type ImageContext, type ImageSection } from "./thumbnails";
+import { SQL_NOW } from "./kst";
 
 interface DraftRow {
   title: string;
@@ -260,8 +261,8 @@ async function runImageJob(
         conn
           .prepare(
             `INSERT INTO draft_body_images (draft_id, payload, generated_at)
-             VALUES (?, ?, datetime('now'))
-             ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = datetime('now')`
+             VALUES (?, ?, ${SQL_NOW})
+             ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = ${SQL_NOW}`
           )
           .run(draftId, JSON.stringify(payload));
       }

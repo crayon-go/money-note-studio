@@ -21,6 +21,7 @@ import { db } from "./db";
 import { NAVER_SESSION_PATH } from "./naver-session";
 import fs from "node:fs";
 import { getCreatorAdvisorDetailSummary, getLatestCreatorAdvisorSnapshot, type CreatorAdvisorDetailSummary, type StoredCreatorAdvisorSnapshot } from "./creator-advisor";
+import { SQL_NOW, sqlSince } from "./kst";
 
 export interface PostMetric {
   draftId: number;
@@ -167,13 +168,13 @@ function upsertMetric(target: PublishedTarget, sympathy: number | null, comment:
     .prepare(
       `INSERT INTO post_metrics
          (draft_id, topic_id, naver_post_url, sympathy_count, comment_count, view_count, measured_date, measured_at)
-       VALUES (?, ?, ?, ?, ?, NULL, ?, datetime('now'))
+       VALUES (?, ?, ?, ?, ?, NULL, ?, ${SQL_NOW})
        ON CONFLICT(draft_id, measured_date) DO UPDATE SET
          topic_id = excluded.topic_id,
          naver_post_url = excluded.naver_post_url,
          sympathy_count = excluded.sympathy_count,
          comment_count = excluded.comment_count,
-         measured_at = datetime('now')`
+         measured_at = ${SQL_NOW}`
     )
     .run(target.draftId, target.topicId, target.url, sympathy, comment, measuredDate);
 }
@@ -496,7 +497,7 @@ function getMetricsCollectionStatus(): MetricsCollectionStatus {
        WHERE kind = 'publish'
          AND status = 'failed'
          AND message LIKE '성과 수집%'
-         AND created_at >= datetime('now', '-7 days')`
+         AND created_at >= ${sqlSince("-7 days")}`
     )
     .get() as { cnt: number };
   const target = db()

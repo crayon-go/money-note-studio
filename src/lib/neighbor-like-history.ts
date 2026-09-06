@@ -1,4 +1,5 @@
 import { db } from "./db";
+import { SQL_NOW } from "./kst";
 
 export type LikeHistorySource = "feed" | "search";
 export type LikeHistoryStatus = "liked" | "already-liked" | "skipped" | "failed";
@@ -48,13 +49,13 @@ export function recordLikeHistory(input: LikeHistoryInput): void {
     .prepare(
       `INSERT INTO neighbor_like_history
          (source, blog_id, log_no, post_url, keyword, status, message, liked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+       VALUES (?, ?, ?, ?, ?, ?, ?, ${SQL_NOW})
        ON CONFLICT(source, blog_id, log_no) DO UPDATE SET
          post_url = excluded.post_url,
          keyword = excluded.keyword,
          status = excluded.status,
          message = excluded.message,
-         liked_at = datetime('now', 'localtime')`
+         liked_at = ${SQL_NOW}`
     )
     .run(input.source, input.blogId, input.logNo, input.postUrl, input.keyword ?? null, input.status, input.message ?? null);
 }

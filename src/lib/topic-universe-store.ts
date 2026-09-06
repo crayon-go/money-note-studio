@@ -1,4 +1,5 @@
 import type Database from "better-sqlite3";
+import { SQL_NOW } from "./kst";
 import {
   extractBodyIntro,
   normalizeIntroForCompare,
@@ -229,7 +230,7 @@ export function upsertContentEntity(conn: Database.Database, candidate: EntityCa
   if (existing) {
     conn.prepare(
       `UPDATE content_entities
-       SET canonical_name = ?, aliases = ?, source = ?, last_seen_at = CURRENT_TIMESTAMP
+       SET canonical_name = ?, aliases = ?, source = ?, last_seen_at = ${SQL_NOW}
        WHERE id = ?`
     ).run(candidate.canonicalName, JSON.stringify(aliases), source, existing.id);
     return existing.id;
@@ -268,7 +269,7 @@ export function insertTopicBlueprint(
        structure_archetype = excluded.structure_archetype,
        fingerprint = excluded.fingerprint,
        visual_plan = excluded.visual_plan,
-       updated_at = CURRENT_TIMESTAMP`
+       updated_at = ${SQL_NOW}`
   ).run(
     topicId,
     entityId,

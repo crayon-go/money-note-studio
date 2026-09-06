@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { logOperation } from "@/lib/operation-log";
 import { canTransitionTopicStatus, isTopicStatus, reviewCompletionIssues } from "@/lib/topic-state";
+import { SQL_NOW } from "@/lib/kst";
 
 export async function PATCH(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
@@ -54,7 +55,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
         `UPDATE publish_schedules
          SET status = 'submitted',
              error_message = NULL,
-             submitted_at = COALESCE(submitted_at, datetime('now'))
+             submitted_at = COALESCE(submitted_at, ${SQL_NOW})
          WHERE status = 'submitted_unverified'
            AND draft_id IN (SELECT id FROM drafts WHERE topic_id = ?)`
       )

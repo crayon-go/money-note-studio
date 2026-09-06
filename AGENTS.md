@@ -37,6 +37,11 @@ This version has breaking changes — APIs, conventions, and file structure may 
   **자동 발행에는 검토 단계가 없다.** `autopilot_skip_review`(검토 없이 예약 등록 체크박스)도 지웠다 — 자동 발행은 사람이 안 볼 때 도는 것이라 끌 수 있게 두면 글은 쌓이는데 발행은 0건인 상태가 조용히 이어진다. 승격이 무검사라는 뜻은 아니다: `promoteReviewToDone()`은 여전히 품질 게이트(`reviewCompletionIssues`) 통과분만 올리고 미달분은 `review`에 남는다. 두 설정이 되살아나면 `scripts/test.ts`가 실패한다.
 - **블로그 이름·태그라인·계정 ID를 코드에 쓰지 않는다.** 저장소를 공개할 예정이다. 브랜드 문구는 `NEXT_PUBLIC_BLOG_NAME`/`NEXT_PUBLIC_BLOG_TAGLINE`(→`brand.ts`), 계정 ID는 `NAVER_BLOG_ID` 또는 DB 설정(→`blog-id.ts`)에서만 온다. 주석·테스트·문서에도 실제 값을 남기지 않는다.
 - **자격증명을 로그·커밋에 남기지 않는다.** 네이버 id/pw는 `.playwright-session/credential.enc`에 AES-256-GCM으로 암호화돼 있고 키는 `credential.key`(0600) 또는 `NAVER_CREDENTIAL_KEY`다. `.env.local`, `/data/`, `/.playwright-session/`, `/backups/`는 gitignore 대상이다. 값을 출력할 일이 있으면 마스킹한다.
+- **시각을 `src/lib/kst.ts` 밖에서 만들지 않는다(2026-09-06).** DB의 모든 시각 컬럼은 **KST 문자열**(`YYYY-MM-DD HH:MM:SS`)이고, 그것을 만드는 자리는 `kst.ts` 하나다 — SQL에는 `SQL_NOW`/`SQL_TODAY`/`SQL_JULIAN_NOW`/`SQL_SINCE`/`sqlSince()`, JS에는 `kstStamp()`/`kstDateKey()`, 읽을 때는 `parseKstStamp()`. `CURRENT_TIMESTAMP`·`datetime('now')`·`toISOString()`을 저장 값으로 쓰지 않는다(`scripts/test.ts`의 계약 테스트가 `kst.ts`·`migrations.ts` 밖에서 이 형태를 발견하면 실패한다). 반대로 **JSON 응답은 ISO-8601(`Z`)을 유지한다** — 경계는 DB이고, 응답까지 문자열로 바꾸면 화면이 두 포맷을 구분해야 한다.
+
+  기준이 셋이던 시절(UTC DEFAULT · 일부 `localtime` · 예약만 ISO-Z)에 같은 댓글 사건이 `search_comment_history`에는 `05:38`, `neighbor_comment_attempt_history`에는 `14:38`로 남아 **보호조치를 되짚을 때 순서를 잘못 읽었다.** 날짜로 자르는 자리(`substr(scheduled_at,1,10)`·`toISOString().slice(0,10)`)는 KST 00:00~09:00에 하루를 앞당겨 세기까지 했다. `'localtime'`을 쓰고 `'+9 hours'`를 쓰지 않는 이유는 JS 경로(`new Date()`·`getHours()`·07~21시 슬롯·네이버 예약 폼)가 전부 기계 지역 시각이기 때문이다 — 기계에 맞추면 DB와 JS가 한 번에 정렬된다.
+
+  저장된 값은 migration v7(`kst-timestamps`)이 옮겼다. **v7은 멱등이 아니다**(두 번 적용하면 18시간이 밀린다) — 되돌리는 테스트가 값을 원복하지 않고 버전 행만 지우는 이유다. 이미 KST였던 컬럼(`neighbor_request_history`·`neighbor_like_history`·`neighbor_comment_attempt_history`·`account_events`·`auto_run_history`)과 날짜·`HH:MM`만 든 값, 네이버에서 긁어온 시각은 변환 대상이 아니다.
 - **`Math.random()`으로 발행 시각을 정하지 않는다.** 스케줄은 재계산 시 같은 결과가 나와야 이월이 안정적이다. 날짜 기반 결정적 해시를 쓴다(`isRestDay()` 패턴).
 - **운영 수치를 코드에 하드코딩하지 않는다.** 사용자 요구사항이다("개수는 내가 지정할거야"). 발행량·이웃 신청수·간격·추가 대기 시간·상한·재시도 금지 기간은 전부 설정 레지스트리를 통한다. `?? 30`·`?? 20`·`>= 8`·`500` 같은 리터럴이 이웃 러너와 라우트에 남으면 안 된다.
 - **설정 화면에 ms와 전문용어를 쓰지 않는다.** 시간 단위는 초·분·시·일만 노출한다(ms 변환은 `automation-pace.ts` 안에서만 한다). 라벨·도움말에 "지터"·"쿨다운"·"백오프"처럼 읽는 사람이 사전을 찾아야 하는 말을 넣지 않는다. `scripts/test.ts`의 레지스트리 계약 테스트가 둘 다 단정으로 막는다.
@@ -67,7 +72,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 | `recordAccountEvent()` 누락 | 사건이 안 남아도 작업은 성공한다. 보호조치가 걸린 뒤 "그 시각에 무엇을 하고 있었나"를 되짚을 자리가 사라진다(`account_events`가 유일한 기록이다) |
 | `neighbor-job.ts`의 `syncAcceptedNeighbors()` 호출 | 신청은 계속 되고 이력도 쌓이는데 전부 `requested`로 남아 **수락률이 0으로 보인다.** 루틴을 걷어낸 뒤 이 호출이 어느 경로에도 없던 동안 신청을 하루 100건(네이버 상한)까지 올렸다 |
 | `publish_register_per_run` 상한 제거 | 예약이 쌓인 날 한 실행이 수십 건을 몰아 올린다. 등록은 성공하고 로그도 조용하다 |
-| 시각 컬럼의 기준 시간대 | 테이블 DEFAULT는 전부 `CURRENT_TIMESTAMP`(**UTC**)인데 명시적으로 `datetime('now','localtime')`(**KST**)을 넘기는 자리가 18곳이다. 같은 사건이 `operation_logs`에서는 UTC, `neighbor_request_history`·`account_events`에서는 KST로 남아 **화면끼리 9시간 어긋난다.** 크래시도 경고도 없고, 사고를 되짚을 때 순서를 잘못 읽게 만든다. 새 시각 컬럼은 `datetime('now','localtime')`을 명시한다 |
+| `kst.ts`를 지나지 않는 시각 | `CURRENT_TIMESTAMP`·`datetime('now')` 하나만 섞여도 그 컬럼만 **UTC로 9시간 어긋난다.** 크래시도 경고도 없이 화면끼리 순서가 뒤집힌다(위 "시각을 `kst.ts` 밖에서 만들지 않는다" 참고). 테이블 DEFAULT는 여전히 `CURRENT_TIMESTAMP`이므로 **INSERT에서 시각 컬럼을 생략하면** 그 행만 UTC가 된다 |
 
 키 집합 일치(`CATEGORY_OPTIONS`/`CATEGORY_GUIDES`/`CATEGORY_THEMES`, `EXPERIENCE_PROFILES`/`EXPERIENCE_ARCHETYPES`, `TopicIntent`/`INTENT_LABELS`/`ANGLES`/`INTENT_PATTERNS`)는 사람이 지키는 규칙으로 두지 않는다. `scripts/test.ts`의 단정으로 고정한다.
 

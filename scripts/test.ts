@@ -249,6 +249,17 @@ import {
 import { autoRunStatus } from "../src/lib/auto-run-status";
 import { DEFAULT_COMMENT_TEMPLATES, DEFAULT_NEIGHBOR_MESSAGES, parseTemplateList, stringifyTemplateList } from "../src/lib/neighbor-templates";
 import { DIFFICULTY_LABELS } from "../src/lib/utils";
+import {
+  kstDateKey,
+  kstStamp,
+  parseKstStamp,
+  SQL_JULIAN_NOW,
+  SQL_NOW,
+  SQL_SINCE,
+  SQL_SINCE_DATE,
+  SQL_TODAY,
+  sqlSince,
+} from "../src/lib/kst";
 
 type TestFn = () => void | Promise<void>;
 
@@ -266,6 +277,9 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "migrations: rolls back v4 while preserving v1~v3", fn: testMigrationVersion4Rollback },
   { name: "migrations: rolls back v5 while preserving v1~v4", fn: testMigrationVersion5Rollback },
   { name: "migrations: rolls back v6 while preserving v1~v5", fn: testMigrationVersion6Rollback },
+  { name: "migrations: v7 moves stored timestamps to KST without touching KST columns", fn: testMigrationVersion7ConvertsToKst },
+  { name: "migrations: rolls back v7 while preserving v1~v6", fn: testMigrationVersion7Rollback },
+  { name: "time: every stored timestamp goes through the KST helpers", fn: testKstTimestampContract },
   { name: "migrations: v5 rename keeps rows and accepts the warn status", fn: testMigrationVersion5KeepsRows },
   { name: "migrations: rejects a future schema version", fn: testMigrationFutureVersion },
   { name: "migrations: rejects a version gap", fn: testMigrationVersionGap },
@@ -517,7 +531,7 @@ async function testMigrationFreshDatabase() {
     migrateDatabase(conn, { beforeRecordVersion: (version) => recordedVersions.push(version) });
 
     const versions = conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all();
-    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5, 6]);
+    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5, 6, 7]);
     assert.deepEqual(versions, [
       { version: 1, name: "baseline" },
       { version: 2, name: "content-blueprints" },
@@ -525,6 +539,7 @@ async function testMigrationFreshDatabase() {
       { version: 4, name: "neighbor-auto-run-history" },
       { version: 5, name: "auto-run-history" },
       { version: 6, name: "account-events" },
+      { version: 7, name: "kst-timestamps" },
     ]);
     const tables = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -769,7 +784,7 @@ function testMigrationVersion2Upgrade() {
     assert.deepEqual(draft, { title: "v2 draft", generation_choices: null });
     assert.deepEqual(
       conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }]
     );
   } finally {
     conn.close();
@@ -782,7 +797,7 @@ function testMigrationIdempotence() {
     conn.pragma("foreign_keys = ON");
     migrateDatabase(conn);
     migrateDatabase(conn);
-    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 6);
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 7);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM settings WHERE key = 'daily_publish_count'").get() as { count: number }).count, 1);
   } finally {
     conn.close();
@@ -937,6 +952,120 @@ function testMigrationVersion6Rollback() {
 }
 
 /**
+ * v7은 저장된 시각을 KST로 옮긴다.
+ *
+ * 기대값을 `+9시간`으로 박지 않고 SQLite에게 되묻는다 — `'localtime'`은 기기 지역 시각이므로
+ * KST가 아닌 기기에서 돌리면 숫자를 박은 단정만 깨지고 정작 검증하려던 계약은 안 보인다.
+ *
+ * 함께 보는 것이 **움직이지 않아야 하는 값**이다. 이미 KST로 적혀 있던 컬럼에 한 번 더 더하면
+ * 9시간이 앞으로 밀리고, 그건 사고를 되짚는 순서를 다시 망가뜨린다.
+ */
+function testMigrationVersion7ConvertsToKst() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion6(conn);
+
+    const utcStamp = "2026-08-11 05:38:50";
+    const isoStamp = "2026-09-10T05:40:00.000Z";
+    const kstStampAlready = "2026-08-11 14:38:50";
+    const localOf = (value: string) =>
+      (conn.prepare("SELECT datetime(?, 'localtime') AS at").get(value) as { at: string }).at;
+
+    conn.prepare("INSERT INTO operation_logs (kind, status, message, created_at) VALUES ('publish', 'ok', 'v7', ?)").run(utcStamp);
+    conn.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('v7_probe', '1', ?)").run(utcStamp);
+    conn.prepare("INSERT INTO topics (title, category, created_at) VALUES ('v7', 'test', ?)").run(utcStamp);
+    conn.prepare("INSERT INTO drafts (topic_id, title, generated_at) VALUES (1, 'v7', ?)").run(utcStamp);
+    conn
+      .prepare(
+        `INSERT INTO publish_schedules (draft_id, scheduled_at, slot_kind, status, submitted_at)
+         VALUES (1, ?, 'morning', 'submitted', ?)`
+      )
+      .run(isoStamp, utcStamp);
+    // 이미 KST인 컬럼 — 손대면 안 된다.
+    conn
+      .prepare(
+        `INSERT INTO neighbor_like_history (source, blog_id, log_no, post_url, status, liked_at)
+         VALUES ('feed', 'v7', '1', 'u', 'liked', ?)`
+      )
+      .run(kstStampAlready);
+    // 네이버가 준 날짜 문자열 — 시각 성분이 없어서 대상이 아니다(씌우면 없던 시각이 생긴다).
+    conn
+      .prepare(
+        `INSERT INTO neighbor_comment_history (blog_id, post_url, post_published_at, comment_text)
+         VALUES ('v7', 'u', '2026-08-11', 'c')`
+      )
+      .run();
+
+    migrateDatabase(conn);
+
+    const one = <T>(sql: string) => conn.prepare(sql).get() as T;
+    assert.equal(one<{ at: string }>("SELECT created_at AS at FROM operation_logs").at, localOf(utcStamp));
+    assert.equal(
+      one<{ at: string }>("SELECT updated_at AS at FROM settings WHERE key = 'v7_probe'").at,
+      localOf(utcStamp)
+    );
+    assert.equal(one<{ at: string }>("SELECT created_at AS at FROM topics WHERE id = 1").at, localOf(utcStamp));
+    assert.equal(one<{ at: string }>("SELECT generated_at AS at FROM drafts WHERE id = 1").at, localOf(utcStamp));
+    const schedule = one<{ scheduledAt: string; submittedAt: string }>(
+      "SELECT scheduled_at AS scheduledAt, submitted_at AS submittedAt FROM publish_schedules WHERE draft_id = 1"
+    );
+    // ISO-Z는 형식까지 정규화된다 — 같은 컬럼을 문자열로 자르는 화면이 UTC 날짜를 읽고 있었다.
+    assert.equal(schedule.scheduledAt, localOf(isoStamp));
+    assert.ok(!schedule.scheduledAt.includes("T"), "ISO-Z가 남으면 substr로 날짜를 자르는 화면이 다시 어긋난다");
+    assert.equal(schedule.submittedAt, localOf(utcStamp));
+
+    assert.equal(
+      one<{ at: string }>("SELECT liked_at AS at FROM neighbor_like_history WHERE blog_id = 'v7'").at,
+      kstStampAlready,
+      "이미 KST인 컬럼을 또 변환하면 9시간이 앞으로 밀린다"
+    );
+    assert.equal(
+      one<{ at: string }>("SELECT post_published_at AS at FROM neighbor_comment_history WHERE blog_id = 'v7'").at,
+      "2026-08-11",
+      "날짜만 든 값에 localtime을 씌우면 없던 시각이 생긴다"
+    );
+  } finally {
+    conn.close();
+  }
+}
+
+/**
+ * v7이 실패하면 v1~6이 남고 값도 그대로여야 한다. 값이 반쯤 바뀐 채로 남으면 같은 표 안에서
+ * 두 기준이 섞여, 이 마이그레이션이 없애려던 상태보다 나빠진다.
+ */
+function testMigrationVersion7Rollback() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion6(conn);
+    const utcStamp = "2026-08-11 05:38:50";
+    conn.prepare("INSERT INTO operation_logs (kind, status, message, created_at) VALUES ('publish', 'ok', 'v7', ?)").run(utcStamp);
+
+    assert.throws(
+      () => migrateDatabase(conn, {
+        beforeRecordVersion: (version) => {
+          if (version === 7) throw new Error("injected v7 failure");
+        },
+      }),
+      /injected v7 failure/
+    );
+    assert.deepEqual(
+      conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]
+    );
+    assert.equal(
+      (conn.prepare("SELECT created_at AS at FROM operation_logs").get() as { at: string }).at,
+      utcStamp
+    );
+  } finally {
+    conn.close();
+  }
+}
+
+/**
  * 개명은 행을 그대로 옮긴다 — 화면의 "최근 5회"가 이 마이그레이션에서 비면 안 된다.
  * 그리고 새 표는 'warn'을 받는다: 글 발행 자동 운전은 "글은 나갔는데 한 단계가 실패한" 실행이
  * 실제로 나오고, 그걸 failed로 적으면 나간 글이 실패로 보인다.
@@ -1019,9 +1148,9 @@ function testMigrationFutureVersion() {
         name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
-      INSERT INTO schema_migrations (version, name) VALUES (7, 'future');
+      INSERT INTO schema_migrations (version, name) VALUES (8, 'future');
     `);
-    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*7/);
+    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*8/);
     assert.equal(tableExistsForTest(conn, "topics"), false);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 1);
   } finally {
@@ -1140,8 +1269,17 @@ function downgradeTestDatabaseToVersion3(conn: Database.Database): void {
   `);
 }
 
+// v7은 값만 바꾸므로 되돌릴 스키마가 없다 — 버전 기록만 지운다. 값을 UTC로 되돌리지 않는
+// 이유: 이 함수는 "아래 버전에서 위로 올라가는 경로"를 재현하는 테스트 도구이고, v7이 하는 일은
+// 멱등하지 않으므로(두 번 돌면 18시간이 밀린다) 값까지 되돌려 다시 올리면 무엇을 검증하는지가
+// 흐려진다. v7 자체의 변환은 `testMigrationVersion7ConvertsToKst`가 직접 세운 픽스처로 본다.
+function downgradeTestDatabaseToVersion6(conn: Database.Database): void {
+  conn.exec("DELETE FROM schema_migrations WHERE version = 7");
+}
+
 // v6은 표 추가뿐이라 되돌리기가 DROP 하나다.
 function downgradeTestDatabaseToVersion5(conn: Database.Database): void {
+  downgradeTestDatabaseToVersion6(conn);
   conn.exec(`
     DROP TABLE IF EXISTS account_events;
     DELETE FROM schema_migrations WHERE version = 6;
@@ -2295,6 +2433,76 @@ function testHomePureHelpers() {
   assert.deepEqual(filterTopics(topics, "키워드 2", "all", "all").map((item) => item.id), [2]);
   assert.equal(publishStepLabel("fill-title"), "제목 입력");
   assert.ok(publishStepPercent("click-final-publish") > publishStepPercent("navigate"));
+}
+
+/**
+ * 시각 기준은 KST 하나다 — SQL에 UTC "지금"을 직접 쓰는 자리가 다시 생기면 실패한다.
+ *
+ * 이 계약이 사람이 지키는 규칙으로 남아 있던 동안 18곳이 UTC, 몇 곳이 KST가 됐고 같은 사건이
+ * 화면끼리 9시간 어긋났다. 크래시도 경고도 없는 종류라 되짚을 때가 되어서야 드러난다.
+ *
+ * 예외는 둘뿐이다: `kst.ts`(상수를 만드는 곳)와 `migrations.ts`(이미 적용된 옛 CREATE TABLE의
+ * `DEFAULT CURRENT_TIMESTAMP`는 역사라 바꾸지 않는다 — 표를 다시 만들지 않으면 지울 수 없고,
+ * 대신 어느 쓰기 경로도 기본값에 기대지 않는다).
+ */
+async function testKstTimestampContract() {
+  const root = process.cwd();
+  const allowed = new Set([path.join("src", "lib", "kst.ts"), path.join("src", "lib", "migrations.ts")]);
+  const walk = async (dir: string): Promise<string[]> => {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    const found: string[] = [];
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) found.push(...(await walk(full)));
+      else if (/\.(ts|tsx)$/.test(entry.name)) found.push(full);
+    }
+    return found;
+  };
+  const files = [...(await walk(path.join(root, "src"))), path.join(root, "scripts/backfill-related-posts.ts")];
+  // 주석은 제외한다 — "예전에는 datetime('now')였다"고 적은 설명이 계약을 깨뜨리면 안 된다.
+  const stripComments = (source: string) =>
+    source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+  const forbidden = [
+    /datetime\(\s*'now'\s*(?:,\s*\?)?\s*\)/,
+    /date\(\s*'now'\s*(?:,\s*\?)?\s*\)/,
+    /julianday\(\s*'now'\s*\)/,
+    /CURRENT_TIMESTAMP/,
+  ];
+  let checked = 0;
+  for (const file of files) {
+    const rel = path.relative(root, file);
+    if (allowed.has(rel)) continue;
+    const source = stripComments(await fs.readFile(file, "utf8"));
+    checked += 1;
+    for (const pattern of forbidden) {
+      assert.doesNotMatch(
+        source,
+        pattern,
+        `${rel}: 시각은 src/lib/kst.ts의 SQL_NOW·SQL_TODAY·SQL_SINCE·sqlSince()만 지난다(UTC 기준이 섞이면 화면끼리 9시간 어긋난다)`
+      );
+    }
+  }
+  assert.ok(checked > 100, `훑은 파일이 ${checked}개뿐이다 — 경로가 틀렸으면 이 계약이 조용히 통과한다`);
+
+  // 상수 자체도 고정한다. 'localtime'이 빠지면 전부 UTC로 되돌아가고 테스트는 통과한다.
+  for (const value of [SQL_NOW, SQL_TODAY, SQL_JULIAN_NOW, SQL_SINCE, SQL_SINCE_DATE, sqlSince("-7 days")]) {
+    assert.match(value, /'localtime'/, `${value}에 'localtime'이 없으면 UTC로 돌아간다`);
+  }
+  assert.equal(SQL_SINCE, "datetime('now', 'localtime', ?)");
+  assert.equal(sqlSince("-7 days"), "datetime('now', 'localtime', '-7 days')");
+  // 기간을 문자열로 박는 형태는 형태를 좁혀 둔다 — 호출부가 사용자 입력을 넘기면 SQL 주입이다.
+  assert.throws(() => sqlSince("-7 days'); DROP TABLE topics; --"), /허용하지 않는 시각 수정자/);
+  assert.throws(() => sqlSince("어제"), /허용하지 않는 시각 수정자/);
+
+  // 날짜 키는 지역 시각이어야 한다. UTC 기준이면 KST 00:00~09:00에 어제 날짜가 나온다.
+  const dawn = new Date(2026, 8, 6, 1, 5, 0);
+  assert.equal(kstDateKey(dawn), "2026-09-06");
+  assert.equal(kstStamp(dawn), "2026-09-06 01:05:00");
+  assert.equal(kstStamp(new Date(2026, 8, 6, 23, 59, 9)), "2026-09-06 23:59:09");
+  // DB에 든 KST 문자열을 되읽으면 같은 시각이 나와야 한다(공백 형식이 NaN이 되면 화면이 깨진다).
+  assert.equal(kstStamp(parseKstStamp("2026-09-10 14:40:00")), "2026-09-10 14:40:00");
+  assert.equal(parseKstStamp("2026-09-10 14:40:00").getHours(), 14);
+  assert.ok(!Number.isNaN(parseKstStamp("2026-09-10T05:40:00.000Z").getTime()));
 }
 
 async function testHomeModuleBoundaries() {

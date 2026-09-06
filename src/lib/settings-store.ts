@@ -9,6 +9,7 @@
 // 얹는다. 그때까지는 원시 문자열 접근만 제공한다.
 
 import { db } from "./db";
+import { SQL_NOW } from "./kst";
 
 /** 키가 없으면 null. 값의 타입 해석은 호출부(또는 레지스트리)의 책임. */
 export function getSetting(key: string): string | null {
@@ -33,8 +34,8 @@ export function getSettingsMap(keys: readonly string[]): Map<string, string> {
 export function setSetting(key: string, value: string): void {
   db()
     .prepare(
-      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+      `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ${SQL_NOW})
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = ${SQL_NOW}`
     )
     .run(key, value);
 }

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import { breakerMessage, commentPace, failureBreakerThreshold, nextPaceMs } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
+import { SQL_NOW, kstDateKey } from "./kst";
 
 export type BuddySortType = "added" | "updated";
 
@@ -425,7 +426,7 @@ async function extractPublishedAt(scope: Page | import("playwright").Frame): Pro
     const text = document.body.innerText;
     const date = text.match(/20\d{2}[.\-]\s*\d{1,2}[.\-]\s*\d{1,2}/)?.[0]
       ?? text.match(/\d{1,2}시간 전|\d{1,2}분 전|어제/)?.[0]
-      ?? new Date().toISOString().slice(0, 10);
+      ?? kstDateKey();
     return date.replace(/\s+/g, " ");
   });
 }
@@ -589,13 +590,13 @@ function saveCommentHistory(blogId: string, postUrl: string, postLogNo: string |
   db()
     .prepare(
       `INSERT INTO neighbor_comment_history (blog_id, post_log_no, post_url, post_published_at, comment_text, commented_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now'))
+       VALUES (?, ?, ?, ?, ?, ${SQL_NOW})
        ON CONFLICT(blog_id) DO UPDATE SET
          post_log_no = excluded.post_log_no,
          post_url = excluded.post_url,
          post_published_at = excluded.post_published_at,
          comment_text = excluded.comment_text,
-         commented_at = datetime('now')`
+         commented_at = ${SQL_NOW}`
     )
     .run(blogId, postLogNo, postUrl, postPublishedAt, commentText);
 }
