@@ -172,7 +172,7 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     default: "",
     group: "blog",
     label: "네이버 블로그 ID",
-    help: "blog.naver.com/{ID}의 ID. 비우면 .env.local의 NAVER_BLOG_ID를 쓴다. 둘 다 비면 발행·지표 수집이 시작 단계에서 멈춘다.",
+    help: "blog.naver.com/{ID}의 ID. 비우면 .env.local의 NAVER_BLOG_ID를 쓴다. 둘 다 비면 발행이 시작 단계에서 멈춘다.",
   },
 
   // ── 발행 ──────────────────────────────────────────────────────────────
@@ -591,49 +591,6 @@ export const SETTING_DEFS: readonly SettingDef[] = [
 
   // ── 자동 실행 주기 (서버 부팅 시 읽힘) ─────────────────────────────────
   {
-    key: "metrics_collect_after_hour",
-    type: "int",
-    default: 5,
-    min: 0,
-    max: 23,
-    group: "ticker",
-    label: "성과 수집 시작 시각(시)",
-    restartRequired: true,
-  },
-  {
-    key: "metrics_collect_after_minute",
-    type: "int",
-    default: 30,
-    min: 0,
-    max: 59,
-    group: "ticker",
-    label: "성과 수집 시작 시각(분)",
-    restartRequired: true,
-  },
-  {
-    key: "metrics_collect_timeout_min",
-    type: "int",
-    default: 45,
-    min: 5,
-    max: 240,
-    group: "ticker",
-    label: "성과 수집 제한 시간",
-    unit: "분",
-    restartRequired: true,
-    help: "이 시간을 넘기면 실패로 처리하고 네이버 작업 순서를 놓아준다. 수집이 멈춘 채 매달려 발행·로그인까지 막는 상황을 막는다.",
-  },
-  {
-    key: "metrics_tick_min",
-    type: "int",
-    default: 10,
-    min: 1,
-    max: 120,
-    group: "ticker",
-    label: "성과 수집 확인 주기",
-    unit: "분",
-    restartRequired: true,
-  },
-  {
     key: "status_sync_interval_min",
     type: "int",
     default: 5,
@@ -725,14 +682,6 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     group: "internal",
     internal: true,
     label: "자동 운전 마지막 실행일",
-  },
-  {
-    key: "metrics_collect_last_success_date",
-    type: "string",
-    default: "",
-    group: "internal",
-    internal: true,
-    label: "성과 수집 마지막 성공일",
   },
 
   // ── 이웃 자동화 자동실행 (이웃 자동화 화면의 각 패널에서 다룬다) ─────────

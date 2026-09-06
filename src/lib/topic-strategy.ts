@@ -56,13 +56,6 @@ export interface ExistingTopicSignal {
   category: string;
 }
 
-export interface PerformanceKeywordSignal {
-  keyword: string;
-  posts: number;
-  avgSympathy: number;
-  avgComment: number;
-}
-
 export interface TopicStrategyResult {
   intent: TopicIntent;
   cluster: string;
@@ -72,18 +65,22 @@ export interface TopicStrategyResult {
   reason: string;
 }
 
-export type TopicStrategyKind = "trend" | "longtail" | "performance" | "evergreen" | "experiment";
+// `performance`(성과확장형)는 2026-09-06에 뺐다 — 내 블로그 공감·댓글이 붙은 키워드를 확장하는
+// 유형이었는데, 성과 수집을 걷어내면서 신호가 사라졌다. DB에 남은 옛 주제의 `topic_strategy`에는
+// 그 값이 그대로 있을 수 있으니 화면은 모르는 값을 그대로 보여 준다(topic-card.tsx).
+export type TopicStrategyKind = "trend" | "longtail" | "evergreen" | "experiment";
 
 export interface TopicCompetitionSignal {
   opportunityScore: number;
   summary: string;
 }
 
+// 성과확장형이 갖던 15%는 트렌드·롱테일이 나눠 받았다 — 성과 키워드는 결국 "이미 반응이 있던
+// 소재를 다른 각도로"였고, 그 역할에 가장 가까운 것이 자동완성 롱테일이다.
 export const TOPIC_STRATEGY_PORTFOLIO: { strategy: TopicStrategyKind; label: string; weight: number }[] = [
-  { strategy: "trend", label: "트렌드형", weight: 0.3 },
+  { strategy: "trend", label: "트렌드형", weight: 0.35 },
   { strategy: "evergreen", label: "상시검색형", weight: 0.3 },
-  { strategy: "longtail", label: "롱테일형", weight: 0.2 },
-  { strategy: "performance", label: "성과확장형", weight: 0.15 },
+  { strategy: "longtail", label: "롱테일형", weight: 0.3 },
   { strategy: "experiment", label: "실험형", weight: 0.05 },
 ];
 
@@ -171,7 +168,6 @@ export function scoreTopicSuggestion(input: {
   rationale?: string;
   trends: TopicSignal[];
   longtails: string[];
-  topKeywords: PerformanceKeywordSignal[];
   existing: ExistingTopicSignal[];
   competition?: TopicCompetitionSignal | null;
 }): TopicStrategyResult {
@@ -181,7 +177,6 @@ export function scoreTopicSuggestion(input: {
 
   const trendHit = input.trends.find((t) => includesSignal(haystack, t.text));
   const autocompleteHit = input.longtails.find((k) => includesSignal(haystack, k));
-  const performanceHit = input.topKeywords.find((k) => includesSignal(haystack, k.keyword));
 
   let score = 50;
   const sources: string[] = [];
@@ -196,11 +191,6 @@ export function scoreTopicSuggestion(input: {
     score += 12;
     sources.push("autocomplete");
     reasons.push(`자동완성: ${autocompleteHit}`);
-  }
-  if (performanceHit) {
-    score += 10 + Math.min(12, Math.round(performanceHit.avgSympathy + performanceHit.avgComment * 1.5));
-    sources.push("performance");
-    reasons.push(`성과확장: ${performanceHit.keyword} (평균 공감 ${performanceHit.avgSympathy}, 댓글 ${performanceHit.avgComment})`);
   }
   if (intent !== "general") score += 8;
   if (input.rationale?.trim()) score += 4;
@@ -221,7 +211,6 @@ export function scoreTopicSuggestion(input: {
   const strategy = classifyTopicStrategy({
     trend: Boolean(trendHit),
     autocomplete: Boolean(autocompleteHit),
-    performance: Boolean(performanceHit),
     intent,
     competition: input.competition ?? null,
   });
@@ -238,11 +227,9 @@ export function scoreTopicSuggestion(input: {
 function classifyTopicStrategy(input: {
   trend: boolean;
   autocomplete: boolean;
-  performance: boolean;
   intent: TopicIntent;
   competition: TopicCompetitionSignal | null;
 }): TopicStrategyKind {
-  if (input.performance) return "performance";
   if (input.trend && (input.competition?.opportunityScore ?? 50) >= 35) return "trend";
   if (input.autocomplete && input.intent !== "general") return "longtail";
   if (input.intent === "outlook" || input.intent === "impact") return "experiment";
@@ -250,7 +237,7 @@ function classifyTopicStrategy(input: {
 }
 
 // 카테고리별 정원(limit). 숫자를 주면 모든 카테고리에 같은 값,
-// 맵을 주면 카테고리별로 다른 값(성과 기반 차등 배분 — CATEGORY_SUGGEST_WEIGHTS).
+// 맵을 주면 카테고리별로 다른 값(카테고리 가중치 — CATEGORY_SUGGEST_WEIGHTS).
 export type PerCategoryLimit = number | Readonly<Record<string, number>>;
 
 export function resolveCategoryLimit(limit: PerCategoryLimit, category: string): number {

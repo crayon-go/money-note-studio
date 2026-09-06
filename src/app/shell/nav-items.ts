@@ -3,7 +3,6 @@ import {
   Lightbulb,
   CalendarClock,
   Users,
-  BarChart3,
   ShieldAlert,
   Settings,
   type LucideIcon,
@@ -34,7 +33,6 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { href: "/#topics", label: "주제·초안", icon: Lightbulb, match: "exact" },
   { href: "/#queue", label: "발행 큐", icon: CalendarClock, match: "exact" },
   { href: "/neighbors", label: "이웃 자동화", icon: Users, match: "prefix" },
-  { href: "/#metrics", label: "지표", icon: BarChart3, match: "exact" },
   { href: "/account", label: "계정 보호", icon: ShieldAlert, match: "prefix" },
   { href: "/settings", label: "설정", icon: Settings, match: "prefix" },
 ] as const;

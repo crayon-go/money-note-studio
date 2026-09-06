@@ -36,12 +36,7 @@ import { isAccountLevelCommentBlock, pickCommentTemplate } from "../src/lib/nave
 import { normalizePostIdentity, recordLikeHistory } from "../src/lib/neighbor-like-history";
 import { hasRecentSearchCommentForBlog, recordCommentAttempt } from "../src/lib/neighbor-comment-attempt-history";
 import { getNeighborActivitySummary } from "../src/lib/neighbor-activity-summary";
-import { getLatestCreatorAdvisorSnapshot, parseCreatorAdvisorText, saveCreatorAdvisorArticleMetrics, saveCreatorAdvisorDetailSnapshot, saveCreatorAdvisorSnapshot } from "../src/lib/creator-advisor";
-import { CREATOR_ADVISOR_CATEGORY } from "../src/lib/creator-advisor-category";
 import { getAutopilotPreview } from "../src/lib/autopilot";
-import { publishedTargetOrderSql } from "../src/lib/post-metrics";
-import { classifyCluster } from "../src/lib/topic-clusters";
-import { scoreInflowKeyword } from "../src/lib/inflow-keyword-opportunities";
 import { scoreRelatedPost } from "../src/lib/related-posts";
 import { findNearDuplicate } from "../src/lib/topic-dedupe";
 import { analyzeImageQuality, scoreImageQualityItem } from "../src/lib/image-quality";
@@ -271,6 +266,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "migrations: upgrades an unversioned partial database through v3 without data loss", fn: testMigrationLegacyDatabase },
   { name: "migrations: upgrades v2 through v3 without data loss", fn: testMigrationVersion2Upgrade },
   { name: "migrations: is idempotent", fn: testMigrationIdempotence },
+  { name: "migrations: v8 drops the metrics tables and their settings", fn: testMigrationVersion8DropsMetricsTables },
   { name: "migrations: rolls back all v1 changes on failure", fn: testMigrationRollback },
   { name: "migrations: rolls back v2 while preserving an existing v1", fn: testMigrationVersion2Rollback },
   { name: "migrations: rolls back v3 while preserving an existing v2", fn: testMigrationVersion3Rollback },
@@ -343,18 +339,10 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "likes: already-liked posts are detected by button state, not DB history", fn: testLikeDedupeUsesButtonState },
   { name: "neighbor-comment-attempt-history: records search comment cooldown", fn: testNeighborCommentAttemptHistory },
   { name: "neighbor-activity-summary: aggregates recent activity", fn: testNeighborActivitySummary },
-  { name: "creator-advisor: parses snapshot text", fn: testCreatorAdvisorParser },
-  { name: "creator-advisor: stores latest snapshot", fn: testCreatorAdvisorStorage },
-  { name: "creator-advisor: stores detail snapshot", fn: testCreatorAdvisorDetailStorage },
-  { name: "creator-advisor: stores article metrics", fn: testCreatorAdvisorArticleMetricsStorage },
   { name: "autopilot: builds preview", fn: testAutopilotPreview },
-  { name: "post-metrics: prioritizes unmeasured targets", fn: testPostMetricsTargetOrder },
-  { name: "autopilot: preview exposes metrics coverage", fn: testAutopilotPreviewMetrics },
   { name: "autopilot: preview carries the daily-count target basis", fn: testAutopilotPreviewTargetBasis },
   { name: "scheduler: next publishing day opening subtracts existing reservations", fn: testNextPublishDayOpening },
   { name: "autopilot: target comes from the daily publish count only", fn: testAutopilotTargetContracts },
-  { name: "topic-clusters: classifies cluster recommendation", fn: testTopicClusterClassification },
-  { name: "inflow-keywords: scores keyword opportunity", fn: testInflowKeywordScoring },
   { name: "related-posts: scores internal link candidates", fn: testRelatedPostScoring },
   { name: "topic-dedupe: blocks near duplicates, allows adjacent topics", fn: testTopicDedupe },
   { name: "image-quality: scores image slots", fn: testImageQuality },
@@ -479,14 +467,7 @@ const MIGRATION_TABLES = [
   "neighbor_request_history",
   "neighbor_like_history",
   "neighbor_routines",
-  "post_metrics",
-  "creator_advisor_snapshots",
-  "creator_advisor_daily_metrics",
-  "creator_advisor_referrer_domains",
-  "creator_advisor_trend_keywords",
-  "creator_advisor_article_metrics",
   "related_link_usage",
-  "search_exposure_checks",
   "keyword_volume_cache",
   "content_entities",
   "topic_blueprints",
@@ -531,7 +512,7 @@ async function testMigrationFreshDatabase() {
     migrateDatabase(conn, { beforeRecordVersion: (version) => recordedVersions.push(version) });
 
     const versions = conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version").all();
-    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5, 6, 7]);
+    assert.deepEqual(recordedVersions, [1, 2, 3, 4, 5, 6, 7, 8]);
     assert.deepEqual(versions, [
       { version: 1, name: "baseline" },
       { version: 2, name: "content-blueprints" },
@@ -540,6 +521,7 @@ async function testMigrationFreshDatabase() {
       { version: 5, name: "auto-run-history" },
       { version: 6, name: "account-events" },
       { version: 7, name: "kst-timestamps" },
+      { version: 8, name: "drop-metrics" },
     ]);
     const tables = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -555,10 +537,9 @@ async function testMigrationFreshDatabase() {
     const indexes = conn
       .prepare("SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'idx_%'")
       .all() as { name: string }[];
-    assert.equal(indexes.length, 20);
+    assert.equal(indexes.length, 16);
     const setting = conn.prepare("SELECT value FROM settings WHERE key = 'daily_publish_count'").get() as { value: string };
     assert.equal(setting.value, "3");
-    assert.ok(tables.some((row) => row.name === "search_exposure_checks"));
     assert.ok(tables.some((row) => row.name === "keyword_volume_cache"));
   } finally {
     conn.close();
@@ -784,7 +765,7 @@ function testMigrationVersion2Upgrade() {
     assert.deepEqual(draft, { title: "v2 draft", generation_choices: null });
     assert.deepEqual(
       conn.prepare("SELECT version FROM schema_migrations ORDER BY version").all(),
-      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }]
+      [{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }]
     );
   } finally {
     conn.close();
@@ -797,7 +778,7 @@ function testMigrationIdempotence() {
     conn.pragma("foreign_keys = ON");
     migrateDatabase(conn);
     migrateDatabase(conn);
-    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 7);
+    assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 8);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM settings WHERE key = 'daily_publish_count'").get() as { count: number }).count, 1);
   } finally {
     conn.close();
@@ -1139,6 +1120,71 @@ function testMigrationRollback() {
   }
 }
 
+/**
+ * v8은 성과 수집 표 7개와 설정 키 5개를 지운다. 새 DB에는 처음부터 없으므로, 옛 DB를 흉내 내
+ * 표와 설정을 직접 만들어 놓고 v8이 정말 지우는지 본다. 지우지 못하면 검증기(`version >= 8`)가
+ * 먼저 막아야 하므로 그 경로도 함께 확인한다 — 죽은 표가 조용히 남는 것이 이 테스트가 막는 일이다.
+ */
+function testMigrationVersion8DropsMetricsTables() {
+  const conn = new Database(":memory:");
+  try {
+    conn.pragma("foreign_keys = ON");
+    migrateDatabase(conn);
+    downgradeTestDatabaseToVersion7(conn);
+    conn.exec(`
+      CREATE TABLE post_metrics (id INTEGER PRIMARY KEY, draft_id INTEGER, measured_date TEXT);
+      CREATE INDEX idx_post_metrics_draft ON post_metrics(draft_id, measured_date);
+      CREATE TABLE creator_advisor_snapshots (id INTEGER PRIMARY KEY, fetched_at TEXT);
+      CREATE TABLE creator_advisor_daily_metrics (measured_date TEXT PRIMARY KEY);
+      CREATE TABLE creator_advisor_referrer_domains (measured_date TEXT, referrer_domain TEXT);
+      CREATE TABLE creator_advisor_trend_keywords (measured_date TEXT, query TEXT);
+      CREATE TABLE creator_advisor_article_metrics (post_url TEXT, measured_date TEXT);
+      CREATE TABLE search_exposure_checks (id INTEGER PRIMARY KEY, draft_id INTEGER);
+      INSERT INTO post_metrics (draft_id, measured_date) VALUES (1, '2026-09-06');
+    `);
+    conn
+      .prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run("metrics_collect_last_success_date", "2026-09-06", "2026-09-06 05:41:47");
+    conn
+      .prepare("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run("metrics_tick_min", "10", "2026-09-06 05:41:47");
+
+    // 표가 남아 있는 상태로 v8 기록만 있으면 검증기가 막는다.
+    conn.exec("INSERT INTO schema_migrations (version, name) VALUES (8, 'drop-metrics')");
+    assert.throws(() => migrateDatabase(conn), /v8에서 지운 표 post_metrics/);
+    conn.exec("DELETE FROM schema_migrations WHERE version = 8");
+
+    migrateDatabase(conn);
+    for (const table of [
+      "post_metrics",
+      "creator_advisor_snapshots",
+      "creator_advisor_daily_metrics",
+      "creator_advisor_referrer_domains",
+      "creator_advisor_trend_keywords",
+      "creator_advisor_article_metrics",
+      "search_exposure_checks",
+    ]) {
+      assert.equal(tableExistsForTest(conn, table), false, `${table}이(가) 남아 있다`);
+    }
+    assert.equal(
+      conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_post_metrics_draft'").get(),
+      undefined
+    );
+    assert.equal(
+      (conn.prepare("SELECT COUNT(*) AS count FROM settings WHERE key LIKE 'metrics_%'").get() as { count: number }).count,
+      0
+    );
+    assert.equal(
+      (conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 8").get() as { count: number }).count,
+      1
+    );
+    // 관련글 분배 표는 성과가 아니다 — 남아 있어야 한다.
+    assert.equal(tableExistsForTest(conn, "related_link_usage"), true);
+  } finally {
+    conn.close();
+  }
+}
+
 function testMigrationFutureVersion() {
   const conn = new Database(":memory:");
   try {
@@ -1148,9 +1194,9 @@ function testMigrationFutureVersion() {
         name TEXT NOT NULL,
         applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
       );
-      INSERT INTO schema_migrations (version, name) VALUES (8, 'future');
+      INSERT INTO schema_migrations (version, name) VALUES (9, 'future');
     `);
-    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*8/);
+    assert.throws(() => migrateDatabase(conn), /미래 데이터베이스 버전.*9/);
     assert.equal(tableExistsForTest(conn, "topics"), false);
     assert.equal((conn.prepare("SELECT COUNT(*) AS count FROM schema_migrations").get() as { count: number }).count, 1);
   } finally {
@@ -1274,7 +1320,15 @@ function downgradeTestDatabaseToVersion3(conn: Database.Database): void {
 // 멱등하지 않으므로(두 번 돌면 18시간이 밀린다) 값까지 되돌려 다시 올리면 무엇을 검증하는지가
 // 흐려진다. v7 자체의 변환은 `testMigrationVersion7ConvertsToKst`가 직접 세운 픽스처로 본다.
 function downgradeTestDatabaseToVersion6(conn: Database.Database): void {
+  downgradeTestDatabaseToVersion7(conn);
   conn.exec("DELETE FROM schema_migrations WHERE version = 7");
+}
+
+// v8은 표를 지우기만 한다. 되돌릴 때 표를 다시 만들지 않는 이유: baseline도 그 표를 더 이상
+// 만들지 않으므로 "v7 상태"는 표가 있는 상태가 아니라 **버전 행이 없는 상태**다. v8이 실제로
+// 지우는지는 `testMigrationVersion8DropsMetricsTables`가 옛 표를 직접 만들어 본다.
+function downgradeTestDatabaseToVersion7(conn: Database.Database): void {
+  conn.exec("DELETE FROM schema_migrations WHERE version = 8");
 }
 
 // v6은 표 추가뿐이라 되돌리기가 DROP 하나다.
@@ -2541,9 +2595,9 @@ async function testHomeModuleBoundaries() {
 // 네이버를 조작하는 모든 진입점이 `ensureNaverSession()`을 거치는지 확인한다.
 //
 // 왜 소스 텍스트 검사인가: 세션 만료는 **예외로 나타나지 않는 경우가 있다.** 만료된
-// 쿠키로 Creator Advisor를 긁으면 로그인 페이지가 200으로 돌아와 "유입 0건"이 되고,
-// 성과 수집은 글 500개를 순회하며 전부 실패로 기록한다. 즉 보증이 빠진 경로는 크래시가
-// 아니라 "지표가 0인 정상 응답"으로 보인다 — 런타임 테스트로는 잡히지 않는 종류다.
+// 쿠키로 네이버 페이지를 긁으면 로그인 페이지가 200으로 돌아와 "결과 0건"이 된다(성과 수집이
+// 있던 시절 글 500개를 순회하며 전부 실패로 기록한 적이 있다). 즉 보증이 빠진 경로는
+// 크래시가 아니라 "0건인 정상 응답"으로 보인다 — 런타임 테스트로는 잡히지 않는 종류다.
 //
 // 새 진입점을 추가하면서 이걸 빼먹는 걸 막는 게 목적이라, 목록을 여기 명시해 둔다.
 async function testNaverSessionGuardCoverage() {
@@ -2554,9 +2608,6 @@ async function testNaverSessionGuardCoverage() {
     ["src/lib/neighbor-job.ts", "이웃 자동화 job(라우트 5개가 이걸 지난다)"],
     ["src/lib/naver-worker.ts", "예약 발행 워커"],
     ["src/app/api/publish/preflight/route.ts", "발행 사전 점검"],
-    ["src/app/api/metrics/collect/route.ts", "성과 수집(수동)"],
-    ["src/app/api/metrics/creator-advisor/route.ts", "Creator Advisor 수집(수동)"],
-    ["src/lib/metrics-collect-ticker.ts", "성과 자동 수집(만료 시 사후 재시도)"],
     ["scripts/naver-publish.ts", "발행 CLI"],
     ["scripts/naver-collect-categories.ts", "카테고리 수집 CLI"],
   ];
@@ -2752,10 +2803,6 @@ function testTopicStrategyScoring() {
     rationale: "자동완성에서 비교 의도가 확인됨",
     trends: [SAMPLE_TREND_ITEM],
     longtails: ["파킹통장 금리", "파킹통장 한도", "파킹통장 이자"],
-    // **제목과 겹치지 않는 성과 키워드를 일부러 고른다.** 겹치면 `classifyTopicStrategy()`가
-    // `performance`를 먼저 반환해(그게 맨 앞 분기다) 트렌드 경로를 못 본다. 성과 확장은
-    // 아래에서 따로 단정한다.
-    topKeywords: [{ keyword: "청약 가점", posts: 1, avgSympathy: 5, avgComment: 1 }],
     existing: [
       { title: "파킹통장 한도 확인하고 나눠 넣은 기록", keyword: "파킹통장 한도", category: SAMPLE_CATEGORY_ALT },
     ],
@@ -2768,21 +2815,6 @@ function testTopicStrategyScoring() {
   assert.match(result.source, /autocomplete/);
   assert.ok(result.score >= 70);
 
-  // 성과 키워드가 제목과 겹치면 전략이 `performance`로 승격된다 — 이미 조회수가 확인된
-  // 키워드를 확장하는 편이 새 트렌드를 쫓는 것보다 확실하다는 판단이 코드에 있다.
-  const expansion = scoreTopicSuggestion({
-    title: SAMPLE_TITLE,
-    keyword: SAMPLE_KEYWORD,
-    category: SAMPLE_CATEGORY_ALT,
-    trends: [SAMPLE_TREND_ITEM],
-    longtails: [],
-    topKeywords: [{ keyword: SAMPLE_KEYWORD, posts: 3, avgSympathy: 6, avgComment: 2 }],
-    existing: [],
-    competition: null,
-  });
-  assert.equal(expansion.strategy, "performance");
-  assert.match(expansion.source, /performance/);
-
   // 아무 신호도 없으면 상시검색형으로 떨어진다(폴백). `source`는 "llm"이 된다 —
   // 추천 근거가 LLM 판단뿐이라는 뜻이라 대시보드에서 구분이 필요하다.
   const bare = scoreTopicSuggestion({
@@ -2791,7 +2823,6 @@ function testTopicStrategyScoring() {
     category: SAMPLE_CATEGORY,
     trends: [],
     longtails: [],
-    topKeywords: [],
     existing: [],
     competition: null,
   });
@@ -2807,7 +2838,6 @@ function testTopicStrategyScoring() {
     category: SAMPLE_CATEGORY_ALT,
     trends: [SAMPLE_TREND_ITEM],
     longtails: [],
-    topKeywords: [],
     existing: [
       { title: "파킹통장 금리 비교해본 결과", keyword: SAMPLE_KEYWORD, category: SAMPLE_CATEGORY_ALT },
       { title: "파킹통장 어디가 나은지 비교", keyword: "파킹통장 비교", category: SAMPLE_CATEGORY_ALT },
@@ -3553,102 +3583,6 @@ function testNeighborActivitySummary() {
   conn.prepare("DELETE FROM neighbor_comment_attempt_history WHERE blog_id = ?").run("summary_comment_blog");
 }
 
-function testCreatorAdvisorParser() {
-  const parsed = parseCreatorAdvisorText([
-    "오늘의 주요 현황 실시간 2026. 06. 28. 조회수 2 검색 유입수 2",
-    "실시간 조회수 순위 1위 다른 실시간 글 1",
-    "어제의 주요 데이터 2026. 06. 27. 조회수 19 방문횟수 17 순방문자수 16 예상수익 0 0 원",
-    "어제 급상승 콘텐츠",
-    "1위 기준금리 인하와 예금 금리, 파킹통장에 미치는 영향 2026. 06. 08. 15:20 조회 3",
-  ].join(" "));
-  assert.equal(parsed.todayViews, 2);
-  assert.equal(parsed.todaySearchInflow, 2);
-  assert.equal(parsed.yesterdayViews, 19);
-  assert.equal(parsed.yesterdayVisitors, 16);
-  assert.equal(parsed.yesterdayEstimatedRevenue, 0);
-  // 제목에 쉼표가 들어간 픽스처를 고른 이유: 제목 경계를 쉼표로 끊으면 안 된다.
-  assert.equal(parsed.topContents[0].title, "기준금리 인하와 예금 금리, 파킹통장에 미치는 영향");
-  assert.equal(parsed.topContents[0].views, 3);
-
-  // 2026-07 실측 사고 케이스: 실시간 순위(날짜 없는 "N위 제목 숫자")가 급상승 섹션보다
-  // 앞에 있고 라벨이 "지난 달 급상승 콘텐츠"였다. 실시간 1위부터 급상승 1위의 날짜까지가
-  // 통째로 제목으로 파싱되어 UI가 깨졌다 — 섹션 분리와 제목 경계 제한을 검증한다.
-  const monthly = parseCreatorAdvisorText([
-    "실시간 조회수 순위 1위 전세대출 금리 비교하는 법과 서류 정리 1 2위 종합소득세 신고 대상 5가지 1",
-    "어제의 주요 데이터 2026. 07. 02. 조회수 40 방문횟수 40 순방문자수 40 예상수익 - - 원",
-    "지난 달 급상승 콘텐츠",
-    "1위 기준금리 인하와 예금 금리, 파킹통장에 미치는 영향 2026. 06. 08. 15:20 조회 34 new",
-    "2위 청년도약계좌 조건과 신청 방법 알아봐요 2026. 06. 10. 11:20 조회 17 new",
-  ].join(" "));
-  assert.equal(monthly.topContents[0].title, "기준금리 인하와 예금 금리, 파킹통장에 미치는 영향");
-  assert.equal(monthly.topContents[0].views, 34);
-  assert.equal(monthly.topContents[1].title, "청년도약계좌 조건과 신청 방법 알아봐요");
-  assert.equal(monthly.yesterdayViews, 40);
-}
-
-function testCreatorAdvisorStorage() {
-  const conn = db();
-  const id = saveCreatorAdvisorSnapshot({
-    ok: true,
-    fetchedAt: new Date().toISOString(),
-    finalUrl: "https://creator-advisor.naver.com/naver_blog/testblog",
-    todayViews: 11,
-    todaySearchInflow: 7,
-    yesterdayViews: 20,
-    yesterdayVisitors: 18,
-    yesterdayEstimatedRevenue: 3,
-    topContents: [{ rank: 1, title: "테스트 콘텐츠", views: 5 }],
-  });
-  assert.ok(id);
-  const latest = getLatestCreatorAdvisorSnapshot();
-  assert.equal(latest?.id, id);
-  assert.equal(latest?.todayViews, 11);
-  assert.equal(latest?.topContents[0]?.title, "테스트 콘텐츠");
-  conn.prepare("DELETE FROM creator_advisor_snapshots WHERE id = ?").run(id);
-}
-
-function testCreatorAdvisorDetailStorage() {
-  const conn = db();
-  const day = "2099-01-01";
-  conn.prepare("DELETE FROM creator_advisor_daily_metrics WHERE measured_date = ?").run(day);
-  conn.prepare("DELETE FROM creator_advisor_referrer_domains WHERE measured_date = ?").run(day);
-  conn.prepare("DELETE FROM creator_advisor_trend_keywords WHERE measured_date = ?").run(day);
-  saveCreatorAdvisorDetailSnapshot({
-    ok: true,
-    fetchedAt: new Date().toISOString(),
-    startDate: day,
-    endDate: day,
-    dailyMetrics: [{ date: day, views: 19, visits: 17, visitors: 16, avgDuration: 100 }],
-    referrers: [{ measuredDate: day, referrerDomain: "Daum_모바일", isSearchEngine: false, ratio: 0.5 }],
-    // 카테고리 라벨을 리터럴로 쓰지 않는다 — 수집·조회가 어긋나면 저장은 되고 조회만
-    // 빈 배열이 되는 조용한 실패라, 픽스처가 `CREATOR_ADVISOR_CATEGORY`를 그대로 타야
-    // 프로브로 라벨을 확정한 뒤에도 이 왕복 검사가 유효하다.
-    trendKeywords: [{ measuredDate: day, category: CREATOR_ADVISOR_CATEGORY, query: "기준금리", rank: 1, rankChange: null, ratio: 0.1 }],
-  });
-  const daily = conn.prepare("SELECT views FROM creator_advisor_daily_metrics WHERE measured_date = ?").get(day) as { views: number };
-  const ref = conn.prepare("SELECT ratio FROM creator_advisor_referrer_domains WHERE measured_date = ? AND referrer_domain = ?").get(day, "Daum_모바일") as { ratio: number };
-  const trend = conn.prepare("SELECT rank FROM creator_advisor_trend_keywords WHERE measured_date = ? AND category = ? AND query = ?").get(day, CREATOR_ADVISOR_CATEGORY, "기준금리") as { rank: number };
-  assert.equal(daily.views, 19);
-  assert.equal(ref.ratio, 0.5);
-  assert.equal(trend.rank, 1);
-  conn.prepare("DELETE FROM creator_advisor_daily_metrics WHERE measured_date = ?").run(day);
-  conn.prepare("DELETE FROM creator_advisor_referrer_domains WHERE measured_date = ?").run(day);
-  conn.prepare("DELETE FROM creator_advisor_trend_keywords WHERE measured_date = ?").run(day);
-}
-
-function testCreatorAdvisorArticleMetricsStorage() {
-  const conn = db();
-  const url = "http://blog.naver.com/testblog/9999999999";
-  conn.prepare("DELETE FROM creator_advisor_article_metrics WHERE post_url = ?").run(url);
-  saveCreatorAdvisorArticleMetrics([
-    { draftId: 999999, postUrl: url, measuredDate: "2099-01-02", views: 3, averageDuration: 42, likeCount: 1 },
-  ], new Date().toISOString());
-  const row = conn.prepare("SELECT views, average_duration AS averageDuration FROM creator_advisor_article_metrics WHERE post_url = ? AND measured_date = ?").get(url, "2099-01-02") as { views: number; averageDuration: number };
-  assert.equal(row.views, 3);
-  assert.equal(row.averageDuration, 42);
-  conn.prepare("DELETE FROM creator_advisor_article_metrics WHERE post_url = ?").run(url);
-}
-
 function testAutopilotPreview() {
   const preview = getAutopilotPreview();
   assert.equal(typeof preview.publishCandidates, "number");
@@ -3659,20 +3593,6 @@ function testAutopilotPreview() {
   assert.ok(preview.nextSteps.length > 0);
 }
 
-function testPostMetricsTargetOrder() {
-  const sql = publishedTargetOrderSql();
-  assert.match(sql, /lastMeasuredAt IS NULL/);
-  assert.match(sql, /julianday\(COALESCE\(lastMeasuredAt/);
-}
-
-function testAutopilotPreviewMetrics() {
-  const preview = getAutopilotPreview();
-  assert.equal(typeof preview.metricsCoverage, "number");
-  assert.equal(typeof preview.measuredPosts, "number");
-  assert.equal(typeof preview.publishedWithUrl, "number");
-}
-
-// 만들 개수의 근거가 미리보기에 그대로 실려야 한다 — 화면이 "왜 이 개수인가"를 설명하는 자리다.
 function testAutopilotPreviewTargetBasis() {
   const preview = getAutopilotPreview();
   assert.equal(preview.dailyPublishCount, intSetting("daily_publish_count"));
@@ -3753,18 +3673,6 @@ async function testAutopilotTargetContracts() {
   assert.match(control, /하루 발행 건수/, "생성 개수의 근거가 화면에 없다");
 }
 
-function testTopicClusterClassification() {
-  assert.equal(classifyCluster({ published: 1, scheduled: 0, queued: 0, avgSympathy: 6, avgComment: 0 }), "expand");
-  assert.equal(classifyCluster({ published: 0, scheduled: 2, queued: 1, avgSympathy: 0, avgComment: 0 }), "watch");
-  assert.equal(classifyCluster({ published: 2, scheduled: 0, queued: 0, avgSympathy: 1, avgComment: 0 }), "maintain");
-}
-
-function testInflowKeywordScoring() {
-  const high = scoreInflowKeyword({ rank: 2, rankChange: 10, ratio: 0.001, existingTopics: 0, publishedTopics: 0 });
-  const low = scoreInflowKeyword({ rank: 18, rankChange: -5, ratio: 0.0001, existingTopics: 4, publishedTopics: 3 });
-  assert.ok(high > low);
-}
-
 function testTopicDedupe() {
   const existing = [
     { title: "파킹통장 금리와 이자 지급일, 하루만 맡겨도 되는 이유", keyword: "파킹통장 금리" },
@@ -3789,9 +3697,12 @@ function testTopicDedupe() {
 }
 
 function testRelatedPostScoring() {
-  const strong = scoreRelatedPost({ sameCluster: true, usedCount: 0, sympathyCount: 10, commentCount: 2, articleViews: 4 });
-  const weak = scoreRelatedPost({ sameCluster: false, usedCount: 5, sympathyCount: 0, commentCount: 0, articleViews: 0 });
+  const strong = scoreRelatedPost({ sameCluster: true, usedCount: 0 });
+  const weak = scoreRelatedPost({ sameCluster: false, usedCount: 5 });
   assert.ok(strong > weak);
+  // 같은 클러스터(+28)는 노출 감점 상한(-24)보다 크다 — 많이 쓰인 같은 소재군 글이 처음 쓰이는
+  // 다른 소재군 글보다 앞선다. 반대가 되면 관련글이 소재와 무관하게 순환만 한다.
+  assert.ok(scoreRelatedPost({ sameCluster: true, usedCount: 10 }) > scoreRelatedPost({ sameCluster: false, usedCount: 0 }));
 }
 
 function testImageQuality() {
@@ -5004,7 +4915,7 @@ function testTopicDiversityScoring() {
 
 function testTopicDiversityPortfolio() {
   const candidates: DiversityCandidate<string>[] = [];
-  const strategies = ["trend", "evergreen", "longtail", "performance", "experiment"] as const;
+  const strategies = ["trend", "evergreen", "longtail", "experiment"] as const;
   let index = 0;
   for (const category of ["category-a", "category-b"]) {
     for (const strategy of strategies) {
@@ -5063,7 +4974,7 @@ function testTopicDiversityDeterminism() {
 }
 
 function testTopicDiversitySyntheticPool() {
-  const strategies = ["trend", "evergreen", "longtail", "performance", "experiment"] as const;
+  const strategies = ["trend", "evergreen", "longtail", "experiment"] as const;
   const candidates = Array.from({ length: 70 }, (_, index) => {
     const category = `category-${index % 5}`;
     return diversityCandidate(index, 100 - (index % 11), index, {

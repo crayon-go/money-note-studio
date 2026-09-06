@@ -25,9 +25,6 @@ interface AutopilotPreview {
   nextPublishDay: string | null;
   nextDayTaken: number;
   nextDayOpen: number;
-  metricsCoverage: number;
-  measuredPosts: number;
-  publishedWithUrl: number;
   warnings: string[];
   nextSteps: string[];
   plan: AutopilotPlanStep[];
@@ -297,7 +294,7 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
         <Badge tone={preview.running ? "info" : "neutral"}>{preview.running ? "실행 중" : "대기"}</Badge>
       </div>
       {/* 공용 `StatTile`을 쓰지 않는다 — 그건 값이 24px인 KPI 타일이라 한 줄에 4개가
-          놓이는 페이지 폭을 전제한다. 여기는 320px 팝오버에 6개를 3열로 넣어야 해서
+          놓이는 페이지 폭을 전제한다. 여기는 320px 팝오버에 5개를 3열로 넣어야 해서
           타일 하나가 그 폭을 다 먹는다. 대신 같은 규칙(라벨 `ink-mid` · 값 `tabular
           font-mono`)만 지킨다. */}
       <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
@@ -308,7 +305,6 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
         <PreviewStat label="검토" value={preview.review} />
         <PreviewStat label="예약대기" value={preview.reviewDone} />
         <PreviewStat label="예약됨" value={preview.scheduled} />
-        <PreviewStat label="성과" value={`${preview.metricsCoverage}%`} />
       </div>
       {preview.plan?.length > 0 ? (
         <div className="mt-2 space-y-1.5">

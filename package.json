@@ -18,9 +18,7 @@
     "naver:categories": "tsx --env-file=.env.local scripts/naver-collect-categories.ts",
     "naver:verify-categories": "tsx --env-file=.env.local scripts/verify-categories.ts",
     "naver:publish": "tsx --env-file=.env.local scripts/naver-publish.ts",
-    "probe:advisor": "tsx --env-file=.env.local scripts/probe-advisor-api.ts",
-    "probe:trends": "tsx --env-file=.env.local scripts/probe-trends.ts",
-    "probe:categories": "tsx --env-file=.env.local scripts/probe-creator-categories.ts"
+    "probe:trends": "tsx --env-file=.env.local scripts/probe-trends.ts"
   },
   "dependencies": {
     "@anthropic-ai/bedrock-sdk": "^0.29.1",

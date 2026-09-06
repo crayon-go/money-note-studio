@@ -3,12 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { AutopilotControl } from "./autopilot-control";
-import { MetricsPanel } from "./metrics-panel";
 import { NaverSessionControl } from "./naver-session-control";
 import {
   buildDashboardStats,
   DashboardSummary,
-  InflowOpportunityPanel,
   TopicClusterMap,
 } from "./home/dashboard-panels";
 import { BatchDraftButton } from "./home/batch-draft-button";
@@ -27,7 +25,6 @@ import {
 import { TopicSections } from "./home/topic-sections";
 import type {
   CreatingState,
-  InflowKeywordOpportunity,
   PublishCardProgress,
   Status,
   TopicClusterSummary,
@@ -120,7 +117,6 @@ export default function HomeClient({
   const [statusFilter, setStatusFilter] = useState<Status | "all">("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [clusters, setClusters] = useState<TopicClusterSummary[]>([]);
-  const [inflowOpportunities, setInflowOpportunities] = useState<InflowKeywordOpportunity[]>([]);
   const [publishProgressMap, setPublishProgressMap] = useState<Map<number, PublishCardProgress>>(
     () => new Map()
   );
@@ -152,17 +148,6 @@ export default function HomeClient({
       if (!res.ok) return;
       const data = (await res.json()) as { clusters?: TopicClusterSummary[] };
       setClusters(Array.isArray(data.clusters) ? data.clusters : []);
-    } catch {
-      // ignore
-    }
-  }
-
-  async function fetchInflowOpportunities() {
-    try {
-      const res = await fetch("/api/topics/inflow-opportunities", { cache: "no-store" });
-      if (!res.ok) return;
-      const data = (await res.json()) as { opportunities?: InflowKeywordOpportunity[] };
-      setInflowOpportunities(Array.isArray(data.opportunities) ? data.opportunities : []);
     } catch {
       // ignore
     }
@@ -442,7 +427,6 @@ export default function HomeClient({
       if (ids?.length) markIdsAsNew(ids);
       await fetchTopics();
       await fetchClusters();
-      await fetchInflowOpportunities();
     } catch (err) {
       setSuggestError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -456,7 +440,6 @@ export default function HomeClient({
     clearNewMark(topicId);
     await fetch(`/api/topics/${topicId}`, { method: "DELETE" });
     await fetchClusters();
-    await fetchInflowOpportunities();
   }
 
   async function revertScheduled(topicId: number) {
@@ -472,13 +455,11 @@ export default function HomeClient({
     }
     await fetchTopics();
     await fetchClusters();
-    await fetchInflowOpportunities();
   }
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void fetchClusters();
-      void fetchInflowOpportunities();
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
@@ -794,7 +775,6 @@ export default function HomeClient({
         <DashboardSummary stats={dashboardStats} />
         <AutoRunPanel />
         <TopicClusterMap clusters={clusters} />
-        <InflowOpportunityPanel opportunities={inflowOpportunities} />
         {/* 사이드바의 `/#topics`가 도착하는 자리. **`scroll-mt`가 필요하다** — 상태 바가
             `sticky top-0`이라 앵커로 점프하면 섹션 머리글이 그 아래로 숨는다. */}
         <div id="topics" className="scroll-mt-16 space-y-8">
@@ -844,10 +824,6 @@ export default function HomeClient({
             onRevertScheduled={revertScheduled}
             onDelete={(topicId, status) => setConfirmDelete({ topicId, status })}
           />
-        </div>
-        {/* 사이드바의 `/#metrics` 도착지. */}
-        <div id="metrics" className="scroll-mt-16">
-          <MetricsPanel />
         </div>
       </main>
 

@@ -36,27 +36,8 @@ export interface TopicClusterSummary {
   review: number;
   scheduled: number;
   published: number;
-  totalSympathy: number;
-  totalComment: number;
-  avgSympathy: number;
-  avgComment: number;
   latestCreatedAt: string | null;
   sampleTitles: string[];
-  recommendation: "expand" | "maintain" | "watch";
-}
-
-export interface InflowKeywordOpportunity {
-  query: string;
-  rank: number | null;
-  rankChange: number | null;
-  ratio: number | null;
-  score: number;
-  cluster: string;
-  existingTopics: number;
-  publishedTopics: number;
-  scheduledTopics: number;
-  reason: string;
-  suggestedAngles: string[];
 }
 
 export type Status = TopicRow["status"];

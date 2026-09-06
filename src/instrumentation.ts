@@ -18,8 +18,5 @@ export async function register() {
     // 자동 운전 (autopilot) — 매일 설정 시각에 추천→생성→검수→예약 발행 (1분 간격 체크)
     const { startAutopilotTicker } = await import("./lib/autopilot");
     startAutopilotTicker();
-    // 성과 자동 수집 — 매일 05:30 이후 Creator Advisor + 공감/댓글 + 조회수 백필
-    const { startMetricsCollectTicker } = await import("./lib/metrics-collect-ticker");
-    startMetricsCollectTicker();
   }
 }

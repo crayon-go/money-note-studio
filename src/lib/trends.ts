@@ -6,8 +6,6 @@
 //   2) 네이버 뉴스 검색 API — 최근 3일 기사 제목에서 소재 구절 추출(최신성)
 //   3) 네이버 검색광고 키워드 도구 — 카테고리 대표어의 월간 검색량(실수요)
 //   4) Google Trends relatedQueries — 금융 seed의 급상승 연관어
-//   ※ Creator Advisor 유입검색어(`creator-finance`)는 내 블로그 지표라 별도 경로
-//     (creator-advisor.ts)로 수집하고, suggest 라우트에서 이 유니언에 합쳐 넣는다.
 //   ※ 자동완성(롱테일 확장)은 카테고리/소재별로 호출하므로 naver-autocomplete.ts로 분리.
 //
 // **이 모듈은 Playwright를 쓰지 않는다.** 복제 원본에는 쇼핑인사이트 인기검색어 소스가
@@ -34,8 +32,7 @@ export interface TrendItem {
     | "datalab-trend"
     | "google"
     | "searchad"
-    | "naver-news"
-    | "creator-finance";
+    | "naver-news";
   text: string; // 검색어/키워드
   meta?: string; // 부가 정보 (순위·추세 등)
 }

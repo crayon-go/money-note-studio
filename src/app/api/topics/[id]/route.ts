@@ -71,7 +71,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
   // status를 'review_done' 등으로 되돌릴 때, 이 draft의 예약 row는 삭제한다.
   // 운영 기록은 operation_logs에 남기고, publish_schedules는 draft_id UNIQUE 때문에 재예약 전 비워야 한다.
   // 'scheduled' 상태로 전환할 때 row를 만드는 건 publish/schedule 라우트가 담당.
-  // 'published'는 발행 URL/제출 시각/성과 수집의 기준이므로 schedule row를 보존한다.
+  // 'published'는 발행 URL/제출 시각의 기준이므로 schedule row를 보존한다.
   if (body.status && body.status !== "scheduled" && body.status !== "published") {
     conn
       .prepare(

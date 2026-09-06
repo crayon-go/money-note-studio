@@ -4,7 +4,7 @@ import type * as React from "react";
 import { useId, useRef } from "react";
 import { cn } from "@/lib/utils";
 
-// 탭. 이웃 자동화 화면(신청·하트·댓글·이력)과 지표 화면에서 쓴다.
+// 탭. 이웃 자동화 화면(신청·하트·댓글·이력)에서 쓴다.
 //
 // **키보드 조작을 직접 구현한다.** WAI-ARIA 탭 패턴은 방향키로 탭 사이를 이동하고
 // Home/End로 양 끝으로 간다. `<button>`을 나열만 하면 Tab 키로 탭 하나하나를 지나야

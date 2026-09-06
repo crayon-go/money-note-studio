@@ -66,7 +66,7 @@ This version has breaking changes — APIs, conventions, and file structure may 
 | `SHOT_TYPE_GUIDE` 키 누락 | 사진은 나오고 로그도 조용한데 **그 컷만** 일반 구도로 폴백해 본문 사진이 서로 닮는다. DB에 이미 저장된 구버전 청사진이 만든 토큰(`close-up`·`overhead`…)까지 남겨 둔 이유가 이것이다 |
 | `CATEGORY_THEMES` 누락 | `theme-coverage.ts`가 `[]`를 반환해 **그 카테고리만** 테마 로테이션을 잃는다 |
 | `WEAK_TOKENS` 미교체 | 패턴어가 strong 토큰으로 남아 정상 주제가 중복으로 차단된다 |
-| 블로그 ID 빈 문자열 | `html.includes("blog.naver.com/")`가 아무 블로그에나 매칭돼 전부 "검색 노출됨"으로 기록. 관련글 링크는 `blog.naver.com//123`이 된다. 두 곳 모두 가드가 있으니 지우지 말 것 |
+| 블로그 ID 빈 문자열 | 관련글 링크가 `blog.naver.com//123`으로 조립돼 본문에 깨진 URL이 들어간다. `normalizePostUrl()`이 ID가 비면 원본을 그대로 두는 가드가 있으니 지우지 말 것 |
 | `naver-comment-ai.ts`의 SKIP 목록 | 금융 정상 주제(`분양`·`대출`)를 스팸으로 취급하면 정상 이웃 글을 스킵한다 |
 | `naver-page-state.ts`의 보호조치 문구·URL 패턴 | 보호조치 화면을 못 알아보면 **로그인 오류로 오분류**돼 "자격증명을 다시 저장하세요"가 안내되고, 그 조치가 잠금을 풀어 걸린 계정에 로그인을 더 밀어넣는다. 판정 순서(보호조치 → 캡차)까지 계약이다 |
 | `recordAccountEvent()` 누락 | 사건이 안 남아도 작업은 성공한다. 보호조치가 걸린 뒤 "그 시각에 무엇을 하고 있었나"를 되짚을 자리가 사라진다(`account_events`가 유일한 기록이다) |

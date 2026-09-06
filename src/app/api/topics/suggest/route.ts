@@ -13,9 +13,6 @@ import {
 } from "@/lib/anthropic";
 import { getTrends, filterTrends, type TrendItem } from "@/lib/trends";
 import { expandSeeds, sampleRandom } from "@/lib/naver-autocomplete";
-import { getMetricsSummary } from "@/lib/post-metrics";
-import { getLatestCreatorAdvisorSnapshot, getRecentCreatorAdvisorTrendKeywords } from "@/lib/creator-advisor";
-import { CREATOR_ADVISOR_CATEGORY } from "@/lib/creator-advisor-category";
 import { financeCalendarPromptLines, financeCalendarSeeds } from "@/lib/finance-calendar";
 import { findReplacementChars } from "@/lib/markdown";
 import { backfillPostUrls } from "@/lib/post-url-backfill";
@@ -141,17 +138,11 @@ export async function POST(req: Request) {
     })
   );
 
-  // 성과 좋은 키워드 — 공감·댓글이 붙은 소재를 더 발굴하도록 프롬프트에 주입.
-  const topKeywords = getMetricsSummary()
-    .byKeyword.filter((k) => k.totalSympathy > 0 || k.totalComment > 0)
-    .slice(0, 10)
-    .map((k) => ({ keyword: k.keyword, posts: k.posts, avgSympathy: k.avgSympathy, avgComment: k.avgComment }));
-  const creatorTopContents = (getLatestCreatorAdvisorSnapshot()?.topContents ?? []).slice(0, 5);
-  const creatorInflowKeywords = getRecentCreatorAdvisorTrendKeywords(12);
-  const strategySignals: TrendItem[] = [
-    ...(trends?.items ?? []),
-    ...creatorInflowKeywords.map((text) => ({ source: "creator-finance" as TrendItem["source"], text, meta: `Creator Advisor ${CREATOR_ADVISOR_CATEGORY} 유입검색어` })),
-  ];
+  // 전략 신호는 외부 트렌드만이다. 예전에는 내 블로그 성과(공감·댓글이 붙은 키워드, Creator
+  // Advisor 유입검색어)도 섞었는데 2026-09-06에 성과 수집을 걷어냈다 — 한 달 돌린 결과가
+  // 댓글 1~2개 수준이라 추천을 바꿀 신호가 아니었고, 그걸 모으느라 매일 아침 로그인 세션으로
+  // 발행 글 전부를 열어 보는 접촉만 남았다.
+  const strategySignals: TrendItem[] = trends?.items ?? [];
 
   // 2. LLM 호출
   try {
@@ -163,9 +154,6 @@ export async function POST(req: Request) {
         trends,
         longtailByCategory,
         priorityGroupsByCategory,
-        topKeywords,
-        creatorTopContents,
-        creatorInflowKeywords,
         month,
     });
 
@@ -219,7 +207,7 @@ export async function POST(req: Request) {
     for (const s of deduped) {
       const competition = competitionByTitle.get(s.title);
       const volume = volumes.get(normalizeAdKeyword(s.keyword || s.title));
-      const isTrend = hasMatchedTrendSignal(s, targetCategories, strategySignals, longtailByCategory, topKeywords, existing);
+      const isTrend = hasMatchedTrendSignal(s, targetCategories, strategySignals, longtailByCategory, existing);
       if (competition && competition.opportunityScore < 40 && !isTrend) {
         rejected.push({ title: s.title, against: "(경쟁도)", reason: `경쟁 과열 ${competition.opportunityScore}점: ${competition.summary}` });
         continue;
@@ -236,7 +224,6 @@ export async function POST(req: Request) {
       targetCategories,
       strategySignals,
       longtailByCategory,
-      topKeywords,
       existing,
       competitionByTitle.get(s.title)
     ));
@@ -287,7 +274,6 @@ export async function POST(req: Request) {
       targetCategories,
       strategySignals,
       longtailByCategory,
-      topKeywords,
       existing,
       competitionByTitle.get(s.title)
     ));
@@ -321,8 +307,6 @@ export async function POST(req: Request) {
         source: "autocomplete",
         category: cat,
       }))),
-      ...creatorInflowKeywords.map((text) => ({ text, source: "creator-finance" })),
-      ...topKeywords.map((item) => ({ text: item.keyword, source: "performance", meta: item })),
       ...enriched.map((item) => ({
         text: item.suggestion.keyword || item.suggestion.title,
         source: "suggestion",
@@ -436,7 +420,6 @@ function hasMatchedTrendSignal(
   targetCategories: string[],
   trends: TrendItem[],
   longtailByCategory: Record<string, string[]>,
-  topKeywords: { keyword: string; posts: number; avgSympathy: number; avgComment: number }[],
   existing: { title: string; category: string; keyword: string | null }[]
 ): boolean {
   const result = enrichSuggestion(
@@ -444,12 +427,11 @@ function hasMatchedTrendSignal(
     targetCategories,
     trends,
     longtailByCategory,
-    topKeywords,
     existing
   ).strategyResult;
   return result.source
     .split(",")
-    .some((source) => !["autocomplete", "performance", "llm"].includes(source));
+    .some((source) => !["autocomplete", "llm"].includes(source));
 }
 
 interface EnrichedSuggestion {
@@ -469,7 +451,6 @@ function enrichSuggestion(
   targetCategories: string[],
   trends: TrendItem[],
   longtailByCategory: Record<string, string[]>,
-  topKeywords: { keyword: string; posts: number; avgSympathy: number; avgComment: number }[],
   existing: { title: string; category: string; keyword: string | null }[],
   competition?: Awaited<ReturnType<typeof fetchBlogCompetition>>
 ): EnrichedSuggestion {
@@ -481,7 +462,6 @@ function enrichSuggestion(
     rationale: suggestion.rationale,
     trends,
     longtails: longtailByCategory[category] ?? [],
-    topKeywords,
     existing,
     competition,
   });
@@ -575,9 +555,6 @@ interface PromptInput {
   trends: { items: TrendItem[] } | null;
   longtailByCategory: Record<string, string[]>;
   priorityGroupsByCategory: Record<string, string[]>;
-  topKeywords: { keyword: string; posts: number; avgSympathy: number; avgComment: number }[];
-  creatorTopContents: { rank: number; title: string; views: number | null }[];
-  creatorInflowKeywords: string[];
   /** 이번 달(1~12). 금융 일정 캘린더를 고르는 기준. */
   month: number;
 }
@@ -680,27 +657,6 @@ function buildPrompt(input: PromptInput): string {
     }
   }
 
-  // 성과가 좋았던 키워드 — 공감·댓글이 실제로 붙은 소재군을 우선 발굴하도록 유도.
-  // (애드포스트 수익 = 유입이므로, 반응 좋은 소재를 더 파는 게 곧 수익 전략)
-  if (input.topKeywords.length > 0) {
-    lines.push("", "---", "## 성과가 좋았던 키워드 (반응이 많았음 — 비슷한 각도로 더 발굴)");
-    for (const k of input.topKeywords) {
-      lines.push(`- ${k.keyword} (글 ${k.posts}개, 평균 공감 ${k.avgSympathy}, 평균 댓글 ${k.avgComment})`);
-    }
-  }
-
-  if (input.creatorTopContents.length > 0) {
-    lines.push("", "---", "## Creator Advisor 급상승 콘텐츠 (조회가 붙은 실제 글 — 같은 소재를 다른 각도로 확장)");
-    for (const item of input.creatorTopContents) {
-      lines.push(`- ${item.rank}위 ${item.title}${item.views != null ? ` (조회 ${item.views})` : ""}`);
-    }
-  }
-
-  if (input.creatorInflowKeywords.length > 0) {
-    lines.push("", "---", `## Creator Advisor ${CREATOR_ADVISOR_CATEGORY} 인기 유입검색어 (실제 네이버 유입 트렌드)`);
-    lines.push(input.creatorInflowKeywords.join(", "));
-  }
-
   // 최근 다룬 소재 — 완전 차단이 아니라 "각도 바꿔서" 신호.
   lines.push("", "---", "## 최근 다룬 글 (똑같이 ❌, 각도 바꾸면 ⭕)");
   if (input.existing.length === 0) {
@@ -732,19 +688,6 @@ function buildAutocompleteSeeds(
   for (const e of existing) {
     if (e.category === cat && e.keyword) seeds.add(e.keyword);
   }
-
-  // 3) Creator Advisor에서 실제 조회가 붙은 제목의 앞부분을 seed로 재활용한다.
-  //    제목 뒤에 붙는 패턴어(전망·조건·신청…)를 잘라 **소재어만** 남긴다 —
-  //    자동완성 확장은 소재어에 접미어를 붙이는 방식이라 패턴어가 남으면 확장이 안 된다.
-  //
-  //    카테고리 게이트를 두지 않는다. 유입검색어는 12개 카테고리 전부에 유용하다
-  //    (건강 버전은 `cat.includes("몸 건강정보")` 게이트가 있었는데, 그건 꿈 심리 카테고리에
-  //    건강 유입어가 섞이는 걸 막으려던 것이고 금융 12개엔 그런 이질 카테고리가 없다).
-  for (const item of getLatestCreatorAdvisorSnapshot()?.topContents ?? []) {
-    const seed = item.title.split(/[,，]|\s+(전망|원인|방법|조건|신청|비교|정리|총정리)/)[0]?.trim();
-    if (seed && seed.length >= 2) seeds.add(seed);
-  }
-  for (const keyword of getRecentCreatorAdvisorTrendKeywords(8)) seeds.add(keyword);
 
   // 시드가 너무 많으면 랜덤 12개로 (자동완성 호출 수 제한)
   return sampleRandom([...seeds], 12);

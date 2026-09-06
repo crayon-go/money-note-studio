@@ -13,15 +13,12 @@ import type { CreatingState, PublishCardProgress, TopicRow } from "./types";
 const STRATEGY_LABELS: Record<string, string> = {
   trend: "트렌드형",
   longtail: "롱테일형",
-  performance: "성과확장형",
   evergreen: "상시검색형",
   experiment: "실험형",
 };
 
 function sourceLabel(source: string | null): string {
   if (!source) return "추천";
-  if (source.includes("creator")) return "Creator";
-  if (source.includes("performance")) return "성과확장";
   if (source.includes("autocomplete")) return "자동완성";
   if (source.includes("trend") || source.includes("datalab") || source.includes("google")) return "트렌드";
   return "추천";
@@ -31,9 +28,10 @@ function sourceLabel(source: string | null): string {
  * 전략 배지 색.
  *
  * **시장 색(빨강 상승·파랑 하락)과 시스템 색(초록 성공)을 쓰지 않는다.** 전략은
- * 주제를 어떻게 고른 방식이라 좋고 나쁨도, 방향도 없다. 전에는 `trend`가 장미색·
- * `performance`가 초록이었는데, 이 팔레트에서 그러면 "트렌드형 = 상승"·"성과확장형 =
- * 성공"으로 읽힌다. 그래서 의미가 비어 있는 차트 계열 색(chart-1~4)만 돌려 쓴다.
+ * 주제를 어떻게 고른 방식이라 좋고 나쁨도, 방향도 없다. 전에는 `trend`가 장미색이었는데,
+ * 이 팔레트에서 그러면 "트렌드형 = 상승"으로 읽힌다. 그래서 의미가 비어 있는 차트 계열
+ * 색(chart-1~4)만 돌려 쓴다. 옛 주제에 남은 `performance`(성과확장형, 2026-09-06 폐지)는
+ * default로 떨어져 중립색이 된다.
  */
 function strategyBadgeClass(strategy: string | null): string {
   switch (strategy) {
@@ -41,8 +39,6 @@ function strategyBadgeClass(strategy: string | null): string {
       return "bg-chart-3/15 text-chart-3";
     case "longtail":
       return "bg-chart-1/15 text-chart-1";
-    case "performance":
-      return "bg-chart-4/15 text-chart-4";
     case "experiment":
       return "bg-chart-2/15 text-chart-2";
     default:

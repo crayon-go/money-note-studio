@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-const LATEST_VERSION = 7;
+const LATEST_VERSION = 8;
 
 const VERSION_2_TABLES = new Set(["content_entities", "topic_blueprints"]);
 
@@ -48,6 +48,29 @@ const VERSION_5_TABLES = new Set(["auto_run_history"]);
 // v6에서 생기는 테이블 — 계정 보호 기록(`account_events`).
 const VERSION_6_TABLES = new Set(["account_events"]);
 
+// v8에서 **없어지는** 테이블 — 성과 수집(공감·댓글·Creator Advisor·검색 노출 체크). 2026-09-06에
+// 기능을 통째로 걷어냈다. 아래 표들은 baseline(v1)에서도 더 이상 만들지 않으므로 새 DB에는
+// 처음부터 없고, 옛 DB에서는 v8이 지운다. 검증은 반대 방향이다 — v8 이후에 이 표가 **남아 있으면**
+// 실패다(지우는 마이그레이션이 조용히 건너뛰어지면 죽은 표가 영구히 남는다).
+const VERSION_8_DROPPED_TABLES = [
+  "post_metrics",
+  "creator_advisor_snapshots",
+  "creator_advisor_daily_metrics",
+  "creator_advisor_referrer_domains",
+  "creator_advisor_trend_keywords",
+  "creator_advisor_article_metrics",
+  "search_exposure_checks",
+] as const;
+
+// v8이 함께 지우는 설정 키 — 성과 수집 티커의 시각·주기·상한과 마지막 성공일.
+const VERSION_8_DROPPED_SETTINGS = [
+  "metrics_collect_after_hour",
+  "metrics_collect_after_minute",
+  "metrics_collect_timeout_min",
+  "metrics_tick_min",
+  "metrics_collect_last_success_date",
+] as const;
+
 const VERSION_3_COLUMNS: Record<string, string[]> = {
   drafts: ["generation_choices"],
 };
@@ -86,14 +109,7 @@ const REQUIRED_COLUMNS: Record<string, string[]> = {
   neighbor_request_history: ["blog_id", "keyword", "status", "requested_at", "accepted_at"],
   neighbor_like_history: ["id", "source", "blog_id", "log_no", "post_url", "keyword", "status", "message", "liked_at"],
   neighbor_routines: ["id", "run_at_hour", "run_at_minute", "steps", "enabled", "last_run_date", "created_at"],
-  post_metrics: ["id", "draft_id", "topic_id", "naver_post_url", "sympathy_count", "comment_count", "view_count", "measured_date", "measured_at"],
-  creator_advisor_snapshots: ["id", "fetched_at", "final_url", "today_views", "today_search_inflow", "yesterday_views", "yesterday_visitors", "yesterday_estimated_revenue", "top_contents"],
-  creator_advisor_daily_metrics: ["measured_date", "views", "visits", "visitors", "avg_duration", "fetched_at"],
-  creator_advisor_referrer_domains: ["measured_date", "referrer_domain", "is_search_engine", "ratio", "fetched_at"],
-  creator_advisor_trend_keywords: ["measured_date", "category", "query", "rank", "rank_change", "ratio", "fetched_at"],
-  creator_advisor_article_metrics: ["draft_id", "post_url", "measured_date", "views", "average_duration", "like_count", "fetched_at"],
   related_link_usage: ["draft_id", "used_count", "last_used_at"],
-  search_exposure_checks: ["id", "draft_id", "naver_post_url", "query", "exposed", "checked_date", "checked_at"],
   keyword_volume_cache: ["keyword", "monthly_pc", "monthly_mobile", "comp_idx", "fetched_at"],
   content_entities: [
     "id", "entity_type", "canonical_name", "normalized_name", "aliases", "source", "first_seen_at", "last_seen_at",
@@ -144,10 +160,6 @@ const REQUIRED_INDEXES: Record<string, { table: string; columns: string[]; uniqu
   idx_neighbor_request_history_date: { table: "neighbor_request_history", columns: ["requested_at"], unique: false },
   idx_neighbor_like_history_post: { table: "neighbor_like_history", columns: ["blog_id", "log_no", "liked_at"], unique: false },
   idx_neighbor_like_history_source: { table: "neighbor_like_history", columns: ["source", "liked_at"], unique: false },
-  idx_post_metrics_draft: { table: "post_metrics", columns: ["draft_id", "measured_date"], unique: false },
-  idx_creator_advisor_fetched: { table: "creator_advisor_snapshots", columns: ["fetched_at"], unique: false },
-  idx_creator_advisor_trend_rank: { table: "creator_advisor_trend_keywords", columns: ["measured_date", "category", "rank"], unique: false },
-  idx_creator_advisor_article_draft: { table: "creator_advisor_article_metrics", columns: ["draft_id", "measured_date"], unique: false },
   idx_content_entities_last_seen: { table: "content_entities", columns: ["last_seen_at"], unique: false },
   idx_topic_blueprints_entity: { table: "topic_blueprints", columns: ["entity_id"], unique: false },
   idx_topic_blueprints_fingerprint: { table: "topic_blueprints", columns: ["fingerprint"], unique: false },
@@ -169,11 +181,6 @@ const REQUIRED_UNIQUE_KEYS: Record<string, string[][]> = {
   settings: [["key"]],
   publish_schedules: [["draft_id"]],
   neighbor_like_history: [["source", "blog_id", "log_no"]],
-  post_metrics: [["draft_id", "measured_date"]],
-  creator_advisor_referrer_domains: [["measured_date", "referrer_domain"]],
-  creator_advisor_trend_keywords: [["measured_date", "category", "query"]],
-  creator_advisor_article_metrics: [["post_url", "measured_date"]],
-  search_exposure_checks: [["draft_id", "checked_date"]],
   keyword_volume_cache: [["keyword"]],
   content_entities: [["entity_type", "normalized_name"]],
   topic_blueprints: [["topic_id"]],
@@ -223,6 +230,9 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
     }
     if (recordedVersions.has(7) && [1, 2, 3, 4, 5, 6].some((version) => !recordedVersions.has(version))) {
       throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 7이 있지만 version 1~6 중 빠진 버전이 있습니다.");
+    }
+    if (recordedVersions.has(8) && [1, 2, 3, 4, 5, 6, 7].some((version) => !recordedVersions.has(version))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 8이 있지만 version 1~7 중 빠진 버전이 있습니다.");
     }
 
     if (!hasMigrationTable) {
@@ -289,6 +299,14 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
       validateForeignKeys(d);
       options.beforeRecordVersion?.(7);
       d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(7, "kst-timestamps");
+    }
+
+    if (!versions.some((row) => row.version === 8)) {
+      applyVersion8(d);
+      validateSchema(d, 8);
+      validateForeignKeys(d);
+      options.beforeRecordVersion?.(8);
+      d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(8, "drop-metrics");
     }
 
     validateSchema(d, LATEST_VERSION);
@@ -602,86 +620,10 @@ function applyVersion1(d: Database.Database): void {
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
-    CREATE TABLE IF NOT EXISTS post_metrics (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      draft_id INTEGER NOT NULL,
-      topic_id INTEGER,
-      naver_post_url TEXT,
-      sympathy_count INTEGER,
-      comment_count INTEGER,
-      view_count INTEGER,
-      measured_date TEXT NOT NULL,
-      measured_at TEXT DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(draft_id, measured_date)
-    );
-
-    CREATE TABLE IF NOT EXISTS creator_advisor_snapshots (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      fetched_at TEXT NOT NULL,
-      final_url TEXT,
-      today_views INTEGER,
-      today_search_inflow INTEGER,
-      yesterday_views INTEGER,
-      yesterday_visitors INTEGER,
-      yesterday_estimated_revenue INTEGER,
-      top_contents TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS creator_advisor_daily_metrics (
-      measured_date TEXT PRIMARY KEY,
-      views INTEGER,
-      visits INTEGER,
-      visitors INTEGER,
-      avg_duration REAL,
-      fetched_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS creator_advisor_referrer_domains (
-      measured_date TEXT NOT NULL,
-      referrer_domain TEXT NOT NULL,
-      is_search_engine INTEGER NOT NULL DEFAULT 0,
-      ratio REAL,
-      fetched_at TEXT NOT NULL,
-      PRIMARY KEY (measured_date, referrer_domain)
-    );
-
-    CREATE TABLE IF NOT EXISTS creator_advisor_trend_keywords (
-      measured_date TEXT NOT NULL,
-      category TEXT NOT NULL,
-      query TEXT NOT NULL,
-      rank INTEGER,
-      rank_change INTEGER,
-      ratio REAL,
-      fetched_at TEXT NOT NULL,
-      PRIMARY KEY (measured_date, category, query)
-    );
-
-    CREATE TABLE IF NOT EXISTS creator_advisor_article_metrics (
-      draft_id INTEGER,
-      post_url TEXT NOT NULL,
-      measured_date TEXT NOT NULL,
-      views INTEGER,
-      average_duration REAL,
-      like_count INTEGER,
-      fetched_at TEXT NOT NULL,
-      PRIMARY KEY (post_url, measured_date)
-    );
-
     CREATE TABLE IF NOT EXISTS related_link_usage (
       draft_id INTEGER PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE,
       used_count INTEGER NOT NULL DEFAULT 0,
       last_used_at TEXT
-    );
-
-    CREATE TABLE IF NOT EXISTS search_exposure_checks (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      draft_id INTEGER NOT NULL,
-      naver_post_url TEXT,
-      query TEXT NOT NULL,
-      exposed INTEGER NOT NULL,
-      checked_date TEXT NOT NULL,
-      checked_at TEXT DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(draft_id, checked_date)
     );
 
     CREATE TABLE IF NOT EXISTS keyword_volume_cache (
@@ -708,10 +650,6 @@ function applyVersion1(d: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_neighbor_request_history_date ON neighbor_request_history(requested_at);
     CREATE INDEX IF NOT EXISTS idx_neighbor_like_history_post ON neighbor_like_history(blog_id, log_no, liked_at);
     CREATE INDEX IF NOT EXISTS idx_neighbor_like_history_source ON neighbor_like_history(source, liked_at);
-    CREATE INDEX IF NOT EXISTS idx_post_metrics_draft ON post_metrics(draft_id, measured_date);
-    CREATE INDEX IF NOT EXISTS idx_creator_advisor_fetched ON creator_advisor_snapshots(fetched_at);
-    CREATE INDEX IF NOT EXISTS idx_creator_advisor_trend_rank ON creator_advisor_trend_keywords(measured_date, category, rank);
-    CREATE INDEX IF NOT EXISTS idx_creator_advisor_article_draft ON creator_advisor_article_metrics(draft_id, measured_date);
   `);
 
   d.prepare("INSERT OR IGNORE INTO settings (key, value) VALUES ('daily_publish_count', '3')").run();
@@ -764,19 +702,16 @@ const VERSION_7_UTC_COLUMNS: Record<string, string[]> = {
   neighbor_comment_history: ["commented_at"],
   search_comment_history: ["commented_at"],
   neighbor_routines: ["created_at"],
-  post_metrics: ["measured_at"],
   related_link_usage: ["last_used_at"],
-  search_exposure_checks: ["checked_at"],
 };
 
 // `toISOString()`으로 채워진 컬럼. 위와 같은 변환이지만 ISO 형태인 행만 손댄다.
+//
+// 두 목록에 성과 표(`post_metrics`·`creator_advisor_*`·`search_exposure_checks`)가 없는 이유:
+// v8이 그 표들을 지우므로 v7이 값을 옮길 필요가 없다. v7·v8을 한 번에 지나는 옛 DB에서도
+// 변환 직후 삭제될 값이라 결과는 같고, `convert()`가 표 존재를 먼저 보므로 없는 표도 안전하다.
 const VERSION_7_ISO_COLUMNS: Record<string, string[]> = {
   publish_schedules: ["scheduled_at"],
-  creator_advisor_snapshots: ["fetched_at"],
-  creator_advisor_daily_metrics: ["fetched_at"],
-  creator_advisor_referrer_domains: ["fetched_at"],
-  creator_advisor_trend_keywords: ["fetched_at"],
-  creator_advisor_article_metrics: ["fetched_at"],
 };
 
 function applyVersion7(d: Database.Database): void {
@@ -799,6 +734,24 @@ function applyVersion7(d: Database.Database): void {
   for (const [table, columns] of Object.entries(VERSION_7_ISO_COLUMNS)) {
     for (const column of columns) convert(table, column, true);
   }
+}
+
+// 성과 수집 제거(2026-09-06) — 표 7개와 설정 키 5개를 지운다.
+//
+// 왜 지우는가: 매일 05:30 로그인 세션으로 발행 글 전부(36편)와 Creator Advisor 페이지를 열어
+// 모은 결과가 한 달 뒤에도 "공감 전부 0·댓글 0~2"였고, 글별 조회 수집은 매일 전부 실패했다.
+// 판단에 쓸 숫자가 안 나오는데 규칙적인 접촉만 남는 기능이라 화면·티커·API를 함께 걷어냈다.
+//
+// DROP만 있고 데이터 이관은 없다 — 남길 만한 값이 없었다(백업은 `npm run backup`이 남긴다).
+// 표 삭제는 인덱스까지 함께 지운다. 외래키 부모가 아닌 표들만이라(`related_link_usage`는
+// 성과가 아니라 관련글 분배용이므로 남긴다) `foreign_keys = ON` 트랜잭션 안에서 그대로 된다.
+// `IF EXISTS`인 이유: 새 DB는 baseline이 이 표를 만들지 않아 처음부터 없다.
+function applyVersion8(d: Database.Database): void {
+  for (const table of VERSION_8_DROPPED_TABLES) {
+    d.exec(`DROP TABLE IF EXISTS "${table}"`);
+  }
+  const placeholders = VERSION_8_DROPPED_SETTINGS.map(() => "?").join(", ");
+  d.prepare(`DELETE FROM settings WHERE key IN (${placeholders})`).run(...VERSION_8_DROPPED_SETTINGS);
 }
 
 function tableExists(d: Database.Database, table: string): boolean {
@@ -841,6 +794,13 @@ function validateSchema(d: Database.Database, version: number): void {
   validateForeignKeyDefinitions(d, version);
   if (version >= 2) validateVersion2Contracts(d);
   if (version >= 3) validateVersion3Contracts(d);
+  if (version >= 8) {
+    for (const table of VERSION_8_DROPPED_TABLES) {
+      if (tableExists(d, table)) {
+        throw new Error(`마이그레이션 검증 실패: v8에서 지운 표 ${table}이(가) 남아 있습니다.`);
+      }
+    }
+  }
 }
 
 function validateVersion2Contracts(d: Database.Database): void {

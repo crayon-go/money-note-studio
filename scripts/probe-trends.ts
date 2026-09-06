@@ -8,7 +8,6 @@
 //       npm run probe:trends -- --cached   (캐시된 번들만 확인)
 //
 // 필요 환경변수: NAVER_CLIENT_ID/SECRET(데이터랩·뉴스), 검색광고 키 3개(없으면 강등).
-// Creator Advisor 유입검색어는 이 경로가 아니다(네이버 세션이 필요한 별도 수집).
 import { getTrends, type TrendItem } from "../src/lib/trends";
 import { searchAdConfigured } from "../src/lib/naver-searchad";
 

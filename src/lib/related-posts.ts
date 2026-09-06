@@ -7,6 +7,9 @@
 //   - 모든 카테고리에 적용.
 //   - 한 글에 중복 없는 최대 3개. 후보가 부족하면 있는 만큼만(1~2개), 0개면 안 붙임.
 //   - 소외되는 글 없이 골고루: 관련글로 적게 노출된 글을 우선 선택(related_link_usage 추적).
+//   - 점수는 "같은 클러스터인가"와 "몇 번 노출됐나" 둘로만 정한다. 예전에는 공감·댓글·조회수도
+//     더했는데(성과 수집), 2026-09-06에 그 수집을 걷어냈다 — 실측 값이 댓글 1~2개 수준이라
+//     순위를 바꾼 적이 없고, 값이 NULL이면 0으로 처리되던 항이라 빼도 나머지 순위는 같다.
 //
 // 예약 발행 글은 게시 전까지 url이 비어 있으므로, 호출 전에 backfillPostUrls()로 채워야 한다.
 // 사용 횟수 기록(recordRelatedLinkUsage)은 실제 발행 성공 후 호출자가 부른다 — 미리보기/CLI는
@@ -25,9 +28,6 @@ interface PublishedPost {
   url: string;
   usedCount: number; // 관련글로 노출된 횟수(분배용)
   topicCluster: string | null;
-  sympathyCount: number | null;
-  commentCount: number | null;
-  articleViews: number | null;
 }
 
 interface CurrentPostContext {
@@ -55,25 +55,11 @@ function fetchPublishedInCategory(
               d.title AS title,
               ps.naver_post_url AS url,
               COALESCE(u.used_count, 0) AS usedCount,
-              t.topic_cluster AS topicCluster,
-              lm.sympathy_count AS sympathyCount,
-              lm.comment_count AS commentCount,
-              ars.articleViews AS articleViews
+              t.topic_cluster AS topicCluster
        FROM publish_schedules ps
        JOIN drafts d ON d.id = ps.draft_id
        JOIN topics t ON t.id = d.topic_id
        LEFT JOIN related_link_usage u ON u.draft_id = d.id
-       LEFT JOIN (
-         SELECT pm.* FROM post_metrics pm
-         JOIN (
-           SELECT draft_id, MAX(measured_date) AS measured_date FROM post_metrics GROUP BY draft_id
-         ) latest ON latest.draft_id = pm.draft_id AND latest.measured_date = pm.measured_date
-       ) lm ON lm.draft_id = d.id
-       LEFT JOIN (
-         SELECT draft_id, SUM(COALESCE(views, 0)) AS articleViews
-         FROM creator_advisor_article_metrics
-         GROUP BY draft_id
-       ) ars ON ars.draft_id = d.id
         WHERE ps.status IN ('submitted', 'submitted_unverified')
           AND ps.naver_post_url IS NOT NULL
          AND ps.naver_post_url <> ''
@@ -98,17 +84,9 @@ function normalizePostUrl(raw: string, myBlogId: string): string {
   return raw; // logNo를 못 찾으면 원본 그대로(드묾).
 }
 
-export function scoreRelatedPost(input: {
-  sameCluster: boolean;
-  usedCount: number;
-  sympathyCount: number | null;
-  commentCount: number | null;
-  articleViews: number | null;
-}): number {
+export function scoreRelatedPost(input: { sameCluster: boolean; usedCount: number }): number {
   let score = 50;
   if (input.sameCluster) score += 28;
-  score += Math.min(18, (input.sympathyCount ?? 0) * 1.2 + (input.commentCount ?? 0) * 4);
-  score += Math.min(12, (input.articleViews ?? 0) * 2);
   score -= Math.min(24, input.usedCount * 6);
   return Math.round(score);
 }
@@ -120,9 +98,6 @@ function pickBalanced(posts: PublishedPost[], n: number, current: CurrentPostCon
       score: scoreRelatedPost({
         sameCluster: Boolean(current.topicCluster && post.topicCluster && current.topicCluster === post.topicCluster),
         usedCount: post.usedCount,
-        sympathyCount: post.sympathyCount,
-        commentCount: post.commentCount,
-        articleViews: post.articleViews,
       }),
     }))
     .sort((a, b) => b.score - a.score || a.post.usedCount - b.post.usedCount || a.post.draftId - b.post.draftId)

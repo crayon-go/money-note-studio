@@ -50,7 +50,7 @@ export function NaverCredentialCard() {
             네이버 로그인
           </CardTitle>
           <CardDescription className="text-xs">
-            아이디와 비밀번호를 저장해 두면 세션이 만료됐을 때 발행·이웃·성과 수집이 스스로 다시
+            아이디와 비밀번호를 저장해 두면 세션이 만료됐을 때 발행·이웃 자동화가 스스로 다시
             로그인합니다. 저장하지 않으면 만료 시점부터 자동화가 멈춥니다.
           </CardDescription>
         </div>
