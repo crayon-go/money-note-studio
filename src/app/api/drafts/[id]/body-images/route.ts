@@ -37,7 +37,7 @@ export async function GET(
   const bySection = new Map(stored.map((img) => [img.sectionIndex, img]));
 
   // 대표 이미지(-1) + 현재 body_md 기준 이미지 슬롯을 저장된 이미지와 병합.
-  // 슬롯 경계는 분량(550자)이 정한다 — 소제목이 없는 골격이라 헤딩으로는 잡을 수 없다.
+  // 슬롯 경계는 분량(400자)이 정한다 — 소제목이 없는 골격이라 헤딩으로는 잡을 수 없다.
   const slots = imageSlotsForBody(draft.body_md ?? "").map((slot) => ({
     sectionIndex: slot.sectionIndex,
     heading: slot.sectionIndex === -1 ? "대표 이미지" : slot.label,

@@ -30,7 +30,7 @@ import {
 import { extractBlogSearchTitles, scoreBlogCompetition } from "../src/lib/naver-blog-competition";
 import { OVERCLAIM_RE, buildTitleCandidates } from "../src/lib/content-quality";
 import { SHOT_TYPE_GUIDE, buildBodyImagePrompt, buildRepresentativePrompt, imageSizeFor } from "../src/lib/thumbnails";
-import { loadSceneRoleResolver } from "../src/lib/image-scene-roles";
+import { assignSceneRoles, loadSceneRoleResolver } from "../src/lib/image-scene-roles";
 import { analyzeTemplateRisk, safeCommentTemplates, summarizeTemplateRisks } from "../src/lib/neighbor-template-quality";
 import { isAccountLevelCommentBlock, pickCommentTemplate } from "../src/lib/naver-neighbor-comment";
 import { normalizePostIdentity, recordLikeHistory } from "../src/lib/neighbor-like-history";
@@ -142,7 +142,6 @@ import {
   TITLE_PREFERRED_MAX,
   TITLE_PREFERRED_MIN,
   assembleCanonicalIntro,
-  buildFallbackStudioCandidates,
   createContentStudioSelection,
   extractBodyIntro,
   formulaSignature,
@@ -373,7 +372,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "content-studio: assembles and replaces the canonical intro", fn: testContentStudioIntroReplacement },
   { name: "content-studio: scores keyword, archetype, repetition, and safety signals", fn: testContentStudioScoring },
   { name: "content-studio: selects deterministically without input mutation", fn: testContentStudioSelection },
-  { name: "content-studio: builds usable deterministic fallback choices", fn: testContentStudioFallback },
+  { name: "content-studio: fallback selects nothing and never fabricates title/intro", fn: testContentStudioFallback },
   { name: "content-studio: keeps rejection diagnostics when the threshold fallback fires", fn: testContentStudioFallbackDiagnostics },
   { name: "content-studio: ranks a specific title above the generic formula", fn: testContentStudioGenericTitleRegression },
   { name: "content-studio: extracts and strips stored intros", fn: testContentStudioIntroExtraction },
@@ -398,7 +397,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "settings: validates, rejects, and reads every registry key", fn: testSettingsReadWrite },
   { name: "topic-strategy: keeps intent key sets identical across five maps", fn: testTopicIntentKeySets },
   { name: "section-structure: STAGE_FOCUS covers every structure stage exactly", fn: testPhaseHeadingCoverage },
-  { name: "josa: picks particles for every narrative axis and fallback title/intro", fn: testJosaSelection },
+  { name: "josa: picks particles for every narrative axis", fn: testJosaSelection },
   { name: "brand: forbids greetings in the prompt, studio candidates, quality gate, and publisher", fn: testNoGreeting },
   { name: "categories: resolves all 12 options against a naver category map", fn: testNaverCategoryResolution },
   { name: "neighbors: forbids hardcoded operational numbers in runners and routes", fn: testNeighborNumbersComeFromSettings },
@@ -1393,49 +1392,57 @@ function testSchedulerSlots() {
  * 3,000자 글**이 조용히 발행된다.
  *
  * 문단을 60자로 고정한 합성 픽스처를 쓴다. 실제 초안 본문(`SAMPLE_BODY_MD`)으로는 조각
- * 개수가 문장 길이에 딸려 흔들려서, 여기서 보려는 경계 계산(550자마다 자르고 275자 미만
+ * 개수가 문장 길이에 딸려 흔들려서, 여기서 보려는 경계 계산(400자마다 자르고 200자 미만
  * 꼬리는 앞에 붙인다)을 단정할 수 없다.
+ *
+ * **550자에서 400자로 내렸다(2026-09-09).** 550자일 때 발행 75편의 실측 평균이 3.3장이었다 —
+ * 첫 조각이 대표 이미지 자리라 본문 이미지 없이 550자를 먹고, 짧은 꼬리는 앞에 붙으니
+ * 2,100~2,600자 글의 본문 사진이 2장으로 떨어졌다. 여기 숫자가 550으로 되돌아가면 실패해야 한다.
  */
 function testMarkdownBlocks() {
-  // 60자 + 마침표 = 61자(공백 없음). 10개면 610자로 550을 넘어 한 조각이 된다.
+  // 60자 + 마침표 = 61자(공백 없음). 7개면 427자로 400을 넘어 한 조각이 된다.
   const para = (index: number) => `${"가".repeat(58)}${String(index).padStart(2, "0")}.`;
   const paras = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => para(from + i));
 
-  // 25문단 = 10 + 10 + 5. 마지막 5문단은 305자로 꼬리 병합 하한(275자)을 넘어 제 조각이 된다.
-  const withTail = splitBodyForImages(paras(1, 25).join("\n\n"));
+  // 18문단 = 7 + 7 + 4. 마지막 4문단은 244자로 꼬리 병합 하한(200자)을 넘어 제 조각이 된다.
+  const withTail = splitBodyForImages(paras(1, 18).join("\n\n"));
   assert.deepEqual(withTail.map((s) => s.sectionIndex), [-1, 0, 1]);
   assert.deepEqual(withTail.map((s) => s.isClosing), [false, false, false]);
 
-  // 22문단 = 10 + 10 + 2. 꼬리 2문단(122자)은 하한 미달이라 **앞 조각에 붙는다** —
+  // 16문단 = 7 + 7 + 2. 꼬리 2문단(122자)은 하한 미달이라 **앞 조각에 붙는다** —
   // 안 붙이면 100자 뒤에 이미지가 또 들어간다.
-  const merged = splitBodyForImages(paras(1, 22).join("\n\n"));
+  const merged = splitBodyForImages(paras(1, 16).join("\n\n"));
   assert.deepEqual(merged.map((s) => s.sectionIndex), [-1, 0]);
-  assert.ok(merged[1].md.includes(para(22)), "짧은 꼬리가 앞 조각에 병합되지 않았다");
+  assert.ok(merged[1].md.includes(para(16)), "짧은 꼬리가 앞 조각에 병합되지 않았다");
 
   // 첫 조각은 항상 -1(대표 이미지 자리)이다. 본문이 한 조각도 안 될 만큼 짧아도 그렇다.
   const tiny = splitBodyForImages("한 문장뿐인 초안입니다.");
   assert.deepEqual(tiny.map((s) => s.sectionIndex), [-1]);
 
   // 맺음은 별도 조각으로 떨어지고 이미지 대상에서 빠진다.
-  const withClosing = splitBodyForImages([...paras(1, 25), "한줄 코멘트. 조건은 시점마다 달라진다.", "면책 문구입니다."].join("\n\n"));
+  const withClosing = splitBodyForImages([...paras(1, 18), "한줄 코멘트. 조건은 시점마다 달라진다.", "면책 문구입니다."].join("\n\n"));
   assert.deepEqual(withClosing.map((s) => s.sectionIndex), [-1, 0, 1, 2]);
   assert.deepEqual(withClosing.map((s) => s.isClosing), [false, false, false, true]);
   assert.equal(withClosing[3].label, "한줄 코멘트");
   assert.ok(withClosing[3].md.includes("면책 문구입니다."), "면책이 맺음 조각에 함께 들어가야 한다");
   assert.deepEqual(
-    imageSlotsForBody([...paras(1, 25), "한줄 코멘트. 조건은 시점마다 달라진다."].join("\n\n")).map((s) => s.sectionIndex),
+    imageSlotsForBody([...paras(1, 18), "한줄 코멘트. 조건은 시점마다 달라진다."].join("\n\n")).map((s) => s.sectionIndex),
     [-1, 0, 1],
     "맺음 조각에 이미지 슬롯이 잡혔다"
   );
 
+  // 실제 분량의 본문에서는 대표 1 + 본문 4가 나와야 한다 — 벤치마크 중앙값 5장(§3-6).
+  // 550자 시절에는 같은 본문이 [-1, 0, 1, 2]였다.
+  assert.deepEqual(imageSlotsForBody(SAMPLE_BODY_MD).map((s) => s.sectionIndex), [-1, 0, 1, 2, 3]);
+
   // **소제목은 경계가 아니다.** 최대 2개까지 허용되므로 초안에 들어올 수 있는데,
   // 여기서 조각이 갈리면 이미지 장수가 분량과 무관해져 이미지 생성·발행이 어긋난다.
-  const withHeading = splitBodyForImages([...paras(1, 10), "## 소제목", ...paras(11, 20)].join("\n\n"));
+  const withHeading = splitBodyForImages([...paras(1, 7), "## 소제목", ...paras(8, 14)].join("\n\n"));
   assert.deepEqual(withHeading.map((s) => s.sectionIndex), [-1, 0]);
 
   // 펜스 블록은 쪼개지지 않는다 — 중간에서 갈리면 발행 HTML의 인용 블록이 열린 채 남는다.
   const withFence = splitBodyForImages(
-    [...paras(1, 10), ":::quote\n발표문 원문입니다.\n한 줄 더 있습니다.\n:::", ...paras(11, 20)].join("\n\n")
+    [...paras(1, 7), ":::quote\n발표문 원문입니다.\n한 줄 더 있습니다.\n:::", ...paras(8, 14)].join("\n\n")
   );
   for (const segment of withFence) {
     const opens = (segment.md.match(/^:::/gm) ?? []).length;
@@ -1460,6 +1467,33 @@ function testMarkdownHtml() {
   assert.match(html, /첫 문장입니다/);
   assert.match(html, /<b style="font-weight:bold;">두 번째 문장입니다\.<\/b>/);
   assert.doesNotMatch(html, /\*\*/);
+
+  // **빈 줄로 떨어진 번호 문단은 목록이 아니다.** 예전에는 `1. `로 시작하는 문단마다 `<ol>`
+  // 하나에 `<li>` 하나가 생겨 발행 화면에서 **모든 문단이 `1.`로 찍혔다**(2026-09-09 실측:
+  // 한 글에 `<ol>` 11개·`<li>` 11개, 발행 75편 중 35편). 홀로 떨어진 번호 줄은 번호를
+  // 글자로 남긴 문단으로 나가고, 빈 줄 없이 이어진 번호 줄만 `<ol>` 하나가 된다.
+  const numberedParagraphs = mdToHtml([
+    "4. 상속·증여 영역에서도 감액경정이 등장함.",
+    "",
+    "5. 이제 개인 납세자에게 걸리는 두 갈래로 넘어감.",
+    "",
+    "8. 여기서 갈린다.",
+  ].join("\n"));
+  assert.doesNotMatch(numberedParagraphs, /<ol|<li/, "빈 줄로 떨어진 번호 문단이 목록으로 렌더됐다");
+  assert.equal((numberedParagraphs.match(/<p style="margin:0 0 16px/g) ?? []).length, 3);
+  assert.match(numberedParagraphs, /<p[^>]*>4\. 상속·증여/);
+  assert.match(numberedParagraphs, /<p[^>]*>8\. 여기서 갈린다\./);
+
+  const realList = mdToHtml([
+    "필요한 서류는 셋이다.",
+    "1. 소득금액증명원",
+    "2. 부양가족 가족관계증명서",
+    "3. 의료비 영수증",
+    "",
+    "셋을 갖춘 뒤 신청한다.",
+  ].join("\n"));
+  assert.equal((realList.match(/<ol/g) ?? []).length, 1, "연속된 번호 줄은 목록 하나여야 한다");
+  assert.equal((realList.match(/<li/g) ?? []).length, 3);
 }
 
 function testMarkdownNormalize() {
@@ -1622,7 +1656,7 @@ function testNaverTags() {
  *
  * **슬롯 경계가 소제목에서 분량으로 바뀌었다.** 이전 픽스처는 `## 첫 번째`/`## 마무리`로
  * 조각을 나눴는데, 새 골격에는 소제목이 없다(docs/benchmark-finance-blog.md §3-1).
- * 지금은 `splitBodyForImages()`가 550자마다 자르고 `한줄 코멘트.`에서 맺음을 뗀다.
+ * 지금은 `splitBodyForImages()`가 400자마다 자르고 `한줄 코멘트.`에서 맺음을 뗀다.
  *
  * 그래서 픽스처를 **실제 분량의 본문**(`SAMPLE_BODY_MD`)으로 쓴다.
  * 짧은 가짜 본문을 쓰면 조각이 1~2개만 나와서 "이미지가 조각마다 붙는가"라는 이 테스트의
@@ -1633,7 +1667,7 @@ async function testBodyBlocks() {
   const dir = dataPath("thumbnails", String(draftId));
   await fs.mkdir(dir, { recursive: true });
   await fs.writeFile(path.join(dir, "cover-test.jpg"), "cover");
-  for (const index of [0, 1, 2]) {
+  for (const index of [0, 1, 2, 3]) {
     await fs.writeFile(path.join(dir, `body-${index}-test.jpg`), `body${index}`);
   }
 
@@ -1642,7 +1676,7 @@ async function testBodyBlocks() {
     // 실제 조각 목록에서 payload를 만든다 — 손으로 적으면 슬롯 계산이 바뀔 때 픽스처가
     // 먼저 어긋나 "이미지가 없다"는 예외로 죽고, 배치 규칙을 검사하지 못한다.
     const slots = imageSlotsForBody(md);
-    assert.deepEqual(slots.map((slot) => slot.sectionIndex), [-1, 0, 1, 2]);
+    assert.deepEqual(slots.map((slot) => slot.sectionIndex), [-1, 0, 1, 2, 3]);
     const payload: BodyImagesPayload = {
       generatedAt: new Date().toISOString(),
       images: slots.map((slot) => ({
@@ -1657,8 +1691,8 @@ async function testBodyBlocks() {
 
     const blocks = buildBodyBlocks(md, JSON.stringify(payload));
     assert.ok(blocks);
-    // 도입 2블록(첫 문단 / 나머지) + 본문 3블록 + 맺음 1블록(한줄 코멘트~면책 한 덩이).
-    assert.equal(blocks.length, 6);
+    // 도입 2블록(첫 문단 / 나머지) + 본문 4블록 + 맺음 1블록(한줄 코멘트~면책 한 덩이).
+    assert.equal(blocks.length, 7);
 
     // **첫 문단 뒤** → 대표 이미지. 인사말이 없어진 뒤 기준점이 여기로 옮겨졌다
     // (naver-worker.splitIntroAfterFirstBlock). 독자가 무슨 글인지 알고 나서 이미지를 본다.
@@ -1671,20 +1705,20 @@ async function testBodyBlocks() {
     assert.doesNotMatch(blocks[0].html, /<br>/);
     assert.equal(blocks[1].after, undefined, "도입 나머지 뒤에는 삽입물이 없다");
 
-    // 본문 조각 3개는 각각 자기 이미지를 뒤에 단다(텍스트↔이미지 교대).
-    assert.deepEqual(blocks[2].after?.map((x) => x.type), ["image"]);
-    assert.deepEqual(blocks[3].after?.map((x) => x.type), ["image"]);
-    assert.deepEqual(blocks[4].after?.map((x) => x.type), ["image"]);
+    // 본문 조각 4개는 각각 자기 이미지를 뒤에 단다(텍스트↔이미지 교대).
+    for (const index of [2, 3, 4, 5]) {
+      assert.deepEqual(blocks[index].after?.map((x) => x.type), ["image"]);
+    }
     assert.deepEqual(
-      blocks.slice(2, 5).map((block) => path.basename((block.after?.find((x) => x.type === "image") as { filePath: string }).filePath)),
-      ["body-0-test.jpg", "body-1-test.jpg", "body-2-test.jpg"],
+      blocks.slice(2, 6).map((block) => path.basename((block.after?.find((x) => x.type === "image") as { filePath: string }).filePath)),
+      ["body-0-test.jpg", "body-1-test.jpg", "body-2-test.jpg", "body-3-test.jpg"],
       "본문 이미지가 조각 순서대로 붙어야 한다"
     );
 
     // 맺음(한줄 코멘트~면책)에는 아무것도 붙이지 않는다.
-    assert.match(blocks[5].html, /한줄 코멘트/);
-    assert.match(blocks[5].html, /확인하시는 것이 좋습니다/);
-    assert.equal(blocks[5].after, undefined, "맺음 블록에 삽입물이 붙었다");
+    assert.match(blocks[6].html, /한줄 코멘트/);
+    assert.match(blocks[6].html, /확인하시는 것이 좋습니다/);
+    assert.equal(blocks[6].after, undefined, "맺음 블록에 삽입물이 붙었다");
 
     // **스티커를 어디에도 넣지 않는다.** 생활건강 블로그에서 온 서식이고 벤치마크 20편의
     // 스티커 사용은 0건이다(docs/benchmark-finance-blog.md §3-1). 예전에는 세 곳(인사말
@@ -1982,7 +2016,7 @@ async function testReviewCompletionGate() {
       "review"
     );
 
-    // **본문이 길어지면 이미지 슬롯이 늘어난다.** 슬롯 경계는 소제목이 아니라 분량(550자)이라
+    // **본문이 길어지면 이미지 슬롯이 늘어난다.** 슬롯 경계는 소제목이 아니라 분량(400자)이라
     // 소제목을 쓰지 않는 새 골격에서도 이 게이트가 작동해야 한다 — 짧은 본문에 대표 이미지만
     // 붙여 두고 나중에 본문을 2,700자로 채우면 본문 이미지가 3장 비게 된다.
     conn.prepare("UPDATE drafts SET body_md = ? WHERE id = ?").run(SAMPLE_BODY_MD, draftId);
@@ -3146,9 +3180,14 @@ function testImagePrompts() {
  *
  * **슬롯의 출처가 바뀌었다.** 예전에는 소제목마다 1장이라 섹션 계획의 소제목 문자열로
  * 맞췄다. 새 골격에는 소제목이 없고(docs/benchmark-finance-blog.md §3-1) 슬롯은
- * `splitBodyForImages()`가 **완성된 본문을 550자마다 자른 조각**이다. 그래서 이 테스트도
+ * `splitBodyForImages()`가 **완성된 본문을 400자마다 자른 조각**이다. 그래서 이 테스트도
  * 섹션 계획이 아니라 실제 본문(`SAMPLE_BODY_MD`)에서 슬롯을 얻어 확인한다 — 계획에서
  * 얻으면 운영 경로와 다른 것을 검사하게 된다.
+ *
+ * **배정이 순서에서 내용으로 바뀌었다(2026-09-09).** 순서 배정(`pool[i % n]`)은 조각 0을
+ * 무조건 context, 조각 1을 무조건 detail로 만들어 가계대출 규제 글에 재개발 가림막과
+ * 인터폰 접사가 붙었다. 지금은 조각 문장의 어휘(비교·주의·절차·규모…)로 역할을 고르고,
+ * 어휘가 없는 조각만 남은 역할을 순서대로 받는다. 한 글 안에서 역할은 겹치지 않는다.
  */
 function testSceneRoleWiring() {
   const conn = new Database(":memory:");
@@ -3179,8 +3218,8 @@ function testSceneRoleWiring() {
       structureArchetype: { ...blueprint.structureArchetype, sectionPlan },
     });
 
-    const resolve = loadSceneRoleResolver(conn, topicId);
     const body = SAMPLE_BODY_MD;
+    const resolve = loadSceneRoleResolver(conn, topicId, body);
     const slots = imageSlotsForBody(body);
     // 대표(-1) 1장 + 본문 여러 장. 슬롯이 대표뿐이면 아래 단정이 전부 공회전한다.
     assert.equal(slots[0].sectionIndex, -1);
@@ -3193,13 +3232,16 @@ function testSceneRoleWiring() {
       category: SAMPLE_CATEGORY,
       bodySummary: "예금자보호와 기준일, 한도 구간을 제도별로 대조한 글입니다.",
     };
+    const pool = blueprint.visualPlan.sceneRolePool;
+    const segments = splitBodyForImages(body).filter((segment) => !segment.isClosing);
+    // 해석기는 DB에서 다시 읽은 청사진으로 배정하므로, 순수 함수에 같은 풀·같은 조각을 넘긴
+    // 결과와 **같아야** 한다(JSON 왕복 때문에 참조는 다르니 deepEqual).
+    const expected = assignSceneRoles(pool, segments);
     const prompts = new Set<string>();
     for (const slot of bodySlots) {
       const scene = resolve(slot.sectionIndex, slot.label);
       assert.ok(scene, `슬롯 ${slot.sectionIndex}의 촬영 지시를 못 찾았다`);
-      // `deepEqual`을 쓴다 — 해석기는 DB에서 다시 읽은 청사진을 보므로 JSON 왕복을 거쳐
-      // 참조가 다르다. `equal`로 두면 배정이 맞는데도 실패한다.
-      assert.deepEqual(scene, blueprint.visualPlan.sceneRolePool[slot.sectionIndex % blueprint.visualPlan.sceneRolePool.length]);
+      assert.deepEqual(scene, expected.get(slot.sectionIndex));
       prompts.add(buildBodyImagePrompt(ctx, slot.label, undefined, scene));
     }
     // 조각의 첫 문장이 다르면 프롬프트는 당연히 다르다. 진짜로 봐야 할 건 **구도 지시가
@@ -3208,27 +3250,44 @@ function testSceneRoleWiring() {
     assert.equal(new Set(shots).size, shots.length, `구도가 겹친다: ${shots.join(", ")}`);
     assert.equal(prompts.size, bodySlots.length);
 
+    // **내용이 배정을 정한다.** 순서 배정이었다면 조각 0은 항상 풀의 첫 역할(context)이다.
+    // 픽스처의 조각들이 비교·요건·수치를 다루므로 적어도 하나는 순서와 다른 역할을 받아야 한다.
+    const byOrder = bodySlots.map((slot) => pool[slot.sectionIndex % pool.length].role);
+    const byContent = bodySlots.map((slot) => resolve(slot.sectionIndex)!.role);
+    assert.notDeepEqual(byContent, byOrder, `배정이 순서와 같다 — 내용을 보지 않는다: ${byContent.join(", ")}`);
+
+    // 어휘가 걸리는 조각은 그 역할을 받는다. 비교 문장이 든 조각 → comparison,
+    // 주의·불이익 문장이 든 조각 → caution. 순수 함수로 직접 확인한다.
+    const direct = assignSceneRoles(pool, [
+      { sectionIndex: 0, md: "정기예금과 파킹통장을 같은 기준으로 나란히 놓고 비교하면 차이가 드러난다." },
+      { sectionIndex: 1, md: "우대 요건을 놓치면 그 달 이자가 통째로 사라지는 불이익이 있어 주의가 필요하다." },
+      { sectionIndex: 2, md: "홈택스에서 신청 서류를 제출하는 절차는 순서대로 진행된다." },
+      { sectionIndex: 3, md: "어휘가 하나도 걸리지 않는 문장이다." },
+    ]);
+    assert.equal(direct.get(0)?.role, "comparison");
+    assert.equal(direct.get(1)?.role, "caution");
+    assert.equal(direct.get(2)?.role, "process");
+    // 어휘가 없는 조각은 **남은** 역할을 순서대로 받는다 — 앞에서 쓴 역할과 겹치지 않는다.
+    assert.ok(direct.get(3));
+    assert.ok(!["comparison", "caution", "process"].includes(direct.get(3)!.role));
+    // 같은 입력이면 같은 배정이다 — 재생성 라우트가 한 장만 다시 뽑아도 전체 생성과 같아야 한다.
+    assert.deepEqual([...assignSceneRoles(pool, segments)], [...expected]);
+
     // 대표 이미지(-1)는 `visualPlan.representative`가 따로 담당한다. 여기서 본문 역할이
     // 나오면 대표와 본문 첫 장이 같은 장면이 된다.
     assert.equal(resolve(-1, ""), undefined);
 
-    // ⚠️ **순서로만 맞춘다.** 두 번째 인자(조각의 첫 문장)는 배정에 쓰지 않는다 — 청사진에는
-    // 그 문장이 없어서(소제목이 없으므로) 문자열 경로를 남기면 항상 빗나가 폴백만 타는 죽은
-    // 코드가 된다. 라벨을 아무 값으로 바꿔도 같은 역할이 나오는지로 고정한다.
-    assert.deepEqual(resolve(0, "전혀 다른 문장"), resolve(0, bodySlots[0].label));
-
-    // 슬롯이 풀보다 많으면 앞에서부터 돌려 쓴다 — undefined로 떨어뜨리면 **뒤쪽 사진만**
-    // 역할을 잃어 앞뒤가 따로 논다. 완성 본문이 목표 분량을 넘기면 실제로 일어난다.
-    const pool = blueprint.visualPlan.sceneRolePool;
-    assert.deepEqual(resolve(pool.length, ""), pool[0]);
-    assert.deepEqual(resolve(pool.length + 2, ""), pool[2]);
+    // 본문에 없는 슬롯(본문이 짧아졌거나 호출부가 임의 인덱스를 넘긴 경우)은 순서로 돌려
+    // 쓴다 — undefined로 떨어뜨리면 **뒤쪽 사진만** 역할을 잃어 앞뒤가 따로 논다.
+    assert.deepEqual(resolve(pool.length * 3, ""), pool[0]);
+    assert.deepEqual(resolve(pool.length * 3 + 2, ""), pool[2]);
 
     // 청사진이 없는 초안(수동 작성·구버전)도 이미지가 필요하다. 다양성만 잃는다.
     const orphan = Number(
       conn.prepare("INSERT INTO topics (title, category) VALUES (?, ?)")
         .run("no blueprint", SAMPLE_CATEGORY).lastInsertRowid
     );
-    assert.equal(loadSceneRoleResolver(conn, orphan)(0, bodySlots[0].label), undefined);
+    assert.equal(loadSceneRoleResolver(conn, orphan, body)(0, bodySlots[0].label), undefined);
   } finally {
     conn.close();
   }
@@ -3248,6 +3307,8 @@ async function testSceneRoleConsumersWired() {
   ]) {
     const code = stripComments(await fs.readFile(path.join(process.cwd(), file), "utf8"));
     assert.match(code, /loadSceneRoleResolver\(/, `${file}이 촬영 지시를 조회하지 않는다`);
+    // 배정이 본문 내용을 보므로 두 소비자 모두 **본문 전체**를 넘겨야 같은 배정을 본다.
+    assert.match(code, /loadSceneRoleResolver\(conn, [^)]*body_md/, `${file}이 해석기에 본문을 넘기지 않는다 — 재생성한 한 장만 다른 역할을 받는다`);
     assert.match(code, /sceneRole/, `${file}이 촬영 지시를 프롬프트로 넘기지 않는다`);
   }
   // 재생성 라우트는 섹션 요약도 같이 넘겨야 한다. 전체 생성만 넘기면 재생성한 한 장이
@@ -3839,7 +3900,7 @@ function testTopicUniverseBlueprintContracts() {
   // 의도별 각도(`ANGLES`)가 폴백(intent 문자열 그대로)으로 새지 않는지.
   assert.equal(first.angle, "가계·시장에 미치는 파급");
 
-  // 이미지 개수는 **분량이 정한다**(markdown.ts의 550자/장). 소제목이 없어졌으므로 H2
+  // 이미지 개수는 **분량이 정한다**(markdown.ts의 400자/장). 소제목이 없어졌으므로 H2
   // 개수에서 파생시킬 수 없다 — 여기서 h2Count를 다시 참조하면 새 골격에는 없는 값이다.
   assert.equal(first.visualPlan.expectedTotalImages, first.visualPlan.expectedBodyImages + 1);
   assert.ok(
@@ -4236,14 +4297,15 @@ function testDraftUserPromptContract() {
   // intent도 실재해야 한다 — `ANGLES`에 없으면 각도가 intent 문자열 그대로 폴백한다.
   assert.notEqual(blueprint.angle, SAMPLE_INTENT, "intent가 ANGLES 폴백으로 샜다");
 
-  const studioSelection = createContentStudioSelection(null, contentStudioContext({
-    primaryQuery: blueprint.primaryQuery,
-    entity: blueprint.entity,
-    intent: blueprint.intent,
-    angle: blueprint.angle,
-    assignedTitleArchetype: blueprint.titleArchetype,
-    assignedIntroArchetype: blueprint.introArchetype,
-  }), "test-studio", "candidate unavailable");
+  // 모델 후보가 채택된 경우에만 계약 블록이 붙는다. 픽스처 XML은 기본 컨텍스트(파킹통장 금리)를
+  // 겨냥하므로 그 컨텍스트로 고른다 — 여기서 보는 것은 계약 블록의 형태다.
+  const studioSelection = createContentStudioSelection(
+    parseContentStudioXml(contentStudioXml()),
+    contentStudioContext(),
+    "test-studio"
+  );
+  assert.equal(studioSelection.fallback, false);
+  assert.ok(studioSelection.selectedTitle && studioSelection.selectedIntro);
   const studioPrompt = buildDraftUserPrompt(
     promptTopic,
     blueprint,
@@ -4255,7 +4317,7 @@ function testDraftUserPromptContract() {
   assert.ok(studioPrompt.includes(`선택 제목 archetype: ${studioSelection.selectedTitleArchetype}`));
   assert.ok(studioPrompt.includes(`선택 도입 archetype: ${studioSelection.selectedIntroArchetype}`));
   assert.ok(studioPrompt.includes(`정확한 제목: ${studioSelection.selectedTitle}`));
-  assert.ok(studioPrompt.includes(studioSelection.selectedIntro));
+  assert.ok(studioPrompt.includes(studioSelection.selectedIntro!));
   assert.match(studioPrompt, /<title>에는 위 정확한 제목을 글자 하나도 바꾸지 말고 출력/);
   // 소제목이 없는 골격에서는 "첫 H2부터"라는 지시가 없는 H2를 만들게 한다.
   assert.match(studioPrompt, /<body>는 위 정확한 조립 도입으로 시작/);
@@ -4264,6 +4326,16 @@ function testDraftUserPromptContract() {
     buildDraftUserPrompt(promptTopic, blueprint, narrativePrompt, recentNarratives, null),
     prompt,
     "studio null must preserve the existing writer prompt"
+  );
+  // **폴백 선택은 계약을 만들지 않는다(2026-09-09).** 예전에는 폴백 템플릿이 여기로 들어와
+  // 작가에게 "이 도입으로 시작하라"고 강제했고, 그 문장이 발행 글 절반의 첫 문단이 됐다.
+  // 폴백이면 작가가 제목·도입을 직접 쓰므로 프롬프트는 studio null과 같아야 한다.
+  const fallbackSelection = createContentStudioSelection(null, contentStudioContext(), "test-studio", "candidate unavailable");
+  assert.equal(fallbackSelection.fallback, true);
+  assert.equal(
+    buildDraftUserPrompt(promptTopic, blueprint, narrativePrompt, recentNarratives, fallbackSelection),
+    prompt,
+    "fallback selection must not inject a title/intro contract"
   );
 }
 
@@ -4360,6 +4432,18 @@ function testDraftSystemPromptContract() {
 
   // 문체 계약.
   assert.match(DRAFT_SYSTEM_PROMPT, /본문에 "~습니다\/~입니다"를 쓰지 않습니다/);
+  // **번호형(`1. ~음`) 문체는 없다(2026-09-09).** 12개 카테고리 중 5개가 번호형이던 시절
+  // 발행 글 절반이 개조식 보고서가 됐고, 변환기가 번호 문단을 각각 `<ol>`로 만들어 모든
+  // 문단이 `1.`로 찍혔다. 프롬프트도 카테고리 가이드도 서술형 하나만 지정해야 한다.
+  assert.match(DRAFT_SYSTEM_PROMPT, /\*\*문단에 번호를 붙이지 않습니다\.\*\*/);
+  assert.doesNotMatch(DRAFT_SYSTEM_PROMPT, /\*\*번호형\*\*/, "프롬프트에 번호형 문체가 되살아났다");
+  for (const [category, guide] of Object.entries(CATEGORY_GUIDES)) {
+    assert.match(guide, /문체: 서술형/, `${category} 가이드의 문체 줄이 서술형이 아니다`);
+    assert.doesNotMatch(guide, /번호 나열형|번호형|~음\/~임/, `${category} 가이드에 번호형 문체가 남아 있다`);
+  }
+  // **예시 전환 문구를 프롬프트에 두지 않는다.** "여기서 갈린다."를 예시로 적었더니 발행 75편
+  // 중 26편이 그 문장을 한 줄 문단으로 그대로 복사했다.
+  assert.ok(!DRAFT_SYSTEM_PROMPT.includes("여기서 갈린다"), "복사되는 예시 전환 문구가 프롬프트에 남아 있다");
 
   // **분량·문단 수치 계약을 지웠다(2026-08-14).** 전에는 `본문 2,400~3,200자` ·
   // `문단 20~26개, 문단당 110~140자` · `한 문단은 2~4문장입니다`를 단정했다. 그 숫자들은
@@ -5332,42 +5416,45 @@ function testContentStudioSelection() {
   assert.ok(first.intro.score >= 55);
 }
 
-function testContentStudioFallback() {
+async function testContentStudioFallback() {
   const context = contentStudioContext();
-  const first = buildFallbackStudioCandidates(context);
-  const second = buildFallbackStudioCandidates(context);
-  assert.deepEqual(first, second);
-  assert.equal(first.titles.length, 8);
-  assert.equal(first.intros.length, 3);
-  assert.ok(first.titles.every((item) => !/\d/.test(item.text)));
 
+  // 후보가 없으면(호출 실패·XML 파싱 실패) **아무것도 고르지 않는다.** 예전에는 여기서
+  // `buildFallbackStudioCandidates()`의 조립 문장이 제목·도입을 대신했다 — `○○, 여기까지 온
+  // 배경부터 짚어보면` + `○○은 조건과 기준이 자료마다 다르게 정리돼 있다…`. 발행 75편 중
+  // 35편이 그 문장으로 시작했다. 폴백이면 작가가 쓴 제목·도입이 그대로 초안이 된다.
   const choices = createContentStudioSelection(null, context, "fallback", "invalid XML");
   assert.equal(choices.schemaVersion, 1);
   assert.equal(choices.fallback, true);
-  assert.ok(choices.titles.some((item) => item.id === choices.selectedTitleId));
-  assert.ok(choices.intros.some((item) => item.id === choices.selectedIntroId));
-  assert.equal(choices.selectedTitle, choices.titles.find((item) => item.id === choices.selectedTitleId)?.text);
-  assert.equal(choices.selectedIntro, choices.intros.find((item) => item.id === choices.selectedIntroId)?.assembled);
-  // 인사말이 부활하지 않았는지 — 폴백 도입은 hook · lead 두 덩이뿐이다.
-  assert.doesNotMatch(choices.selectedIntro, /안녕하[세십]/);
+  assert.equal(choices.fallbackReason, "invalid XML");
+  assert.deepEqual(choices.titles, []);
+  assert.deepEqual(choices.intros, []);
+  for (const field of ["selectedTitleId", "selectedTitle", "selectedTitleArchetype", "selectedIntroId", "selectedIntro", "selectedIntroArchetype"] as const) {
+    assert.equal(choices[field], null, `폴백인데 ${field}가 채워졌다: ${String(choices[field])}`);
+  }
 
-  // 1글자 실체. 금융 검색어에도 실제로 존재한다("금" 시세, "달러", "빚").
-  const oneCharacter = createContentStudioSelection(null, contentStudioContext({
-    primaryQuery: "금",
-    entity: "금",
-  }), "fallback", "candidate unavailable");
-  assert.ok(oneCharacter.selectedTitle);
-  assert.match(oneCharacter.selectedIntro, /금/);
-  const longQuery = createContentStudioSelection(null, contentStudioContext({
-    primaryQuery: "월급날마다 남는 돈을 어디에 넣어야 할지 고민될 때 확인하고 싶은 긴 검색 문장",
-    entity: "파킹통장 금리",
-  }), "fallback", "candidate unavailable");
-  assert.ok([...longQuery.selectedTitle].length <= 38);
-  const longEntity = createContentStudioSelection(null, contentStudioContext({
-    primaryQuery: "초장문개인종합자산관리계좌중개형연간납입한도확인",
-    entity: "초장문개인종합자산관리계좌중개형연간납입한도확인",
-  }), "fallback", "candidate unavailable");
-  assert.ok(longEntity.selectedTitle);
+  // 후보가 있어도 전부 탈락하면 같은 결과다 — 다만 채점 기록은 진단용으로 남는다.
+  const rejected = createContentStudioSelection({
+    titles: [{ id: "t1", text: "무조건 오르는 파킹통장 금리 상품을 지금 바로 확인하세요", archetype: "질문형" }],
+    intros: [{ id: "i1", hook: "무조건 수익이 보장되는 파킹통장 금리다.", lead: "원금 보장이다. 확실한 수익이다.", archetype: "사건제시" }],
+  }, context, "model-under-test");
+  assert.equal(rejected.fallback, true);
+  assert.equal(rejected.titles.length, 1);
+  assert.equal(rejected.intros.length, 1);
+  assert.equal(rejected.selectedTitle, null);
+  assert.equal(rejected.selectedIntro, null);
+
+  // 템플릿 생성기와 그 꼬리 문구가 되살아나지 않았는지 소스로 고정한다. 이 문구들은
+  // 실제 발행 제목이었다(`여기까지 온 배경부터 짚어보면` 5편, `확정된 것과 아직 남은 것` 4편…).
+  const source = stripComments(await fs.readFile(path.join(process.cwd(), "src/lib/content-studio.ts"), "utf8"));
+  assert.doesNotMatch(source, /buildFallbackStudioCandidates/);
+  for (const tail of ["여기까지 온 배경부터 짚어보면", "확정된 것과 아직 남은 것", "인용되는 숫자를 다시 보면", "지금 시점의 관건은 무엇인가", "자료마다 다르게 정리돼 있다", "기준 시점부터 확인해야 한다"]) {
+    assert.ok(!source.includes(tail), `폴백 템플릿 문구가 되살아났다: ${tail}`);
+  }
+  // 초안 생성도 폴백일 때 작가 원문을 쓴다 — 선택이 없으면 도입을 교체하지 않는다.
+  const draftSource = stripComments(await fs.readFile(path.join(process.cwd(), "src/lib/draft-generation.ts"), "utf8"));
+  assert.match(draftSource, /studioSelection\?\.selectedIntro\s*\?\s*replaceBodyIntro\(/);
+  assert.match(draftSource, /studioSelection\?\.selectedTitle && studioSelection\.selectedIntro/);
 }
 
 /**
@@ -5394,11 +5481,13 @@ function testContentStudioFallbackDiagnostics() {
   assert.ok(violated.fallbackReason?.startsWith("candidate score threshold not met"));
   assert.match(violated.fallbackReason!, /title 1개 최고 \d+점/);
   assert.match(violated.fallbackReason!, /intro 1개 최고 \d+점/);
-  assert.match(violated.fallbackReason!, /entity is required/);
+  assert.match(violated.fallbackReason!, /title must contain the entity or keyword tokens/);
   assert.match(violated.fallbackReason!, /lead must have 2~4 sentences/);
-  // 선택된 후보는 폴백 쪽이다 — 진단은 덮어쓰기 **전에** 떠 있어야 남는다.
-  assert.ok(violated.selectedTitleId.startsWith("fallback-title-"));
-  assert.ok(violated.selectedIntroId.startsWith("fallback-intro-"));
+  // 아무것도 선택하지 않는다 — 채점 기록(`titles`/`intros`)은 그대로 남아 진단이 된다.
+  assert.equal(violated.selectedTitleId, null);
+  assert.equal(violated.selectedIntroId, null);
+  assert.equal(violated.titles.length, 1);
+  assert.ok(violated.titles[0].rejected);
 
   // ② 위반 없이 점수만 미달 — 최근 스냅샷과 같은 제목·인트로를 넣어 유사도 감점을 태운다.
   // 규칙은 하나도 어기지 않는다(실체 포함·길이 25~32자·lead 한 문단 2~4문장·과장 없음). 감점만으로
@@ -6914,42 +7003,8 @@ function testJosaSelection() {
     }
   }
 
-  // 22개 프로필 × 받침이 갈리는 검색어. 폴백 후보와 최종 선택 결과를 모두 본다 —
-  // **선택 결과가 실제로 `drafts.title`과 초안 도입이 되는 문자열이다.**
-  const pairs = [
-    ["파킹통장 금리", "파킹통장"],
-    ["기준금리 전망", "기준금리"],
-    ["청약 조건", "청약"],
-    ["ISA 계좌 정리", "ISA"],
-  ] as const;
-  for (const narrativeProfile of Object.values(NARRATIVE_PROFILES)) {
-    for (const [primaryQuery, entity] of pairs) {
-      const context = contentStudioContext({
-        primaryQuery,
-        entity,
-        narrativeArchetype: narrativeProfile.id,
-        narrativeProfile: {
-          id: narrativeProfile.id,
-          stance: narrativeProfile.stance,
-          signals: narrativeProfile.signals,
-          sourceAxes: narrativeProfile.sourceAxes,
-          introDirection: narrativeProfile.introDirection,
-          avoidPhrases: narrativeProfile.avoidPhrases,
-        },
-      });
-      const words = [...narrativeProfile.sourceAxes, ...narrativeProfile.signals, primaryQuery, entity];
-      const built = buildFallbackStudioCandidates(context);
-      for (const candidate of built.titles) {
-        assert.deepEqual(findJosaMismatches(candidate.text, words), [], `${narrativeProfile.id} 제목: ${candidate.text}`);
-      }
-      for (const candidate of built.intros) {
-        assert.deepEqual(findJosaMismatches(candidate.assembled, words), [], `${narrativeProfile.id} 인트로: ${candidate.assembled}`);
-      }
-      const choices = createContentStudioSelection(null, context, "fallback", "josa sweep");
-      assert.deepEqual(findJosaMismatches(choices.selectedTitle, words), [], `${narrativeProfile.id} 선택 제목`);
-      assert.deepEqual(findJosaMismatches(choices.selectedIntro, words), [], `${narrativeProfile.id} 선택 인트로`);
-    }
-  }
+  // 폴백 제목·도입 템플릿의 조사 검사가 여기 있었다. 템플릿 자체를 지웠으므로(2026-09-09)
+  // 검사 대상이 없다 — 지금 프롬프트로 나가는 조립 문자열은 위의 STAGE_FOCUS와 focus뿐이다.
 }
 
 /**

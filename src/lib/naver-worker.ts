@@ -375,7 +375,7 @@ function imageUrlToLocalPath(url: string | null): string | null {
 }
 
 // body_md를 이미지 슬롯 블록으로 나누고, 각 블록 뒤에 삽입할 요소(스티커/이미지)를 구성한다.
-// 슬롯 경계는 `splitBodyForImages()`가 정한다 — **소제목이 아니라 분량**(550자)이다.
+// 슬롯 경계는 `splitBodyForImages()`가 정한다 — **소제목이 아니라 분량**(400자)이다.
 // 이미지 생성기와 같은 함수를 쓰므로 슬롯 개수·순서가 어긋날 수 없다.
 //
 // 배치 규칙:

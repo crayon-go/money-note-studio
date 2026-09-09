@@ -84,8 +84,13 @@ const TR_EVEN_STYLE = "background:#fafbfc;";
 // 이미지 자리를 **소제목이 아니라 분량**으로 잡는다. 이전에는 H2마다 한 장이었는데,
 // 새 골격에는 소제목이 없다(docs/benchmark-finance-blog.md §3-1: 벤치마크 20편의 소제목 0건).
 // 벤치마크 실측은 문단 5~10개마다 1장, 편당 중앙값 5장, 본문 2,747자다(§3-6).
-// 48자/문단이므로 550자마다 1장이면 그 리듬과 맞는다.
-const CHARS_PER_BODY_IMAGE = 550;
+//
+// **550자에서 400자로 내렸다(2026-09-09).** 550자일 때 발행 75편의 실측 평균은 3.3장이었다
+// (대표 1 + 본문 2~3). 산술이 어긋난 이유가 둘이다: ①첫 조각(-1)은 대표 이미지 자리라
+// 본문 이미지 없이 550자를 먹고 ②마지막 조각이 275자 미만이면 앞에 붙는다. 2,100~2,600자
+// 글이면 본문 사진이 2장으로 떨어졌다. 400자면 같은 글에서 본문 3~4장, 합계 4~5장이 나와
+// 벤치마크 중앙값과 맞는다. 청사진의 예상 장수(`plannedImageCount`)도 같은 상수를 쓴다.
+const CHARS_PER_BODY_IMAGE = 400;
 // 마지막 조각이 이보다 짧으면 앞 조각에 합친다 — 100자 뒤에 이미지가 또 붙는 걸 막는다.
 const MIN_TAIL_CHARS = Math.floor(CHARS_PER_BODY_IMAGE / 2);
 
@@ -240,7 +245,11 @@ export function imageSlotsForBody(md: string): { sectionIndex: number; label: st
 // 실제 장수는 splitBodyForImages가 완성된 본문에서 다시 센다 — 이 값은 촬영 지시(장면 역할)를
 // 몇 개 준비할지 정하는 용도다.
 export function plannedImageCount(targetChars: number): { body: number; total: number } {
-  const body = Math.max(3, Math.round(targetChars / CHARS_PER_BODY_IMAGE) - 1);
+  // `targetChars`는 공백을 포함한 목표치고 슬롯 계산(`countBodyChars`)은 공백을 뺀다 —
+  // 한국어 본문에서 공백은 약 15%다. 그리고 첫 조각(-1)은 대표 이미지 자리라 본문 이미지가
+  // 없으므로 하나를 뺀다. 이 두 보정이 없으면 예상 장수가 실제보다 두 장쯤 많이 나온다.
+  const bodyChars = Math.round(targetChars * 0.85);
+  const body = Math.max(3, Math.floor(bodyChars / CHARS_PER_BODY_IMAGE) - 1);
   return { body, total: body + 1 };
 }
 
@@ -503,7 +512,15 @@ export function mdToHtml(md: string): string {
     }
 
     const ol = line.match(/^\d+\.\s+(.+)$/);
-    if (ol) {
+    // 번호 줄이 **목록**인지 **번호를 붙인 문단**인지를 가른다. 앞줄이 목록 항목이거나
+    // 바로 다음 줄이 또 번호 줄이면 목록이고, 빈 줄로 홀로 떨어진 번호 줄은 문단이다.
+    //
+    // 홀로 떨어진 번호 줄을 `<ol>`로 만들면 안 되는 이유: 빈 줄이 리스트를 닫으므로 문단마다
+    // `<ol>` 하나에 `<li>` 하나가 생기고, `start`가 없어 **모든 문단이 `1.`로 찍힌다.** 실제로
+    // 발행 글 75편 중 35편이 이렇게 나갔다(2026-09-09 실측: 한 글에 `<ol>` 11개·`<li>` 11개).
+    // 프롬프트는 이제 번호 문단을 금지하지만, 모델이 어겼을 때 발행문이 깨지는 것과 저자의
+    // 번호가 글자로 남는 것 중 후자가 낫다 — 그래서 문단 텍스트로 흘린다(번호는 보존한다).
+    if (ol && (listType === "ol" || /^\d+\.\s+\S/.test(lines[i + 1] ?? ""))) {
       flushPara();
       if (listType !== "ol") {
         closeList();

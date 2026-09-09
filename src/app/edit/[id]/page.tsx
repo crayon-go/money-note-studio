@@ -544,6 +544,10 @@ function parseTitleCandidates(raw: string | null | undefined): TitleCandidate[] 
   }
 }
 
+function isNullableString(value: unknown): value is string | null {
+  return value === null || typeof value === "string";
+}
+
 function parseGenerationChoices(raw: string | null | undefined): ContentStudioSelection | null {
   if (!raw) return null;
   try {
@@ -553,9 +557,10 @@ function parseGenerationChoices(raw: string | null | undefined): ContentStudioSe
       typeof parsed.fallback !== "boolean" || !Array.isArray(parsed.titles) || !Array.isArray(parsed.intros) ||
       !parsed.titles.every((candidate) => candidate && typeof candidate.id === "string" && typeof candidate.text === "string" && typeof candidate.archetype === "string" && typeof candidate.score === "number" && Array.isArray(candidate.reasons)) ||
       !parsed.intros.every((candidate) => candidate && typeof candidate.id === "string" && typeof candidate.assembled === "string" && typeof candidate.archetype === "string" && typeof candidate.score === "number" && Array.isArray(candidate.reasons)) ||
-      typeof parsed.selectedTitleId !== "string" || typeof parsed.selectedTitle !== "string" ||
-      typeof parsed.selectedTitleArchetype !== "string" || typeof parsed.selectedIntroId !== "string" ||
-      typeof parsed.selectedIntro !== "string" || typeof parsed.selectedIntroArchetype !== "string" ||
+      // 선택 필드는 폴백이면 null이다(2026-09-09). 구버전 기록은 항상 문자열이라 둘 다 받는다.
+      !isNullableString(parsed.selectedTitleId) || !isNullableString(parsed.selectedTitle) ||
+      !isNullableString(parsed.selectedTitleArchetype) || !isNullableString(parsed.selectedIntroId) ||
+      !isNullableString(parsed.selectedIntro) || !isNullableString(parsed.selectedIntroArchetype) ||
       (parsed.fallbackReason !== null && typeof parsed.fallbackReason !== "string")
     ) return null;
     return parsed as ContentStudioSelection;
@@ -694,7 +699,9 @@ function GenerationChoicesPanel({ choices, draft }: { choices: ContentStudioSele
   const selectedTitle = choices.titles.find((candidate) => candidate.id === choices.selectedTitleId);
   const selectedIntro = choices.intros.find((candidate) => candidate.id === choices.selectedIntroId);
   const currentIntro = extractBodyIntro(draft.body_md);
-  const editedAfterGeneration = draft.title !== choices.selectedTitle || currentIntro?.trim() !== choices.selectedIntro.trim();
+  // 폴백이면 선택 제목·도입이 없다 — 작가 원문이 그대로 초안이므로 "생성 후 편집됨"을 판정할 기준도 없다.
+  const editedAfterGeneration = choices.selectedTitle != null && choices.selectedIntro != null &&
+    (draft.title !== choices.selectedTitle || currentIntro?.trim() !== choices.selectedIntro.trim());
 
   return (
     <aside className={PANEL}>
@@ -709,43 +716,42 @@ function GenerationChoicesPanel({ choices, draft }: { choices: ContentStudioSele
           {editedAfterGeneration && <Badge tone="info">생성 후 편집됨</Badge>}
         </div>
       </div>
-      {/* 폴백은 **읽고 나서 뭘 해야 하는지**까지 적는다. 이전에는 사유 문자열만 띄웠는데,
-          그 문자열이 `root는 version="1"인 candidates여야 합니다` 류의 파서 메시지라
-          검수자가 자기 할 일로 읽지 못했다. 폴백일 때 제목과 도입 두 문단은 소재와 무관한
-          조립 문장이고(`buildFallbackStudioCandidates()`), 형태 검사는 전부 통과하므로
-          여기서 말해주지 않으면 그대로 발행된다(draft 8). */}
+      {/* 폴백은 **무슨 뜻인지**까지 적는다. 예전에는 폴백이면 조립 템플릿이 제목과 도입을
+          대신했고 여기서 "직접 고쳐라"고 안내했다. 지금은 템플릿이 없다(2026-09-09) — 폴백이면
+          작가가 쓴 제목·도입이 그대로 초안이고, 후보 기록은 진단용으로만 남는다. */}
       {choices.fallback && (
         <p role="alert" className="mb-3 rounded-lg border border-warn/40 bg-warn/10 px-3 py-2 text-[11px] leading-relaxed text-warn-fg">
-          <span className="font-bold">제목·도입을 직접 고쳐야 합니다.</span> 후보 생성이 실패해
-          제목과 첫 두 문단이 소재와 무관한 기본 문구로 채워졌습니다. 사건(날짜·주체·무슨 일)이
-          빠져 있으니 본문 앞부분을 보고 다시 쓰세요.
+          <span className="font-bold">후보 중 채택된 것이 없습니다.</span> 제목과 도입은 작가가 쓴
+          원문 그대로입니다. 아래 후보 기록은 왜 전부 탈락했는지 보는 진단용입니다.
           {choices.fallbackReason && <span className="mt-1 block font-mono opacity-80">{choices.fallbackReason}</span>}
         </p>
       )}
-      <div className="grid gap-3 text-xs">
-        {/* 실제로 쓰인 후보는 accent 면으로 구분한다 — 아래 전체 후보 목록과 같은 색이면
-            "어느 것이 채택됐나"를 다시 세어봐야 한다. */}
-        <div className="rounded-xl border border-accent/40 bg-accent/10 p-3">
-          <div className="mb-1 flex items-center justify-between gap-2">
-            <span className="font-bold text-ok-fg">선택 제목 · {choices.selectedTitleArchetype}</span>
+      {choices.selectedTitle != null && choices.selectedIntro != null && (
+        <div className="grid gap-3 text-xs">
+          {/* 실제로 쓰인 후보는 accent 면으로 구분한다 — 아래 전체 후보 목록과 같은 색이면
+              "어느 것이 채택됐나"를 다시 세어봐야 한다. */}
+          <div className="rounded-xl border border-accent/40 bg-accent/10 p-3">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <span className="font-bold text-ok-fg">선택 제목 · {choices.selectedTitleArchetype}</span>
+              {selectedTitle && (
+                <span className="tabular font-mono font-black text-ok-fg">{selectedTitle.score}점</span>
+              )}
+            </div>
+            <p className="leading-relaxed font-semibold text-ink">{choices.selectedTitle}</p>
             {selectedTitle && (
-              <span className="tabular font-mono font-black text-ok-fg">{selectedTitle.score}점</span>
+              <p className="mt-1.5 text-[11px] leading-relaxed text-ink-mid">
+                {selectedTitle.reasons.join(" / ") || "점수 사유 없음"}
+              </p>
             )}
           </div>
-          <p className="leading-relaxed font-semibold text-ink">{choices.selectedTitle}</p>
-          {selectedTitle && (
-            <p className="mt-1.5 text-[11px] leading-relaxed text-ink-mid">
-              {selectedTitle.reasons.join(" / ") || "점수 사유 없음"}
+          <div className="rounded-xl border border-accent/40 bg-accent/10 p-3">
+            <div className="mb-1 font-bold text-ok-fg">선택 도입 · {choices.selectedIntroArchetype}</div>
+            <p className="line-clamp-4 leading-relaxed whitespace-pre-line text-ink-mid">
+              {selectedIntro?.assembled ?? choices.selectedIntro}
             </p>
-          )}
+          </div>
         </div>
-        <div className="rounded-xl border border-accent/40 bg-accent/10 p-3">
-          <div className="mb-1 font-bold text-ok-fg">선택 도입 · {choices.selectedIntroArchetype}</div>
-          <p className="line-clamp-4 leading-relaxed whitespace-pre-line text-ink-mid">
-            {selectedIntro?.assembled ?? choices.selectedIntro}
-          </p>
-        </div>
-      </div>
+      )}
       <div className="mt-3 space-y-2">
         <details className="rounded-xl border border-line bg-raised">
           <summary className="cursor-pointer px-3 py-2 text-xs font-bold text-ink">

@@ -84,7 +84,7 @@ export interface VisualSceneRole {
 export interface VisualPlan {
   representative: VisualSceneRole;
   sceneRolePool: VisualSceneRole[];
-  /** 본문 이미지 수. **분량이 정한다**(markdown.ts의 550자/장), 소제목 수가 아니다. */
+  /** 본문 이미지 수. **분량이 정한다**(markdown.ts의 400자/장), 소제목 수가 아니다. */
   expectedBodyImages: number;
   /** 대표 1장 + 본문. 벤치마크 중앙값 5장. */
   expectedTotalImages: number;

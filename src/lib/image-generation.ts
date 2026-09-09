@@ -196,7 +196,7 @@ async function runImageJob(
     category: draft.topic_category,
     bodySummary: summarizeMarkdownForImage(draft.body_md ?? "", 600),
   };
-  const sections = targetSections(draft.body_md, loadSceneRoleResolver(conn, draft.topic_id));
+  const sections = targetSections(draft.body_md, loadSceneRoleResolver(conn, draft.topic_id, draft.body_md ?? ""));
   const images: BodyImage[] = [];
   let fatalMessage: string | undefined;
   job.meta.images = images;

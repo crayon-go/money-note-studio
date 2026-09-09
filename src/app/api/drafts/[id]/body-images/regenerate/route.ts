@@ -85,7 +85,7 @@ export async function POST(
     }
     heading = segment.label;
     sectionSummary = summarizeMarkdownForImage(segment.md, 320);
-    sceneRole = loadSceneRoleResolver(conn, draft.topic_id)(sectionIndex, heading);
+    sceneRole = loadSceneRoleResolver(conn, draft.topic_id, draft.body_md ?? "")(sectionIndex, heading);
   }
 
   const lease = tryAcquireDraftImageLock(draftId, `이미지 재생성(${sectionIndex})`);

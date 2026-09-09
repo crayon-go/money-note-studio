@@ -1,5 +1,4 @@
 import { OVERCLAIM_RE } from "./content-quality";
-import { withJosa } from "./josa";
 import { INTRO_ARCHETYPES, TITLE_ARCHETYPES } from "./topic-universe";
 // 패턴어 목록. `topic-dedupe.ts`는 import가 없는 순수 모듈이라 클라이언트 번들
 // 경계(edit/[id]/page.tsx → content-studio.ts)를 넘지 않는다.
@@ -81,16 +80,26 @@ export interface ContentStudioContext {
 export interface ContentStudioSelection {
   schemaVersion: 1;
   model: string;
+  /**
+   * 모델 후보가 하나도 채택되지 못했다는 표시. **폴백 문구는 없다(2026-09-09).**
+   *
+   * 예전에는 이 플래그가 서면 `buildFallbackStudioCandidates()`의 조립 문장이 제목과 도입
+   * 두 문단을 대신했다 — `○○, 여기까지 온 배경부터 짚어보면` + `○○은 조건과 기준이 자료마다
+   * 다르게 정리돼 있다. 영향 경로는 자료마다 기준이 다르다…`. 발행 75편 중 35편(47%)이 그
+   * 문장으로 시작했고, 제목 꼬리 8개가 블로그 목록에서 반복됐다. 소재와 무관한 문장을
+   * 본문 맨 앞에 박는 경로 자체를 없앴다. 지금은 폴백이면 `selected*`가 전부 null이고
+   * **작가가 쓴 제목·도입이 그대로 남는다.**
+   */
   fallback: boolean;
   fallbackReason: string | null;
   titles: StudioTitleCandidate[];
   intros: StudioIntroCandidate[];
-  selectedTitleId: string;
-  selectedTitle: string;
-  selectedTitleArchetype: string;
-  selectedIntroId: string;
-  selectedIntro: string;
-  selectedIntroArchetype: string;
+  selectedTitleId: string | null;
+  selectedTitle: string | null;
+  selectedTitleArchetype: string | null;
+  selectedIntroId: string | null;
+  selectedIntro: string | null;
+  selectedIntroArchetype: string | null;
 }
 
 export type GenerationChoices = ContentStudioSelection;
@@ -539,7 +548,11 @@ export function scoreTitleCandidates(
     if (length < TITLE_HARD_MIN || length > TITLE_HARD_MAX) {
       rejectionReasons.push(`title length must be ${TITLE_HARD_MIN}~${TITLE_HARD_MAX} characters`);
     }
-    if (!entityPresent) rejectionReasons.push("entity is required");
+    // 실체 이름 **또는** 검색어 토큰 중 하나는 있어야 한다. 예전에는 실체가 없으면 곧바로
+    // 탈락(`entity is required`)이었고, 그게 발행 제목 절반이 폴백 꼬리로 나간 첫째 원인이었다
+    // (실측 2026-09-09: 탈락 사유 대부분이 이 한 줄). 검색어 토큰이 들어간 제목은 소재를
+    // 가리키고 있으므로 실체 표기가 달라도 통과시킨다. 둘 다 없으면 그 글의 제목이 아니다.
+    if (!entityPresent && coverage === 0) rejectionReasons.push("title must contain the entity or keyword tokens");
     if (isOverclaim(candidate.text)) rejectionReasons.push("overclaim");
     if (CLICKBAIT.test(candidate.text)) rejectionReasons.push("clickbait");
     if (MARKUP.test(candidate.text)) rejectionReasons.push("markdown/html");
@@ -580,8 +593,12 @@ export function scoreIntroCandidates(
     const reasons: string[] = [];
     const rejectionReasons: string[] = [];
     const assembled = assembleCanonicalIntro(candidate.hook, candidate.lead);
-    const entityPresent = containsEntity(candidate.hook, context);
-    const coverage = keywordCoverage(candidate.hook, context.primaryQuery);
+    // 실체·검색어는 hook과 lead를 **합쳐서** 본다. hook만 보면 "2026년 8월 12일, 한국은행
+    // 금통위가 기준금리를 발표했다"처럼 §4-2가 요구하는 날짜·주체·사건 문장이 검색어를
+    // 안 담았다는 이유로 탈락하고, lead에서 바로 실체를 짚는 정상 도입이 버려진다.
+    const introText = `${candidate.hook}\n${candidate.lead}`;
+    const entityPresent = containsEntity(introText, context);
+    const coverage = keywordCoverage(introText, context.primaryQuery);
     const leadSentences = countSentences(candidate.lead);
     const signalCount = narrativeSignals(context).filter((signal) => containsAny(`${candidate.hook}\n${candidate.lead}`, [signal])).length;
     const similarity = maxSimilarity(
@@ -609,7 +626,7 @@ export function scoreIntroCandidates(
     else if (similarity >= 0.5) { score -= 13; reasons.push("recent similarity -13"); }
     if (!entityPresent || coverage === 0) rejectionReasons.push("hook must contain the entity or keyword tokens");
     // lead는 **한 문단**이라 줄바꿈이 있으면 계약 위반이다(§3). `normalizeLeadParagraph()`가
-    // 파서 경로에서 이미 합치지만, `rawIntro()`로 직접 만든 후보는 그 경로를 안 지난다.
+    // 파서 경로에서 이미 합치지만, 테스트가 직접 만든 후보는 그 경로를 안 지난다.
     if (candidate.lead.includes("\n")) rejectionReasons.push("lead must be a single paragraph without line breaks");
     if (leadSentences < LEAD_SENTENCE_MIN || leadSentences > LEAD_SENTENCE_MAX) {
       rejectionReasons.push(`lead must have ${LEAD_SENTENCE_MIN}~${LEAD_SENTENCE_MAX} sentences`);
@@ -651,110 +668,7 @@ export function selectContentStudio(
   )[0] ?? null;
 }
 
-function rawTitle(id: string, text: string, archetype: string): StudioTitleCandidate {
-  return { id, text, archetype, score: 0, reasons: [], rejected: false, rejectionReasons: [], similarity: 0 };
-}
 
-function rawIntro(id: string, hook: string, lead: string, archetype: string): StudioIntroCandidate {
-  return { id, hook, lead, archetype, assembled: assembleCanonicalIntro(hook, lead), score: 0, reasons: [], rejected: false, rejectionReasons: [], similarity: 0 };
-}
-
-export function buildFallbackStudioCandidates(context: ContentStudioContext): {
-  titles: StudioTitleCandidate[];
-  intros: StudioIntroCandidate[];
-} {
-  const compact = (value: string, max: number) => [...value.trim()].slice(0, max).join("");
-  const entity = compact(entityNames(context)[0], 12);
-  const query = compact(context.primaryQuery, 16);
-  const queryContainsEntity = normalizedDuplicateKey(query).includes(normalizedDuplicateKey(entity));
-  const base = compact(queryContainsEntity ? query : `${entity} ${query}`, 18) || entity;
-  const titleArchetype = TITLE_ARCHETYPES.includes(context.assignedTitleArchetype as typeof TITLE_ARCHETYPES[number])
-    ? context.assignedTitleArchetype : TITLE_ARCHETYPES[0];
-  const introArchetype = INTRO_ARCHETYPES.includes(context.assignedIntroArchetype as typeof INTRO_ARCHETYPES[number])
-    ? context.assignedIntroArchetype : INTRO_ARCHETYPES[0];
-  // ⚠️ **여기가 2026-08-12 예약 발행 초안의 실제 출처였다.** 이전 목록은
-  // `직접 확인한 선택 기준`·`경험에서 달랐던 점`·`기대와 실제 차이`처럼 전부 1인칭
-  // 체험담 제목이었고, lead도 `저는 ~부터 직접 확인했습니다`로 시작했다. 생활건강 리뷰
-  // 블로그에서 그대로 넘어온 문구다 — 금융에서는 **겪지 않은 일을 겪은 것처럼 쓰는 글**이
-  // 되고, 실제로 그렇게 발행됐다.
-  //
-  // 새 문구는 전부 해설자 시점이고, 벤치마크 240편의 제목 축을 따른다
-  // (docs/benchmark-finance-blog.md §4-5: 질문형 32.1% · 대조 · 관건 · 후속 `A/S` 8.3%).
-  //
-  // **꼬리를 짧은 것·긴 것 두 벌로 둔다.** `base`는 실체와 검색어에서 오므로 1자까지
-  // 짧아질 수 있고(`금`·`빚`·`달러`는 실제 금융 검색어다), 그때 짧은 꼬리만 있으면
-  // `금, 관건은 무엇인가`(12자)처럼 전부 `TITLE_HARD_MIN`(16자) 미달로 **탈락한다** —
-  // 즉 폴백이 폴백을 못 하고 `createContentStudioSelection()`이 던진다. 자리가 남으면
-  // 긴 꼬리를 써서 하한을 넘기고, `TITLE_PREFERRED_MAX`를 넘길 때만 짧은 쪽으로 내린다.
-  const titleTails: readonly [string, string][] = [
-    ["무엇이 달라지는가", "지금 무엇이 어떻게 달라지는가"],
-    ["확정된 것과 남은 것", "확정된 것과 아직 남은 것"],
-    ["쟁점은 어디에 있나", "쟁점은 정확히 어디에 있나"],
-    ["관건은 무엇인가", "지금 시점의 관건은 무엇인가"],
-    ["숫자로 다시 보기", "인용되는 숫자를 다시 보면"],
-    ["그 뒤 어떻게 됐나", "그 뒤 상황은 어떻게 됐나"],
-    ["배경부터 짚어보면", "여기까지 온 배경부터 짚어보면"],
-    ["왜 이렇게 설계됐나", "왜 이런 방식으로 설계됐나"],
-  ];
-  const fitTitle = ([short, long]: readonly [string, string]) => {
-    const compose = (tail: string) => `${base}, ${tail}`;
-    const fits = (tail: string) => [...compose(tail)].length <= TITLE_PREFERRED_MAX;
-    const text = compose(fits(long) ? long : short);
-    return [...text].slice(0, TITLE_PREFERRED_MAX).join("").replace(/[\s,]+$/g, "");
-  };
-  const titleTexts = titleTails.map(fitTitle);
-  const profile = context.narrativeProfile;
-  // `sourceAxes`는 "무엇을 근거로 딛는가"다(발표 주체·기준 시점·집계 방식…).
-  // 이전 `detailAxes`("시작 조건"·"사용 과정")와 달리 겪은 일을 전제하지 않는다.
-  const axisOne = profile?.sourceAxes?.[0] ?? "공식 자료";
-  const axisTwo = profile?.sourceAxes?.[1] ?? "기준 시점";
-  // profile.introDirection은 모델용 지시문이라 본문에 노출되면 안 되므로 fallback lead에는 쓰지 않는다.
-  const signal = profile?.signals?.[0] || "확인된";
-  // 조사는 `withJosa()`로 고른다 — `sourceAxes`는 22개 프로필에서 오고 받침이 섞여서
-  // 고정 조사를 붙이면 `기준 시점를`·`발표 주체과`가 그대로 초안에 들어간다.
-  //
-  // 어미가 전부 `~다.`인 것도 의도다. 벤치마크에서 서술형(`~다.`) 11편의 공감 중앙값이
-  // 4,203, 번호형 9편이 3,176이었다(§3-5). 경어체는 면책 문단에만 쓴다(§4-5).
-  //
-  // 각 묶음은 **한 문단으로 이어 붙여** lead가 된다(아래 `join(" ")`). 4문장이므로
-  // `LEAD_SENTENCE_MAX`를 딱 채운다 — 문장을 더 넣으면 폴백이 자기 채점에서 탈락한다.
-  const leadEnds = [
-    [`${withJosa(axisOne, "은")} 자료마다 기준이 다르다.`, `${withJosa(axisTwo, "을")} 함께 봐야 같은 숫자가 같은 뜻이 된다.`, "확정된 부분과 아직 정해지지 않은 부분을 갈라 볼 필요가 있다.", `${signal} 범위까지만 짚고 나머지는 조건을 붙여 둔다.`],
-    [`먼저 ${withJosa(axisOne, "을")} 확정한다.`, `${withJosa(axisTwo, "이")} 달라지면 결론도 함께 달라진다.`, "널리 인용되는 설명과 원자료가 어긋나는 지점이 있다.", `${signal} 내용과 추정을 섞지 않고 나눠 적는다.`],
-    [`${withJosa(axisOne, "와")} ${withJosa(axisTwo, "을")} 같은 기준으로 놓는다.`, "그러면 어디까지가 사실이고 어디부터가 해석인지 드러난다.", `${signal} 자료를 우선하고 기사 인용은 뒤로 미룬다.`, "판단이 갈리는 지점은 조건과 함께 남긴다."],
-  ];
-  // hook에는 **실체 이름을 자르지 않고 통째로** 넣는다. 제목은 `TITLE_HARD_MAX` 때문에
-  // `base`를 잘라 쓰지만 hook에는 길이 상한이 없고, 잘린 실체에 조사를 붙이면
-  // (`초장문개인종합자산관리계좌중개형은`) 채점기의 `containsEntity()`도
-  // `keywordCoverage()`도 그것을 실체로 못 알아본다. 둘이 동시에 어긋나면 인트로 셋이
-  // 전부 `hook must contain the entity or keyword tokens`로 탈락하고, **폴백이 폴백을 못 해**
-  // `createContentStudioSelection()`이 던진다. 잘라도 안전한 것은 검색어 쪽뿐이고, 그것도
-  // 낱말 경계에서만 자른다(글자 단위로 자르면 조사가 반 토막 난다).
-  const entityFull = entityNames(context)[0].trim();
-  const entityKey = normalizedDuplicateKey(entityFull);
-  const queryKey = normalizedDuplicateKey(context.primaryQuery);
-  const hookSubject = queryKey.includes(entityKey)
-    ? context.primaryQuery.trim()
-    : entityKey.includes(queryKey)
-      ? entityFull
-      // 검색어와 실체가 겹치지 않는 드문 경우. 검색어를 **두 어절까지만** 빌린다 —
-      // 조사가 붙은 어절(`돈을`)이 실체 앞에 오면 `돈을 파킹통장 금리는`처럼 문장이
-      // 깨지고, 두 어절이면 대개 관형구(`월급날마다 남는`)로 읽혀 실체를 수식한다.
-      // 검색어 낱말이 하나라도 hook에 들어가야 `keywordCoverage() > 0`이 되어 탈락하지
-      // 않으므로, 아예 빼는 선택지는 없다.
-      : `${context.primaryQuery.trim().split(/\s+/).filter(Boolean).slice(0, 2).join(" ")} ${entityFull}`;
-  // hook은 §4-2의 "사건 제시"다. 다만 폴백은 날짜·주체를 알 수 없으므로 **일어나지 않은
-  // 사건을 꾸며내지 않는다** — 소재 자체에 대해 항상 참인 진술로만 연다.
-  const hooks = [
-    `${withJosa(hookSubject, "은")} 조건과 기준이 자료마다 다르게 정리돼 있다.`,
-    `${withJosa(hookSubject, "을")} 정확히 읽으려면 기준 시점부터 확인해야 한다.`,
-    `${withJosa(hookSubject, "이")} 어디까지 확정됐는지 나눠 볼 필요가 있다.`,
-  ];
-  return {
-    titles: titleTexts.map((text, index) => rawTitle(`fallback-title-${index + 1}`, text, titleArchetype)),
-    intros: hooks.map((hook, index) => rawIntro(`fallback-intro-${index + 1}`, hook, leadEnds[index].join(" "), introArchetype)),
-  };
-}
 
 /**
  * 모델 후보가 전부 탈락했을 때 왜 그랬는지 한 줄로 요약한다.
@@ -784,37 +698,27 @@ export function createContentStudioSelection(
   model: string,
   fallbackReason: string | null = null
 ): GenerationChoices {
-  let source = candidates;
-  let fallback = source == null || fallbackReason != null;
-  let reason = fallbackReason;
-  if (!source) source = buildFallbackStudioCandidates(context);
-  let titles = scoreTitleCandidates(source.titles, context);
-  let intros = scoreIntroCandidates(source.intros, context);
-  let selected = selectContentStudio(titles, intros, context);
-  if (!selected && !fallback) {
-    fallback = true;
-    // **탈락 이유를 reason에 실어 보낸다.** 아래에서 `titles`/`intros`가 폴백 후보로
-    // 덮어써지므로, 이 시점의 진단을 남기지 않으면 모델 후보가 왜 전부 떨어졌는지
-    // 알 방법이 영구히 사라진다. `fallback: true`만 보고는 프롬프트를 고칠 수 없다.
-    reason = `candidate score threshold not met — ${summarizeRejections(titles, intros)}`;
-    source = buildFallbackStudioCandidates(context);
-    titles = scoreTitleCandidates(source.titles, context);
-    intros = scoreIntroCandidates(source.intros, context);
-    selected = selectContentStudio(titles, intros, context);
-  }
-  if (!selected && fallback) {
-    const title = titles.filter((candidate) => !candidate.rejected)
-      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))[0];
-    const intro = intros.filter((candidate) => !candidate.rejected)
-      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))[0];
-    if (title && intro) selected = { title, intro, score: title.score * 0.55 + intro.score * 0.35 + pairCoherence(title, intro, context) };
-  }
-  if (!selected) throw new Error("fallback candidate도 title/intro 최소 점수를 충족하지 못했습니다.");
+  const titles = candidates ? scoreTitleCandidates(candidates.titles, context) : [];
+  const intros = candidates ? scoreIntroCandidates(candidates.intros, context) : [];
+  const selected = candidates && fallbackReason == null ? selectContentStudio(titles, intros, context) : null;
+  // 후보가 없거나(호출 실패·XML 파싱 실패) 전부 탈락했으면 **아무것도 고르지 않는다.**
+  // 탈락 진단은 reason에 실어 둔다 — `titles`/`intros`에 채점 결과가 그대로 남으므로
+  // "왜 전부 떨어졌나"를 편집 화면에서 볼 수 있다(예전에는 폴백 후보로 덮어써서 사라졌다).
+  const reason = fallbackReason
+    ?? (candidates == null
+      ? "candidate generation unavailable"
+      : selected
+        ? null
+        : `candidate score threshold not met — ${summarizeRejections(titles, intros)}`);
   return {
-    schemaVersion: 1, model, fallback, fallbackReason: fallback ? (reason ?? "candidate generation unavailable") : null,
+    schemaVersion: 1, model, fallback: selected == null, fallbackReason: selected ? null : reason,
     titles, intros,
-    selectedTitleId: selected.title.id, selectedTitle: selected.title.text, selectedTitleArchetype: selected.title.archetype,
-    selectedIntroId: selected.intro.id, selectedIntro: selected.intro.assembled, selectedIntroArchetype: selected.intro.archetype,
+    selectedTitleId: selected?.title.id ?? null,
+    selectedTitle: selected?.title.text ?? null,
+    selectedTitleArchetype: selected?.title.archetype ?? null,
+    selectedIntroId: selected?.intro.id ?? null,
+    selectedIntro: selected?.intro.assembled ?? null,
+    selectedIntroArchetype: selected?.intro.archetype ?? null,
   };
 }
 

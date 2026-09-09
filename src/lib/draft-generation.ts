@@ -262,7 +262,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     if (studioSelection == null || studioSelection.fallback) {
       const reason = studioSelection?.fallbackReason ?? "스튜디오 호출 자체가 실패";
       emitProgress(job, "notice", {
-        message: `⚠️ 제목·도입 후보 생성 실패 → 폴백 문구로 씁니다 (${reason}). 도입 두 문단을 직접 고쳐야 합니다.`,
+        message: `제목·도입 후보를 고르지 못했습니다 (${reason}). 작가가 쓴 제목과 도입을 그대로 씁니다.`,
       });
       logOperation({
         kind: "draft",
@@ -366,8 +366,11 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     // 조용히 빈 초안을 저장하는 경로가 되지 않게 하려는 것이다.
     if (!parsed || !message) throw new Error("초안 생성이 결과 없이 끝났습니다.");
     const normalizedBodyMd = normalizeGeneratedMarkdown(parsed.body_md);
+    // 스튜디오가 후보를 고르지 못했으면(`fallback`) **작가가 쓴 제목·도입을 그대로 쓴다.**
+    // 예전에는 여기서 조립 템플릿이 작가의 도입을 지우고 들어갔다(content-studio.ts의
+    // `ContentStudioSelection.fallback` 주석).
     const finalTitle = studioSelection?.selectedTitle ?? parsed.title;
-    const bodyMd = studioSelection
+    const bodyMd = studioSelection?.selectedIntro
       ? replaceBodyIntro(normalizedBodyMd, studioSelection.selectedIntro)
       : normalizedBodyMd;
     // 초안 채점을 하지 않는다(content-quality.ts 위쪽 주석). 제목 후보만 만들어 편집
@@ -508,7 +511,10 @@ export function buildDraftUserPrompt(
     "[최근 실제 초안 서술 각도]",
     recentArchetypes.length > 0 ? recentArchetypes.join(", ") : "최근 이력 없음",
   ];
-  if (studioSelection) {
+  // 폴백 선택(`selectedTitle`·`selectedIntro`가 null)은 계약을 만들지 않는다 — 그때는 작가가
+  // 제목과 도입을 직접 쓴다. 예전에는 폴백 템플릿이 여기로 들어와 작가에게 "이 도입으로
+  // 시작하라"고 강제했고, 그 문장이 발행 글 절반의 첫 문단이 됐다.
+  if (studioSelection?.selectedTitle && studioSelection.selectedIntro) {
     lines.push(
       "",
       "[확정 제목·도입 계약]",
