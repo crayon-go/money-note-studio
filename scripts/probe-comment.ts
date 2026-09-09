@@ -4,10 +4,10 @@
 // 주의: page.evaluate 내부에 `const fn = () => {}` 같은 명명 함수를 두면
 // tsx(esbuild)의 keepNames 변환이 __name 헬퍼를 주입해 브라우저에서 ReferenceError가 난다.
 // evaluate 본문은 전부 인라인 표현식으로 작성한다.
-import { chromium, type Page } from "playwright";
-import path from "node:path";
+import { type Page } from "playwright";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 const keyword = process.argv[2] ?? "갱년기 건강";
 
 async function dumpCommentButtons(page: Page) {
@@ -30,17 +30,15 @@ async function dumpCommentButtons(page: Page) {
 }
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
+  const browser = await openNaverBrowser({
     viewport: { width: 430, height: 900 },
     isMobile: true,
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context = browser.context;
 
   const search = await context.newPage();
   await search.goto(

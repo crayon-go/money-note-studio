@@ -1,21 +1,15 @@
 // 이웃새글 피드(BlogHome) 공감 위젯 구조 확인 (읽기 전용 — 클릭 안 함).
 // 실행: npx tsx scripts/probe-feed-like.ts
-import { chromium } from "playwright";
-import path from "node:path";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
+  const browser = await openNaverBrowser({
     viewport: { width: 1440, height: 1100 },
-    userAgent:
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
   });
+  const context = browser.context;
   const page = await context.newPage();
   await page.goto("https://section.blog.naver.com/BlogHome.naver?directoryNo=0&currentPage=1&groupId=0", {
     waitUntil: "domcontentloaded",

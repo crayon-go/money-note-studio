@@ -1,17 +1,13 @@
 // nidlogin 페이지의 입력 필드·버튼·캡차/2FA 요소 셀렉터를 읽기 전용으로 덤프 (로그인 시도 안 함).
 // 실행: npx tsx scripts/probe-login.ts
-import { chromium } from "playwright";
+import { openNaverBrowser } from "../src/lib/naver-browser";
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
-  const ctx = await browser.newContext({
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
     viewport: { width: 1280, height: 900 },
-    userAgent:
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
   });
-  const page = await ctx.newPage();
+  const context = browser.context;
+  const page = await context.newPage();
   await page.goto("https://nid.naver.com/nidlogin.login", { waitUntil: "domcontentloaded", timeout: 20000 });
   await page.waitForTimeout(1500);
 

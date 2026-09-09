@@ -19,14 +19,13 @@
 //     categories: [ { categoryNo, name, parentCategoryNo, open } ]
 //   }
 
-import { chromium } from "playwright";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { requireBlogId } from "../src/lib/blog-id";
 import { dataPath } from "../src/lib/data-path";
 import { ensureNaverSession } from "../src/lib/ensure-naver-session";
+import { openNaverBrowser } from "../src/lib/naver-browser";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 const OUTPUT_PATH = dataPath("naver-category-map.json");
 
 interface CategoryFormView {
@@ -69,12 +68,10 @@ async function main() {
   }
   await fs.mkdir(path.dirname(OUTPUT_PATH), { recursive: true });
 
-  const browser = await chromium.launch({ headless: true });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
-  });
+  // 화면을 열지 않고 API만 부르지만, 브라우저를 만드는 자리는 여기서도 하나다
+  // (`naver-browser.ts`) — 세션을 프로필에서 읽어야 하고, 요청 헤더도 같아야 한다.
+  const browser = await openNaverBrowser({ viewport: { width: 1280, height: 900 } });
+  const context = browser.context;
 
   const url = `https://blog.naver.com/PostWriteFormManagerOptions.naver?blogId=${encodeURIComponent(blogId)}`;
   // PostWriteForm에서 호출하는 API라 Referer를 맞춰주는 편이 안전.

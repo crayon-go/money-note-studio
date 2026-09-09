@@ -1,7 +1,7 @@
 // 네이버 블로그 자동 발행 모듈.
 //
 // 책임:
-//   - storageState로 컨텍스트 복원 → PostWriteForm 진입
+//   - 자동화 전용 Chrome 프로필로 컨텍스트 복원 → PostWriteForm 진입
 //   - 제목 / 본문(HTML paste) / 대표 이미지 / 카테고리 / 태그 / 공개설정 / 예약시각 입력
 //   - 임시저장 또는 최종 발행
 //
@@ -20,14 +20,13 @@
 //   - 태그: "input.tag_input__rvUB5"
 //   - 최종 발행: "button.confirm_btn__WEaBq"
 
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import { desktopUserAgent } from "./browser-ua";
+import { type BrowserContext, type Page } from "playwright";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { dataPath } from "./data-path";
+import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 import { normalizeNaverTags } from "./tags";
-
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 
 const STICKER_ALLOWED_INDEXES = [0, 1, 4, 5, 6, 7, 8, 9, 10, 15, 17, 18, 23];
 
@@ -86,27 +85,21 @@ export interface NaverPublishResult {
 }
 
 export async function publishToNaver(input: NaverPublishInput): Promise<NaverPublishResult> {
-  const sessionExists = await fs.stat(SESSION_PATH).catch(() => null);
-  if (!sessionExists) {
+  if (!storedNaverSessionExists()) {
     return {
       ok: false,
       lastStep: "preflight",
-      error: `세션 없음: ${SESSION_PATH}. \`npm run naver:login\` 실행 필요.`,
+      error: "네이버 세션이 없습니다. `npm run naver:login` 실행 필요.",
     };
   }
 
-  const browser: Browser = await chromium.launch({
-    headless: !input.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
-    // 날짜 캘린더 팝오버가 화면 하단으로 잘리지 않도록 충분한 높이 확보.
+  // 브라우저를 만드는 것은 `naver-browser.ts` 하나다(그쪽 주석: headless shell 지문).
+  // 여기서 지정하는 것은 화면 크기뿐 — 날짜 캘린더 팝오버가 하단으로 잘리지 않을 높이다.
+  const browser = await openNaverBrowser({
+    headed: input.headed,
     viewport: { width: 1440, height: 1100 },
-    userAgent: desktopUserAgent(browser),
   });
+  const context: BrowserContext = browser.context;
 
   const page = await context.newPage();
   let lastStep = "navigate";
@@ -179,7 +172,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
       await safeClick(page, "button.save_btn__bzc5B", 8_000);
       // '임시저장 완료' 토스트 또는 dialog 대기
       await page.waitForTimeout(2_500);
-      await context.storageState({ path: SESSION_PATH }); // 갱신된 세션 저장
+      await saveNaverSessionSnapshot(context); // 갱신된 세션 스냅샷
       await browser.close();
       return { ok: true, lastStep };
     }
@@ -234,7 +227,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
       // 5초 헤드 모드면 사용자 검증 대기
       if (input.headed) await page.waitForTimeout(5_000);
       // 세션 갱신 (가능한 한 오래 살리기)
-      await context.storageState({ path: SESSION_PATH }).catch(() => {});
+      await saveNaverSessionSnapshot(context).catch(() => {});
       await browser.close();
       return { ok: true, lastStep, screenshotPath, bodyDumpPath };
     }
@@ -260,7 +253,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
       }
     }
 
-    await context.storageState({ path: SESSION_PATH });
+    await saveNaverSessionSnapshot(context);
     await browser.close();
     return { ok: true, lastStep, url: resultUrl };
   } catch (err) {
@@ -1194,22 +1187,15 @@ export interface AppendToPostResult {
 export async function appendToExistingPost(
   input: AppendToPostInput
 ): Promise<AppendToPostResult> {
-  const sessionExists = await fs.stat(SESSION_PATH).catch(() => null);
-  if (!sessionExists) {
-    return { ok: false, lastStep: "preflight", error: `세션 없음: ${SESSION_PATH}. npm run naver:login 실행 필요.` };
+  if (!storedNaverSessionExists()) {
+    return { ok: false, lastStep: "preflight", error: "네이버 세션이 없습니다. npm run naver:login 실행 필요." };
   }
 
-  const browser: Browser = await chromium.launch({
-    headless: !input.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: input.headed,
     viewport: { width: 1440, height: 1100 },
-    userAgent: desktopUserAgent(browser),
   });
+  const context: BrowserContext = browser.context;
 
   const page = await context.newPage();
   let lastStep = "navigate";
@@ -1292,7 +1278,7 @@ export async function appendToExistingPost(
     await page.click("button.confirm_btn__WEaBq", { timeout: 8000 });
     await page.waitForTimeout(4_000);
 
-    await context.storageState({ path: SESSION_PATH }).catch(() => {});
+    await saveNaverSessionSnapshot(context).catch(() => {});
     await browser.close();
     return { ok: true, lastStep };
   } catch (err) {

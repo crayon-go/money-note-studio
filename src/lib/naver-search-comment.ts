@@ -1,5 +1,6 @@
-import { chromium, type Browser, type BrowserContext } from "playwright";
-import { NAVER_SESSION_PATH } from "./naver-session";
+import { type BrowserContext } from "playwright";
+import { openNaverBrowser } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 import { CommentBlockedError, CommentUnavailableError, pickCommentTemplate, writeComment } from "./naver-neighbor-comment";
 import { createSearchFeeder, gotoMobileSearch } from "./naver-search-feeder";
 import { AI_COMMENT_SKIP, extractPostSnippet, generateAiComment } from "./naver-comment-ai";
@@ -10,7 +11,6 @@ import {
   searchCommentBlogCooldownDays,
 } from "./neighbor-comment-attempt-history";
 import { isSafeCommentText } from "./neighbor-template-quality";
-import fs from "node:fs";
 import { breakerMessage, commentPace, failureBreakerThreshold, nextPaceMs } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
@@ -58,7 +58,7 @@ export interface SearchCommentSummary {
 const ABORT_MESSAGE = "검색 글 댓글 자동화 작업이 취소되었습니다.";
 
 export async function runSearchComments(input: SearchCommentInput): Promise<SearchCommentSummary> {
-  if (!fs.existsSync(NAVER_SESSION_PATH)) throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션이 없습니다. npm run naver:login 실행 필요");
 
   const keyword = input.keyword.trim();
   if (!keyword) throw new Error("검색 키워드가 비어 있습니다.");
@@ -71,20 +71,16 @@ export async function runSearchComments(input: SearchCommentInput): Promise<Sear
   input.onEvent?.({ type: "target", target: visitCount, configured: input.visitCount });
   const rollNotice = runTargetNotice(visitCount, input.visitCount, spread, "개");
   if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
-  const browser: Browser = await chromium.launch({
-    headless: !input.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: NAVER_SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: input.headed,
     viewport: input.headed ? { width: 520, height: 900 } : { width: 430, height: 900 },
     isMobile: true,
+    // 모바일 UA는 이 경로의 셀렉터가 그 화면에 맞춰 검증돼 있어 바꾸지 않는다.
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context: BrowserContext = browser.context;
 
   try {
     const page = await context.newPage();

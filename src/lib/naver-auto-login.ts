@@ -1,4 +1,4 @@
-// 저장된 자격증명으로 네이버 자동 로그인 → storageState 저장.
+// 저장된 자격증명으로 네이버 자동 로그인 → 자동화 전용 Chrome 프로필에 세션 저장.
 //
 // 주의(왜 이렇게 조심하는가):
 //   기존 scripts/naver-login.ts 주석대로, 네이버는 자동 입력을 탐지하면 캡차·2단계 인증·
@@ -21,18 +21,34 @@
 //      잠금이 풀려 **이미 걸린 계정에 로그인을 또 밀어넣었다.** 그래서 보호조치는 연속 실패
 //      카운터가 아니라 **별도 홀드 파일**로 잠근다 — 자격증명을 다시 저장해도 풀리지 않고,
 //      사람이 네이버에서 직접 해제하고 화면에서 "해제 확인"을 눌러야 풀린다.
+//
+// 2026-09-09 재발 뒤 실측으로 고친 것(그날 계정을 만진 것은 이 경로 **한 번**뿐이었다):
+//   ⑦ **브라우저를 `naver-browser.ts`가 만든다.** 이 파일이 띄우던 headless shell 바이너리가
+//      요청마다 `sec-ch-ua`에 HeadlessChrome을 적어 보내고 있었다(그쪽 주석에 실측값).
+//   ⑧ **"로그인 상태 유지"가 켜진 적이 없었다.** `#keep`을 찾고 있었는데 현재 폼의 체크박스는
+//      `#loginStay`(name `nvlong`)라 `count()===0`으로 조용히 false였다 — ⑤의 절반이 실효가
+//      없었다. 지금은 후보를 순서대로 시도하고, **켜졌는지와 인증 쿠키가 만료 시각을 받았는지**를
+//      따로 확인해 둘 다 기록한다. 못 켜면 계정 기록에 실패로 남긴다(조용히 넘기지 않는다).
+//   ⑨ **타이핑 간격이 등차수열이었다.** `80 + ((nowMs + i*37) % 100)`은 80·117·154·91…로
+//      차이가 +37/−63만 반복하고, 아이디와 비밀번호가 같은 seed를 써서 첫 글자 간격까지 같았다.
+//      로그인 폼에는 행위 수집 필드(`#bvsd`)가 있다. 지금은 필드별 seed + 섞는 해시이고,
+//      **마우스 이동이 0이었던 것**도 함께 고쳤다.
+//   ⑩ **실패로 끝난 화면의 증거를 남긴다.** 그날 보호조치를 우리 코드가 본 적이 없어
+//      `account_events`에 화면이 하나도 없었다. 이제 `ok`가 아닌 결말에는 제목·URL·본문
+//      앞부분을 함께 적는다(저장 직전 `maskAccountSecrets()`를 지난다).
 
-import { chromium } from "playwright";
-import { desktopUserAgent } from "./browser-ua";
+import type { BrowserContext, Page } from "playwright";
 import fs from "node:fs";
 import path from "node:path";
 import { getCredentials } from "./naver-credentials";
-import { NAVER_SESSION_PATH } from "./naver-session";
+import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 import { recordAccountEvent } from "./account-events";
 import {
   classifyNaverPage,
   naverPageStateAdvice,
   probeNaverPage,
+  type NaverPageProbe,
   type NaverPageState,
 } from "./naver-page-state";
 
@@ -214,20 +230,73 @@ export function clearLoginBackoff() {
   if (fs.existsSync(BACKOFF_PATH)) fs.rmSync(BACKOFF_PATH);
 }
 
-// 사람처럼 한 글자씩 입력(고정 간격 + 약간의 흔들림). page.type의 delay와 유사하나 명시적으로.
-async function humanType(page: import("playwright").Page, selector: string, text: string, nowMs: number) {
+// 결정적 의사난수. `Math.random()`을 쓰지 않는 이유는 발행 시각 규칙과 같다 — 같은 입력에
+// 같은 수열이 나와야 테스트가 분포를 잴 수 있다. 대신 **섞는다**: 예전 식은 나머지 연산만 써서
+// 간격이 등차수열(+37/−63 반복)이었고, 그건 흔들림이 아니라 규칙적인 패턴이다.
+function mix32(value: number): number {
+  let x = value | 0;
+  x = (x ^ (x >>> 16)) * 0x7feb352d;
+  x = (x ^ (x >>> 15)) * 0x846ca68b;
+  x = x ^ (x >>> 16);
+  return x >>> 0;
+}
+
+// 필드마다 다른 seed. 아이디와 비밀번호가 같은 `nowMs`를 쓰면 두 필드의 간격 수열이 통째로
+// 같아진다(첫 글자 간격까지 같았다).
+function typingSeed(field: string, nowMs: number): number {
+  let hash = nowMs | 0;
+  for (let i = 0; i < field.length; i++) hash = mix32(hash + field.charCodeAt(i) * 0x9e3779b1);
+  return hash;
+}
+
+/** 글자당 지연(ms). 범위는 80~180 — 가드 ①이 정한 값이고 좁히지 않는다. */
+export function keystrokeDelayMs(seed: number, index: number): number {
+  return 80 + (mix32(seed + index * 0x9e3779b1) % 101);
+}
+
+// 클릭 전에 마우스를 실제로 움직인다.
+//
+// 왜: 실측에서 자동 로그인은 마우스 이벤트가 **0**이었다. 사람이 아이디 칸을 누르려면 반드시
+// 궤적이 남는다. 목표점 근처까지 두 번에 나눠 옮기고, 클릭 자체는 locator에 맡긴다 —
+// 좌표로 직접 누르면 화면이 조금 밀렸을 때 빈 곳을 누르고, 그건 로그인 실패로 나타난다.
+//
+// 요소를 못 찾으면 조용히 넘어간다: 이동은 보조 신호이고, 여기서 던지면 이동 하나 때문에
+// 로그인 경로 전체가 막힌다.
+async function moveMouseTo(page: Page, selector: string, seed: number): Promise<void> {
+  try {
+    const box = await page.locator(selector).first().boundingBox({ timeout: 3_000 });
+    if (!box) return;
+    const jitterX = (mix32(seed) % 11) - 5;
+    const jitterY = (mix32(seed + 7) % 7) - 3;
+    const targetX = box.x + box.width / 2 + jitterX;
+    const targetY = box.y + box.height / 2 + jitterY;
+    const wayX = box.x + (mix32(seed + 13) % Math.max(1, Math.round(box.width)));
+    const wayY = box.y - 40 - (mix32(seed + 19) % 40);
+    await page.mouse.move(Math.max(0, wayX), Math.max(0, wayY), { steps: 12 });
+    await page.waitForTimeout(40 + (mix32(seed + 23) % 90));
+    await page.mouse.move(targetX, targetY, { steps: 10 });
+    await page.waitForTimeout(30 + (mix32(seed + 29) % 70));
+  } catch {
+    // 위 주석 참고 — 이동 실패는 로그인 실패가 아니다.
+  }
+}
+
+// 사람처럼 한 글자씩 입력. 칸으로 마우스를 옮긴 뒤 클릭하고, 글자마다 80~180ms 쉰다.
+async function humanType(page: Page, selector: string, text: string, nowMs: number) {
+  const seed = typingSeed(selector, nowMs);
+  await moveMouseTo(page, selector, seed);
   await page.click(selector);
+  await page.waitForTimeout(120 + (mix32(seed + 31) % 180));
   for (let i = 0; i < text.length; i++) {
     await page.type(selector, text[i], { delay: 0 });
-    // 80~180ms 흔들림. Date.now/Math.random 미사용(워크플로 호환) — 인덱스 기반 의사난수.
-    const jitter = 80 + ((nowMs + i * 37) % 100);
+    const jitter = keystrokeDelayMs(seed, i);
     await page.waitForTimeout(jitter);
   }
 }
 
 // 로그인 버튼 클릭. 네이버 반응형 개편으로 버튼 셀렉터가 여러 개라, 후보를 순서대로 시도한다.
 // 각 후보는 보일 때만(visible) 짧은 타임아웃으로 클릭 — 없는 셀렉터에서 30초씩 낭비하지 않게.
-async function clickLoginButton(page: import("playwright").Page): Promise<void> {
+async function clickLoginButton(page: Page, nowMs: number): Promise<void> {
   const candidates = [
     "#loginBtn_row",
     "#loginBtn_column",
@@ -239,6 +308,8 @@ async function clickLoginButton(page: import("playwright").Page): Promise<void> 
     const locator = page.locator(sel).first();
     try {
       if (await locator.isVisible({ timeout: 1500 }).catch(() => false)) {
+        // 버튼도 마우스로 다가가서 누른다(비밀번호 칸에서 버튼까지의 이동이 남는다).
+        await moveMouseTo(page, sel, typingSeed(sel, nowMs));
         await locator.click({ timeout: 5_000 });
         return;
       }
@@ -256,25 +327,80 @@ async function clickLoginButton(page: import("playwright").Page): Promise<void> 
 // 1회"라는 신호다. 2026-08~09 보호조치 구간에서 세션 만료 → 자동 재로그인이 하루에 여러 번
 // 일어났고, 그 빈도 자체가 사람의 사용 패턴과 달랐다.
 //
-// 못 켜도 계속 진행한다(조용한 폴백을 허용하는 이유): 체크박스를 못 찾는 경우는 네이버가 화면을
-// 바꾼 경우뿐이고, 그때도 로그인 자체는 된다. 실패하는 것보다 세션이 짧아지는 편이 낫다.
-// 대신 켜졌는지 여부를 성공 기록의 detail에 남겨, 조용히 꺼진 채로 오래 가지 않게 한다.
-async function enableKeepLogin(page: import("playwright").Page): Promise<boolean> {
-  try {
-    const keep = page.locator("#keep").first();
-    if ((await keep.count()) === 0) return false;
-    if (await keep.isChecked().catch(() => false)) return true;
-    // 체크박스는 CSS로 숨겨져 있을 수 있어 라벨을 먼저 누른다.
-    const label = page.locator("label[for='keep']").first();
-    if (await label.isVisible({ timeout: 1_000 }).catch(() => false)) {
-      await label.click({ timeout: 3_000 });
-    } else {
-      await keep.check({ force: true, timeout: 3_000 });
+// 못 켜도 로그인은 계속 진행한다(조용한 폴백을 허용하는 이유): 체크박스를 못 찾는 경우는
+// 네이버가 화면을 바꾼 경우뿐이고, 그때도 로그인 자체는 된다. 실패하는 것보다 세션이 짧아지는
+// 편이 낫다. **다만 조용히 넘기지는 않는다** — 못 켰으면 계정 기록에 실패로 남긴다.
+//
+// 셀렉터가 후보 목록인 이유(2026-09-09): 이 함수는 `#keep`만 찾고 있었고 현재 폼의 체크박스는
+// `#loginStay`(name `nvlong`)다. `count()===0`으로 조용히 false를 돌려줬기 때문에 이 기능이
+// **켜진 적이 없었다.** 다음에 네이버가 id를 또 바꾸면 name 후보가 받아낸다.
+const KEEP_LOGIN_SELECTORS = ["#loginStay", "input[name='nvlong']", "#keep"] as const;
+
+interface KeepLoginResult {
+  /** 체크박스가 켜진 상태로 확인됐는가. */
+  on: boolean;
+  /** 실제로 걸린 셀렉터. 네이버가 화면을 바꿨을 때 어느 후보가 살아 있는지 기록에 남는다. */
+  selector: string | null;
+}
+
+async function enableKeepLogin(page: Page): Promise<KeepLoginResult> {
+  for (const selector of KEEP_LOGIN_SELECTORS) {
+    try {
+      const keep = page.locator(selector).first();
+      if ((await keep.count()) === 0) continue;
+      if (await keep.isChecked().catch(() => false)) return { on: true, selector };
+      // 체크박스는 CSS로 숨겨져 있을 수 있어 라벨을 먼저 누른다.
+      const id = await keep.getAttribute("id").catch(() => null);
+      const label = id ? page.locator(`label[for='${id}']`).first() : null;
+      if (label && (await label.isVisible({ timeout: 1_000 }).catch(() => false))) {
+        await label.click({ timeout: 3_000 });
+      } else {
+        await keep.check({ force: true, timeout: 3_000 });
+      }
+      const on = await keep.isChecked().catch(() => false);
+      if (on) return { on, selector };
+    } catch {
+      // 이 후보 실패 — 다음 후보로.
     }
-    return await keep.isChecked().catch(() => false);
-  } catch {
-    return false;
   }
+  return { on: false, selector: null };
+}
+
+/**
+ * 인증 쿠키가 **만료 시각을 받았는가**. "로그인 상태 유지"가 실제로 먹었는지의 결과 확인이다.
+ *
+ * 체크박스가 켜진 것과 세션이 오래 사는 것은 다른 사실이다 — 켜졌다고 기록하고 쿠키는 여전히
+ * 세션 쿠키(브라우저를 닫으면 사라짐)일 수 있고, 그러면 재로그인 빈도는 하나도 줄지 않는다.
+ * 실패해도 로그인은 성공으로 둔다(확인 실패가 로그인 실패는 아니다).
+ */
+async function authCookiePersistence(
+  context: BrowserContext
+): Promise<{ persistent: boolean; expiresInDays: number | null }> {
+  try {
+    const cookies = await context.cookies(["https://nid.naver.com", "https://www.naver.com", "https://blog.naver.com"]);
+    const auth = cookies.filter((cookie) => cookie.name === "NID_AUT" || cookie.name === "NID_SES");
+    const latest = auth.reduce((max, cookie) => Math.max(max, cookie.expires ?? -1), -1);
+    if (auth.length === 0 || latest <= 0) return { persistent: false, expiresInDays: null };
+    return { persistent: true, expiresInDays: Math.round((latest * 1000 - Date.now()) / 86_400_000) };
+  } catch {
+    return { persistent: false, expiresInDays: null };
+  }
+}
+
+/**
+ * 실패로 끝난 화면의 증거. `ok`가 아닌 결말에는 이걸 계정 기록의 detail로 함께 넣는다.
+ *
+ * 2026-09-09 보호조치 때 `account_events`에는 "자동 로그인 성공"만 있고 네이버가 무슨 화면을
+ * 돌려줬는지는 어디에도 없었다 — 사용자가 자기 브라우저에서 발견해 알려줘야 했다.
+ * 본문은 앞부분만 넣고, 저장 직전 `maskAccountSecrets()`가 아이디를 지운다(account-events.ts).
+ */
+function pageEvidence(probe: NaverPageProbe): Record<string, unknown> {
+  return {
+    pageTitle: (probe.title ?? "").slice(0, 200),
+    pageUrl: probe.url,
+    pageText: probe.bodyText.replace(/\s+/g, " ").trim().slice(0, 600),
+    hasCaptchaElement: Boolean(probe.hasCaptchaElement),
+  };
 }
 
 // 화면 상태를 로그인 결과 코드로. 보호조치만 별도 코드(`protected`)로 가른다 — 나머지는
@@ -353,11 +479,11 @@ export async function runAutoLogin(opts: {
     return { ok: false, code: "backoff", message };
   }
 
-  // 기기 쿠키를 이어받는다. 세션 파일에는 만료된 인증 쿠키와 **기기 식별 쿠키가 함께** 있고,
-  // 후자를 버리면 네이버 입장에서는 매번 처음 보는 기기다(2026-09-05 보호조치 원인 ①).
-  // 파일이 깨져 있으면 그대로 던지지 않고 새 컨텍스트로 진행한다 — 세션 파일 손상 때문에
-  // 로그인 자체를 못 하면 복구 경로가 사라진다.
-  const reuseSession = fs.existsSync(NAVER_SESSION_PATH);
+  // 기기를 이어받는다. 예전에는 매 재로그인이 storageState 없는 새 컨텍스트였고, 네이버는 기기
+  // 쿠키(NNB 등)로 기기를 식별하므로 세션이 만료될 때마다 "처음 보는 기기에서의 로그인"이
+  // 반복됐다(2026-09-05 보호조치 원인 ①). 지금은 쿠키뿐 아니라 캐시·로컬 저장소까지 프로필
+  // 디렉터리에 남는다 — 이어받는 대상이 더 넓어졌다(`naver-browser.ts`).
+  const reuseSession = storedNaverSessionExists();
   recordAccountEvent({
     kind: "login",
     action: "자동 로그인 시도",
@@ -366,43 +492,31 @@ export async function runAutoLogin(opts: {
     detail: { reuseSession, headed: Boolean(opts.headed) },
   });
 
-  const browser = await chromium.launch({
-    headless: !opts.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
+  const browser = await openNaverBrowser({
+    headed: opts.headed,
+    viewport: { width: 1280, height: 900 },
   });
+  const context = browser.context;
   try {
-    let context: import("playwright").BrowserContext;
-    const contextOptions = {
-      viewport: { width: 1280, height: 900 },
-      locale: "ko-KR",
-      timezoneId: "Asia/Seoul",
-      userAgent: desktopUserAgent(browser),
-    } as const;
-    try {
-      context = await browser.newContext(
-        reuseSession ? { ...contextOptions, storageState: NAVER_SESSION_PATH } : contextOptions
-      );
-    } catch {
-      context = await browser.newContext(contextOptions);
-    }
     const page = await context.newPage();
     await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.waitForTimeout(800);
 
     // 로그인 화면에 도착하기 전에 이미 보호조치·캡차 화면이면 입력하지 않는다.
-    const before = classifyNaverPage(await probeNaverPage(page));
+    const beforeProbe = await probeNaverPage(page);
+    const before = classifyNaverPage(beforeProbe);
     if (before === "protection") {
-      return failProtection(before, page.url(), trigger, opts.nowMs, context);
+      return failProtection(before, beforeProbe, trigger, opts.nowMs);
     }
 
     // 이어받은 쿠키로 이미 로그인 상태일 수 있다(만료 판정이 캐시·타이밍으로 어긋난 경우).
     // 그때는 타이핑을 아예 하지 않는다 — 자동 입력이 탐지의 대상이므로 건너뛸 수 있으면 이득이다.
     const needsForm = await page.locator("#id").first().isVisible({ timeout: 3_000 }).catch(() => false);
-    let keepLogin = false;
+    let keepLogin: KeepLoginResult = { on: false, selector: null };
     if (needsForm) {
       keepLogin = await enableKeepLogin(page);
 
-      // 입력 — 사람처럼 타이핑.
+      // 입력 — 사람처럼 타이핑(칸마다 마우스로 다가가고 글자마다 80~180ms 쉰다).
       await humanType(page, "#id", creds.id, opts.nowMs);
       await page.waitForTimeout(300);
       await humanType(page, "#pw", creds.password, opts.nowMs);
@@ -414,16 +528,17 @@ export async function runAutoLogin(opts: {
       // 보이는 버튼을 먼저 누르고, 안 되면 나머지 후보를 순서대로 시도한다.
       await Promise.all([
         page.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => {}),
-        clickLoginButton(page),
+        clickLoginButton(page, opts.nowMs),
       ]);
       await page.waitForTimeout(2500);
     }
 
     // 보호조치/캡차/2FA/오류 화면 감지 — 봇은 못 푸므로 즉시 실패.
-    const state = classifyNaverPage(await probeNaverPage(page));
+    const afterProbe = await probeNaverPage(page);
+    const state = classifyNaverPage(afterProbe);
     if (state !== "ok") {
       if (state === "protection") {
-        return failProtection(state, page.url(), trigger, opts.nowMs, context);
+        return failProtection(state, afterProbe, trigger, opts.nowMs);
       }
       const verdict = resultForState(state);
       recordFailure(opts.nowMs);
@@ -433,20 +548,21 @@ export async function runAutoLogin(opts: {
         outcome: "fail",
         triggerSource: trigger,
         pageState: state,
-        url: page.url(),
+        url: afterProbe.url,
         message: verdict.message,
+        detail: pageEvidence(afterProbe),
       });
-      await context.close().catch(() => {});
       return verdict;
     }
 
     // 세션 검증 — 내 블로그가 열리면 성공.
     await page.goto(VERIFY_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.waitForTimeout(2000);
-    const verifyState = classifyNaverPage(await probeNaverPage(page));
-    const finalUrl = page.url();
+    const verifyProbe = await probeNaverPage(page);
+    const verifyState = classifyNaverPage(verifyProbe);
+    const finalUrl = verifyProbe.url;
     if (verifyState === "protection") {
-      return failProtection(verifyState, finalUrl, trigger, opts.nowMs, context);
+      return failProtection(verifyState, verifyProbe, trigger, opts.nowMs);
     }
     if (verifyState !== "ok" || !/naver\.com/.test(finalUrl)) {
       recordFailure(opts.nowMs);
@@ -462,21 +578,48 @@ export async function runAutoLogin(opts: {
         pageState: verifyState,
         url: finalUrl,
         message,
+        detail: pageEvidence(verifyProbe),
       });
-      await context.close().catch(() => {});
       return { ok: false, code: verifyState === "login-error" ? "bad-credentials" : "error", message };
     }
 
-    await context.storageState({ path: NAVER_SESSION_PATH });
+    // 로그인 상태 유지가 실제로 먹었는지 확인한다(체크박스 상태 ≠ 쿠키 만료 시각).
+    const persistence = await authCookiePersistence(context);
+    await saveNaverSessionSnapshot(context);
     clearLoginBackoff(); // 성공 — 실패 카운터 리셋.
     recordAccountEvent({
       kind: "login",
       action: needsForm ? "자동 로그인 성공" : "기존 기기 쿠키로 세션 복구(입력 없음)",
       outcome: "ok",
       triggerSource: trigger,
-      detail: { reuseSession, keepLogin, typed: needsForm },
+      detail: {
+        reuseSession,
+        keepLogin: keepLogin.on,
+        keepLoginSelector: keepLogin.selector,
+        sessionPersistent: persistence.persistent,
+        sessionExpiresInDays: persistence.expiresInDays,
+        typed: needsForm,
+      },
     });
-    await context.close().catch(() => {});
+    // 타이핑을 했는데 유지가 안 걸렸으면 남긴다. 로그인 자체는 성공이지만, 이 상태가 오래
+    // 이어지면 세션이 짧아 재로그인이 잦아지고 그 빈도가 보호조치의 재료였다(⑧).
+    if (needsForm && (!keepLogin.on || !persistence.persistent)) {
+      recordAccountEvent({
+        kind: "guard",
+        action: "로그인 상태 유지가 걸리지 않음",
+        outcome: "fail",
+        triggerSource: trigger,
+        message:
+          "로그인은 됐지만 세션이 짧게 유지됩니다. 네이버 로그인 폼이 바뀌었을 수 있습니다 — " +
+          "`KEEP_LOGIN_SELECTORS` 후보를 실제 화면에서 다시 확인하세요.",
+        detail: {
+          keepLogin: keepLogin.on,
+          keepLoginSelector: keepLogin.selector,
+          keepLoginCandidates: [...KEEP_LOGIN_SELECTORS],
+          sessionPersistent: persistence.persistent,
+        },
+      });
+    }
     return { ok: true, code: "ok", message: "자동 로그인 성공. 세션을 저장했습니다." };
   } catch (err) {
     recordFailure(opts.nowMs);
@@ -490,7 +633,7 @@ export async function runAutoLogin(opts: {
     });
     return { ok: false, code: "error", message };
   } finally {
-    await browser.close().catch(() => {});
+    await browser.close();
   }
 }
 
@@ -500,23 +643,23 @@ export async function runAutoLogin(opts: {
 // 사용자에게 "연속 실패 3회" 안내가 같이 떠서 조치(자격증명 재저장)를 틀린 쪽으로 유도한다.
 async function failProtection(
   state: NaverPageState,
-  url: string,
+  probe: NaverPageProbe,
   trigger: AutoLoginTrigger,
-  nowMs: number,
-  context: import("playwright").BrowserContext
+  nowMs: number
 ): Promise<AutoLoginResult> {
   const advice = naverPageStateAdvice(state);
-  setProtectionHold({ state, message: advice, url, nowMs });
+  setProtectionHold({ state, message: advice, url: probe.url, nowMs });
   recordAccountEvent({
     kind: "login",
     action: "자동 로그인 중 보호조치 화면",
     outcome: "detected",
     triggerSource: trigger,
     pageState: state,
-    url,
+    url: probe.url,
+    // 화면 증거를 함께 남긴다 — 이 사건이 "무슨 화면이었나"를 되짚을 유일한 자리다(⑩).
     message: advice,
+    detail: pageEvidence(probe),
   });
-  await context.close().catch(() => {});
   return { ok: false, code: "protected", message: advice };
 }
 

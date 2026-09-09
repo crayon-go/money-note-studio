@@ -1,10 +1,9 @@
-import { chromium, type Browser, type BrowserContext, type Frame } from "playwright";
-import { desktopUserAgent } from "./browser-ua";
-import { NAVER_SESSION_PATH } from "./naver-session";
+import { type BrowserContext, type Frame } from "playwright";
+import { openNaverBrowser } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 import { clickLikeButton } from "./naver-like-button";
 import { createSearchFeeder, gotoMobileSearch } from "./naver-search-feeder";
 import { recordLikeHistory } from "./neighbor-like-history";
-import fs from "node:fs";
 import { breakerMessage, failureBreakerThreshold, likePace, nextPaceMs } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
@@ -47,7 +46,7 @@ export interface SearchLikeSummary {
 const ABORT_MESSAGE = "검색 하트 자동화 작업이 취소되었습니다.";
 
 export async function runSearchLikes(input: SearchLikeInput): Promise<SearchLikeSummary> {
-  if (!fs.existsSync(NAVER_SESSION_PATH)) throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션이 없습니다. npm run naver:login 실행 필요");
 
   const keyword = input.keyword.trim();
   if (!keyword) throw new Error("검색 키워드가 비어 있습니다.");
@@ -60,17 +59,11 @@ export async function runSearchLikes(input: SearchLikeInput): Promise<SearchLike
   input.onEvent?.({ type: "target", target: targetCount, configured: input.targetCount });
   const rollNotice = runTargetNotice(targetCount, input.targetCount, spread, "개");
   if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
-  const browser: Browser = await chromium.launch({
-    headless: !input.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: NAVER_SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: input.headed,
     viewport: { width: 1440, height: 1100 },
-    userAgent: desktopUserAgent(browser),
   });
+  const context: BrowserContext = browser.context;
 
   try {
     const page = await context.newPage();

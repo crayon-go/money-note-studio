@@ -1,30 +1,24 @@
 // 네이버 기존 글 "수정" 화면(SE3) DOM 구조를 읽기 전용으로 덤프하는 probe.
 // 저장/발행 버튼은 절대 누르지 않는다.
 // 실행: npx tsx --env-file=.env.local scripts/probe-postedit.ts --logno 224303102062 [--headed]
-import { chromium, type Page } from "playwright";
-import fs from "node:fs";
-import path from "node:path";
+import { type Page } from "playwright";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 import { requireBlogId } from "../src/lib/blog-id";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 const BLOG_ID = requireBlogId().toLowerCase();
 
 async function main() {
   const logNo = readArg("--logno");
   const headed = process.argv.includes("--headed");
   if (!logNo) throw new Error("--logno 필수");
-  if (!fs.existsSync(SESSION_PATH)) throw new Error(`세션 없음: ${SESSION_PATH}`);
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
 
-  const browser = await chromium.launch({ headless: !headed, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: headed,
     viewport: { width: 1440, height: 1100 },
-    userAgent:
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
   });
+  const context = browser.context;
   const page = await context.newPage();
   const dialogs: string[] = [];
   page.on("dialog", async (d) => {

@@ -64,7 +64,7 @@ AZURE_OPENAI_DEPLOYMENT_15 / AZURE_OPENAI_DEPLOYMENT_2
 
 ```bash
 npm run dev                 # 발행 스튜디오 (http://localhost:3300)
-npm run naver:login         # 네이버 로그인 → .playwright-session/naver.json (세션 ~9일 만료)
+npm run naver:login         # 네이버 로그인(설치된 Chrome 창) → .playwright-session/chrome-profile + naver.json
 npm run naver:categories    # 네이버 카테고리 ↔ categoryNo 매핑 수집 → data/naver-category-map.json
 npm run naver:verify-categories  # 수집한 맵으로 CATEGORY_OPTIONS 12개가 전부 해석되는지 확인(읽기 전용)
 npm run naver:publish -- --draft N --mode draft --headed   # 단일 draft 수동 발행(테스트)
@@ -79,6 +79,10 @@ npm run restore -- --list   # 백업 목록 확인
 **단, 네이버를 실제로 조작하는 작업은 한 프로젝트에서만 돌린다.** `naver-operation-lock.ts`의 단일 작업 mutex는 프로세스 범위(`globalThis`)라 다른 프로젝트의 실행을 모른다. 세션 파일은 `process.cwd()` 기준이라 프로젝트끼리 계정이 섞이지는 않지만, 두 계정이 같은 IP에서 동시에 이웃 자동화를 돌리면 네이버 쪽에서 한 묶음으로 보인다.
 
 로그인은 **헤드풀 수동 로그인**(`npm run naver:login`)이 기본이고, 자격증명을 저장해 두면 세션 만료 시 자동 재로그인을 시도한다(`ensure-naver-session.ts`). 캡차·2단계 인증 화면이 뜨면 자동 로그인은 성공한 척하지 않고 즉시 실패하며 수동 로그인을 안내한다. 연속 실패가 3회 쌓이면 잠긴다(계정 잠금 방지) — 자격증명을 다시 저장하면 풀린다. 실패 사이의 지수 백오프 대기는 **자동 경로에만** 걸리고, 대시보드의 "지금 재로그인"은 대기 없이 바로 시도한다.
+
+**네이버를 여는 브라우저는 `src/lib/naver-browser.ts` 하나가 만든다.** 발행·이웃·하트·댓글·URL 백필·로그인·probe가 전부 이 공장을 지나고, 여기서 띄우는 것은 **설치된 실제 Chrome**(`channel: "chrome"`)이다. 예전에는 각 경로가 `chromium.launch()`를 직접 불러 Playwright의 headless shell 바이너리가 떴고, 그 바이너리는 요청마다 `sec-ch-ua`에 `HeadlessChrome`을 실어 보냈다(UA 문자열만 고쳐 놓아서 가림이 헤더 층에서 무효였다). 세션은 파일 하나가 아니라 **자동화 전용 Chrome 프로필**(`.playwright-session/chrome-profile`)에 남는다 — 쿠키만 옮겨 담으면 캐시·로컬 저장소·기기 식별자가 매번 비어 "처음 보는 기기"가 반복된다. `naver.json`은 그 프로필의 스냅샷으로 계속 저장되며, 프로필이 비었을 때 기기 쿠키를 옮겨 심는 씨앗이자 백업이다.
+
+사용자 본인의 Chrome 프로필은 쓰지 않으므로 **사람이 Chrome을 켜 둔 채로도 자동화가 돈다.** Chrome이 설치돼 있지 않으면 번들 Chromium으로 조용히 내려가지 않고 실패한다(`NAVER_BROWSER_CHANNEL`로 쓸 브라우저를 명시할 수 있다). 프로필 경로는 `NAVER_BROWSER_PROFILE`로 바꾼다.
 
 발행 모드: `--mode draft`(임시저장) / `now`(즉시) / `reserve --at "YYYY-MM-DD HH:mm"`(예약). `--check-only`는 네이버 세션·카테고리·본문 변환·이미지 파일을 로컬에서만 점검하고 브라우저를 열지 않는다. `--dry-run`은 같은 점검 후 네이버 에디터에 진입해 최종 발행 버튼 직전에 멈춘다.
 
@@ -141,7 +145,7 @@ npm run restore -- --from backups/20260901-123000
 - `data/studio.db` (SQLite 온라인 스냅샷, WAL 내용 포함)
 - `data/thumbnails`
 - `data/naver-category-map.json`
-- `.playwright-session/naver.json`
+- `.playwright-session/naver.json` (Chrome 프로필의 세션 스냅샷 — 프로필 디렉터리 자체는 캐시까지 들어 백업하지 않는다. 프로필을 잃어도 이 스냅샷의 쿠키가 기기 식별자까지 되심는다)
 
 각 백업의 `manifest.json`에는 파일 크기와 SHA-256 checksum이 기록되며 DB 무결성 검사를 통과해야 백업이 완료된다. 복구 전에는 개발 서버를 종료해야 하며, 현재 상태는 `backups/before-restore-<timestamp>/`에 자동 safety backup 된다. 서버 실행 중에도 DB 백업은 일관된 스냅샷으로 생성되지만 이미지까지 같은 시점으로 맞추려면 이미지 작업이 없을 때 백업하는 편이 안전하다.
 

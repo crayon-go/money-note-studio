@@ -1,6 +1,4 @@
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import path from "node:path";
-import fs from "node:fs/promises";
+import { type BrowserContext, type Page } from "playwright";
 import { blogIdLower, requireBlogId } from "./blog-id";
 import { createSearchFeeder, fetchRecentPosts, latestPostDate, gotoMobileSearch } from "./naver-search-feeder";
 import { shouldSkipNeighborTarget } from "./neighbor-target-quality";
@@ -17,8 +15,8 @@ import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-
 import { intSetting } from "./settings";
 import { recordAccountEvent } from "./account-events";
 import { classifyNaverPage, naverPageStateAdvice } from "./naver-page-state";
-
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
+import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 
 export interface NeighborRequestInput {
   keyword: string;
@@ -70,8 +68,7 @@ class NeighborLimitError extends NeighborFatalError {
 }
 
 export async function runNeighborRequests(input: NeighborRequestInput): Promise<NeighborSummary> {
-  const sessionExists = await fs.stat(SESSION_PATH).catch(() => null);
-  if (!sessionExists) throw new Error(`세션 없음: ${SESSION_PATH}. npm run naver:login 실행 필요`);
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션이 없습니다. npm run naver:login 실행 필요");
 
   // 댓글과 동일한 어뷰징 문구 검열을 신청 메시지에도 적용 — 위험 문구("반사", "서이추 부탁" 류)
   // 제거 후 안전한 메시지만 사용. 전부 걸러지면 진행하지 않는 게 계정에 안전하다.
@@ -130,20 +127,16 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
     });
   }
 
-  const browser: Browser = await chromium.launch({
-    headless: !input.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: input.headed,
     viewport: input.headed ? { width: 520, height: 900 } : { width: 430, height: 900 },
     isMobile: true,
+    // 모바일 UA는 이 경로의 셀렉터가 그 화면에 맞춰 검증돼 있어 바꾸지 않는다.
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context: BrowserContext = browser.context;
 
   try {
     const page = await context.newPage();
@@ -343,7 +336,7 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
     input.onEvent?.({ type: "summary", summary });
     return summary;
   } finally {
-    await context.storageState({ path: SESSION_PATH }).catch(() => {});
+    await saveNaverSessionSnapshot(context).catch(() => {});
     await browser.close().catch(() => {});
   }
 }

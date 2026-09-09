@@ -61,6 +61,10 @@ export async function GET() {
     .prepare(`SELECT COUNT(*) AS count FROM topics WHERE status = 'review_done'`)
     .get() as { count: number };
 
+  // 세션 신선도는 여전히 스냅샷 파일의 수정 시각으로 본다. 실제 쿠키 저장소가 Chrome
+  // 프로필로 옮겨간 뒤에도 유효한 이유: 로그인·발행 성공 지점이 매번 프로필을 이 파일로
+  // 스냅샷하므로(`saveNaverSessionSnapshot`) mtime이 "마지막으로 세션이 살아 있던 시각"이다.
+  // 프로필 디렉터리를 stat하면 캐시 파일 쓰기까지 섞여 로그인과 무관하게 갱신된다.
   let session: SessionState = "none";
   let sessionAgeDays: number | null = null;
   try {

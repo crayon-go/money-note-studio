@@ -1,24 +1,21 @@
 // 모바일 BuddyAddForm의 그룹 선택 UI 구조를 읽기 전용으로 덤프하는 probe.
 // 확인/신청 버튼은 절대 누르지 않는다.
 // 실행: npx tsx scripts/probe-buddyadd.ts [keyword]
-import { chromium } from "playwright";
-import path from "node:path";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 const keyword = process.argv[2] ?? "중년 건강";
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
+  const browser = await openNaverBrowser({
     viewport: { width: 430, height: 900 },
     isMobile: true,
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context = browser.context;
   const page = await context.newPage();
 
   // 1) 검색에서 후보 blogId 몇 개 수집

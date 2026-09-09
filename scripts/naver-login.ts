@@ -1,27 +1,34 @@
-// 네이버 1회 수동 로그인 → storageState(.playwright-session/naver.json) 저장.
+// 네이버 1회 수동 로그인 → 자동화 전용 Chrome 프로필에 세션 저장.
 //
 // 사용법: `npm run naver:login`
-//   - 헤드 브라우저(Chromium)가 뜨면 직접 ID/PW를 입력하고 로그인.
+//   - 헤드 브라우저(설치된 실제 Chrome)가 뜨면 직접 ID/PW를 입력하고 로그인.
 //   - 자동 입력 ❌ — 네이버 자동화 탐지에 걸려 캡차/잠금이 뜨기 때문.
 //   - 로그인 후 스크립트가 글쓰기 페이지(PostWriteForm.naver)에 접근해 세션을
-//     검증하고, 성공 시 .playwright-session/naver.json에 storageState 저장.
-//   - 이후 자동 발행은 이 파일을 로드해 컨텍스트를 복원한다.
+//     검증하고, 성공 시 프로필에 남은 세션을 스냅샷(.playwright-session/naver.json)으로도 적는다.
+//   - 이후 자동 발행은 **같은 프로필**을 열어 그 세션을 그대로 쓴다.
+//
+// 브라우저를 여는 자리는 `src/lib/naver-browser.ts` 하나다. 여기서 따로 띄우면 수동 로그인과
+// 자동화가 서로 다른 브라우저·다른 프로필을 쓰게 되고, 그러면 사람이 등록한 기기가
+// 자동화에 이어지지 않는다 — 그게 보호조치의 가장 큰 재료였다.
 //
 // 검증 로직: 로그인 성공의 가장 신뢰할 수 있는 신호는
 //   - 글쓰기 폼 URL이 그대로 유지되거나(redirect 없음)
 //   - cookie에 NID_SES, NID_AUT 또는 BLOG 도메인 세션이 들어 있는 것.
 // nid.naver.com/nidlogin.login 경로로 리디렉트되면 로그인 안 된 상태.
 
-import { chromium } from "playwright";
 import path from "node:path";
 import fs from "node:fs/promises";
-import fsSync from "node:fs";
-import { desktopUserAgent } from "../src/lib/browser-ua";
+import {
+  NAVER_SESSION_PATH,
+  naverProfileDir,
+  openNaverBrowser,
+  saveNaverSessionSnapshot,
+} from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 import { clearProtectionHold, readProtectionHold } from "../src/lib/naver-auto-login";
 import { recordAccountEvent } from "../src/lib/account-events";
 
 const SESSION_DIR = path.join(process.cwd(), ".playwright-session");
-const SESSION_PATH = path.join(SESSION_DIR, "naver.json");
 
 const LOGIN_URL = "https://nid.naver.com/nidlogin.login";
 const VERIFY_URL = "https://blog.naver.com/PostWriteForm.naver";
@@ -32,44 +39,28 @@ async function main() {
   console.log("[naver-login] 브라우저를 띄웁니다. 직접 로그인해주세요.");
   console.log("[naver-login] 자동 입력은 네이버 봇 탐지에 걸려 의도적으로 사용하지 않습니다.");
 
-  const browser = await chromium.launch({
-    headless: false,
-    // 일부 자동화 시그니처 완화. (완전한 우회 ❌ — 사람 손이 결합돼야 안전)
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-
-  // 기기 쿠키를 이어받는다(2026-09-05). 세션 파일에는 만료된 인증 쿠키와 **기기 식별
-  // 쿠키가 함께** 있고, 버리면 네이버 입장에서 매번 처음 보는 기기다 — 그 반복이
-  // 보호조치의 재료였다. 파일이 깨졌으면 새 컨텍스트로 진행한다(복구 경로를 남긴다).
-  //
-  // UA도 하드코딩을 걷었다. `Chrome/130` 고정은 번들 Chromium이 sec-ch-ua로 내보내는
-  // 실버전과 어긋나 그 자체가 자동화 신호였다(`browser-ua.ts` 주석).
-  const contextOptions = {
+  // 기기를 이어받는다(2026-09-05). 프로필에는 만료된 인증 쿠키와 **기기 식별 쿠키가 함께**
+  // 있고, 버리면 네이버 입장에서 매번 처음 보는 기기다 — 그 반복이 보호조치의 재료였다.
+  const reuseSession = storedNaverSessionExists();
+  const browser = await openNaverBrowser({
+    headed: true,
     viewport: { width: 1280, height: 900 },
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
-    userAgent: desktopUserAgent(browser),
-  } as const;
-  const reuseSession = fsSync.existsSync(SESSION_PATH);
-  let context;
-  try {
-    context = await browser.newContext(
-      reuseSession ? { ...contextOptions, storageState: SESSION_PATH } : contextOptions
-    );
-  } catch {
-    context = await browser.newContext(contextOptions);
-  }
+  });
+  const context = browser.context;
+  console.log(`[naver-login] 브라우저 프로필: ${naverProfileDir()}`);
 
   const page = await context.newPage();
   await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded" });
 
   // "로그인 상태 유지"를 미리 켜 둔다. 세션이 오래 살면 자동 재로그인 횟수가 줄고,
   // 재로그인 한 번이 곧 로그인 시도 1회라는 신호다. 못 켜도 진행한다(사람이 직접 켤 수 있다).
-  await page
-    .locator("label[for='keep']")
-    .first()
-    .click({ timeout: 3_000 })
-    .catch(() => console.log("[naver-login] '로그인 상태 유지' 체크박스를 찾지 못했습니다 — 화면에서 직접 켜 주세요."));
+  //
+  // 후보를 순서대로 시도하는 이유(2026-09-09): 여기도 `label[for='keep']` 하나만 눌러서
+  // 현재 폼(`#loginStay`, name `nvlong`)에서는 아무 일도 하지 않고 있었다.
+  const keepClicked = await clickKeepLogin(page);
+  if (!keepClicked) {
+    console.log("[naver-login] '로그인 상태 유지' 체크박스를 찾지 못했습니다 — 화면에서 직접 켜 주세요.");
+  }
 
   const hold = readProtectionHold();
   if (hold) {
@@ -114,7 +105,7 @@ async function main() {
     process.exit(1);
   }
 
-  await context.storageState({ path: SESSION_PATH });
+  await saveNaverSessionSnapshot(context);
   // 수동 로그인 성공 → 자동 로그인 백오프(연속 실패 잠금) 해제. 다음 자동 재로그인이 다시 가능해진다.
   await fs.rm(path.join(SESSION_DIR, "login-backoff.json"), { force: true }).catch(() => {});
   // 보호조치 홀드도 여기서 푼다. **사람이 헤드풀 창에서 실제로 로그인에 성공한 것**이
@@ -128,12 +119,35 @@ async function main() {
     triggerSource: "manual",
     detail: { reuseSession, releasedHold: Boolean(hold) },
   });
-  console.log(`[naver-login] ✅ 세션 저장: ${SESSION_PATH}`);
-  console.log("[naver-login] 이후 자동 발행은 이 세션을 자동 로드합니다.");
+  console.log(`[naver-login] ✅ 세션 저장: 프로필 ${naverProfileDir()} (스냅샷 ${NAVER_SESSION_PATH})`);
+  console.log("[naver-login] 이후 자동 발행은 같은 프로필을 열어 이 세션을 그대로 씁니다.");
 
   // 사용자가 결과를 확인할 수 있게 잠시 대기.
   await page.waitForTimeout(2000);
   await browser.close();
+}
+
+// "로그인 상태 유지" 체크박스 후보. 자동 로그인(`naver-auto-login.ts`)과 같은 순서다 —
+// 한쪽만 고치면 수동·자동의 세션 길이가 달라진다.
+async function clickKeepLogin(page: import("playwright").Page): Promise<boolean> {
+  for (const selector of ["#loginStay", "input[name='nvlong']", "#keep"]) {
+    const box = page.locator(selector).first();
+    if ((await box.count()) === 0) continue;
+    if (await box.isChecked().catch(() => false)) return true;
+    const id = await box.getAttribute("id").catch(() => null);
+    if (id) {
+      const clicked = await page
+        .locator(`label[for='${id}']`)
+        .first()
+        .click({ timeout: 3_000 })
+        .then(() => true)
+        .catch(() => false);
+      if (clicked && (await box.isChecked().catch(() => false))) return true;
+    }
+    await box.check({ force: true, timeout: 3_000 }).catch(() => {});
+    if (await box.isChecked().catch(() => false)) return true;
+  }
+  return false;
 }
 
 main().catch((err) => {

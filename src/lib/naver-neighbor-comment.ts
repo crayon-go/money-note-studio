@@ -1,11 +1,11 @@
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { type BrowserContext, type Page } from "playwright";
 import { blogId } from "./blog-id";
 import { db } from "./db";
-import { NAVER_SESSION_PATH } from "./naver-session";
+import { openNaverBrowser } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 import { AI_COMMENT_SKIP, extractPostSnippet, generateAiComment } from "./naver-comment-ai";
 import { recordCommentAttempt } from "./neighbor-comment-attempt-history";
 import { isSafeCommentText, safeCommentTemplates } from "./neighbor-template-quality";
-import fs from "node:fs";
 import { breakerMessage, commentPace, failureBreakerThreshold, nextPaceMs } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
@@ -45,7 +45,7 @@ export interface NeighborCommentSummary {
 }
 
 export async function runNeighborComments(input: NeighborCommentInput): Promise<NeighborCommentSummary> {
-  if (!fs.existsSync(NAVER_SESSION_PATH)) throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션이 없습니다. npm run naver:login 실행 필요");
 
   // 설정 방문 수를 그대로 쓰지 않고 무작위 폭 안에서 흔든다(설정: comment_count_spread).
   // 전체 방문 모드는 흔들지 않는다 — 그쪽 규모는 방문 수가 아니라 상한이 정한다.
@@ -55,20 +55,16 @@ export async function runNeighborComments(input: NeighborCommentInput): Promise<
   input.onEvent?.({ type: "target", target: visitCount, configured: input.visitCount });
   const rollNotice = input.visitAll ? null : runTargetNotice(visitCount, input.visitCount, spread, "명");
   if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
-  const browser: Browser = await chromium.launch({
-    headless: !input.headed,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: NAVER_SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: input.headed,
     viewport: input.headed ? { width: 520, height: 900 } : { width: 430, height: 900 },
     isMobile: true,
+    // 모바일 UA는 이 경로의 셀렉터가 그 화면에 맞춰 검증돼 있어 바꾸지 않는다.
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context: BrowserContext = browser.context;
 
   try {
     const page = await context.newPage();
@@ -149,20 +145,16 @@ export async function runNeighborComments(input: NeighborCommentInput): Promise<
 // 내 이웃 blogId 전체 수집 — 수락 동기화(신청 이력 대조)용 단독 진입점.
 // 자체 브라우저를 띄우므로 다른 자동화와 동시 실행하지 말 것 (호출부에서 가드).
 export async function collectMyBuddyIds(): Promise<string[]> {
-  if (!fs.existsSync(NAVER_SESSION_PATH)) throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션이 없습니다. npm run naver:login 실행 필요");
+  const browser = await openNaverBrowser({
+    viewport: { width: 430, height: 900 },
+    isMobile: true,
+    userAgent:
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
+      "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+  });
   try {
-    const context = await browser.newContext({
-      storageState: NAVER_SESSION_PATH,
-      locale: "ko-KR",
-      timezoneId: "Asia/Seoul",
-      viewport: { width: 430, height: 900 },
-      isMobile: true,
-      userAgent:
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
-        "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
-    });
-    const page = await context.newPage();
+    const page = await browser.context.newPage();
     const buddies = await collectBuddyBlogIds(page, "added", 2000);
     return buddies.map((b) => b.blogId);
   } finally {

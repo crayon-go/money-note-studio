@@ -42,6 +42,8 @@ import { findNearDuplicate } from "../src/lib/topic-dedupe";
 import { analyzeImageQuality, scoreImageQualityItem } from "../src/lib/image-quality";
 import { dataPath } from "../src/lib/data-path";
 import { classifyNaverPage, naverPageStateAdvice } from "../src/lib/naver-page-state";
+import { keystrokeDelayMs } from "../src/lib/naver-auto-login";
+import { naverBrowserChannel, naverProfileDir } from "../src/lib/naver-browser";
 import { listAccountEvents, maskAccountSecrets, recordAccountEvent } from "../src/lib/account-events";
 import { canTransitionTopicStatus, reviewCompletionIssues } from "../src/lib/topic-state";
 import { syncPublishedStatus } from "../src/lib/topics-query";
@@ -405,6 +407,8 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "fixtures: sample archetypes exist in the real archetype arrays", fn: testSampleArchetypeMembership },
   { name: "ui: difficulty labels stay text, not emoji", fn: testDifficultyLabelsWithoutEmoji },
   { name: "account: classifies the screens that need a human", fn: testNaverPageStateClassification },
+  { name: "account: one factory opens the naver browser with real chrome", fn: testNaverBrowserFactory },
+  { name: "account: keep-login and typing rhythm stay human-shaped", fn: testLoginKeepAndRhythm },
   { name: "account: records masked events with that day's activity", fn: testAccountEventLog },
   { name: "publish: registration is capped and spaced per run", fn: testPublishRegistrationPacing },
   { name: "neighbors: request runs re-sync accepted neighbors", fn: testNeighborAcceptSyncWired },
@@ -2665,8 +2669,8 @@ async function testNaverSessionGuardCoverage() {
   // --check-only는 브라우저를 띄우지 않는다는 계약이 있다. 그 분기에서만 파일 검사를 쓴다.
   assert.match(
     publishCli,
-    /if \(args\.checkOnly\) \{[\s\S]{0,400}?existsSync/,
-    "--check-only 분기가 파일 존재 검사를 쓰지 않는다(브라우저를 띄우면 계약 위반)"
+    /if \(args\.checkOnly\) \{[\s\S]{0,400}?storedNaverSessionExists\(\)/,
+    "--check-only 분기가 저장된 세션 검사를 쓰지 않는다(브라우저를 띄우면 계약 위반)"
   );
 
   // 자동 로그인의 안전 가드 3개. 하나라도 사라지면 봇 감지/계정 잠금 위험이 올라간다.
@@ -7402,6 +7406,132 @@ main().catch((err) => {
   console.error(err instanceof Error ? err.stack ?? err.message : String(err));
   process.exitCode = 1;
 });
+
+/**
+ * 네이버를 여는 브라우저는 한 곳에서만 만든다(2026-09-09 보호조치).
+ *
+ * 왜 소스 검사인가: 각자 `chromium.launch({ headless: true })`를 부르면 Playwright의
+ * **headless shell** 바이너리가 뜨고, 그 바이너리는 매 요청에
+ * `sec-ch-ua: ... "HeadlessChrome";v="148"`을 보낸다(실측). `browser-ua.ts`가 UA 문자열만
+ * 고쳐 놓았으므로 가림은 헤더 층에서 무효였고, 함께 어긋난 값이 넷이었다
+ * (plugins 0·window.chrome undefined·pdfViewerEnabled false·SwiftShader GPU).
+ * 이 상태에서도 자동화는 **정상 동작한다** — 로그도 조용하다. 그래서 런타임으로는 잡히지 않는다.
+ *
+ * 새 경로가 브라우저를 직접 띄우면 수동 로그인과 자동화가 다른 프로필·다른 바이너리를 쓰게
+ * 되고, 사람이 등록한 기기가 자동화로 이어지지 않는다(그 반복이 보호조치의 재료였다).
+ */
+async function testNaverBrowserFactory() {
+  const root = process.cwd();
+  const factoryRel = "src/lib/naver-browser.ts";
+
+  // 브라우저를 띄우는 호출은 공장 파일 밖에 없어야 한다.
+  const offenders: string[] = [];
+  const walk = async (dir: string) => {
+    for (const entry of await fs.readdir(path.join(root, dir), { withFileTypes: true })) {
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(rel);
+        continue;
+      }
+      if (!/\.ts$/.test(entry.name) || rel === factoryRel) continue;
+      const source = stripComments(await fs.readFile(path.join(root, rel), "utf8"));
+      if (/chromium\.(launch|launchPersistentContext)\s*\(/.test(source)) offenders.push(rel);
+    }
+  };
+  for (const dir of ["src", "scripts"]) await walk(dir);
+  assert.deepEqual(
+    offenders,
+    [],
+    `브라우저를 직접 띄우는 파일이 있다(${offenders.join(", ")}) — openNaverBrowser()를 쓰세요`
+  );
+
+  const factory = await fs.readFile(path.join(root, factoryRel), "utf8");
+  // 기본 채널은 설치된 실제 Chrome. 번들 Chromium으로 조용히 내려가면 위 지문이 되살아난다.
+  assert.equal(naverBrowserChannel(), "chrome", "네이버 브라우저 기본 채널이 실제 Chrome이 아니다");
+  assert.match(factory, /channel,/, "launch에 채널을 넘기지 않는다 — 번들 Chromium이 뜬다");
+  assert.doesNotMatch(
+    factory,
+    /catch[\s\S]{0,200}?chromium\.launchPersistentContext\(/,
+    "launch 실패를 다른 브라우저로 조용히 대체한다 — HeadlessChrome 지문이 되살아난다"
+  );
+  // 세션은 파일이 아니라 프로필 디렉터리에 남는다(캐시·로컬 저장소·기기 식별자까지 한 기기로).
+  assert.match(factory, /launchPersistentContext\(profileDir/, "프로필 디렉터리를 쓰지 않는다");
+  // 경로는 함수여야 한다 — 모듈 최상위 상수로 굳히면 테스트 격리가 조용히 무력화된다.
+  assert.match(factory, /export function naverProfileDir\(\)/, "프로필 경로가 함수가 아니다");
+  assert.match(factory, /NAVER_BROWSER_PROFILE/, "프로필 경로를 env로 바꿀 수 없다");
+  process.env.NAVER_BROWSER_PROFILE = path.join(root, "tmp-profile-check");
+  assert.equal(naverProfileDir(), path.join(root, "tmp-profile-check"), "프로필 경로가 env를 무시한다");
+  delete process.env.NAVER_BROWSER_PROFILE;
+
+  // 수동 로그인 스크립트도 같은 공장을 쓴다. 여기가 갈리면 사람이 등록한 기기가 자동화로
+  // 이어지지 않는다 — "직접 로그인은 되는데 자동 로그인만 걸린다"의 원래 형태다.
+  const manual = await fs.readFile(path.join(root, "scripts/naver-login.ts"), "utf8");
+  assert.match(manual, /openNaverBrowser\(/, "수동 로그인이 다른 브라우저를 띄운다");
+}
+
+/**
+ * 로그인 상태 유지와 타이핑 리듬. 둘 다 **켜져 있다고 믿고 있었지만 아니었던** 것들이다.
+ *
+ * ①`enableKeepLogin()`이 `#keep`만 찾았는데 현재 폼의 체크박스는 `#loginStay`(name `nvlong`)다
+ *   → `count() === 0`으로 조용히 false. 유지가 한 번도 걸리지 않아 세션이 짧았고 재로그인이
+ *   잦았다. 체크박스 상태만으로는 확인이 안 되므로 쿠키 만료 시각까지 본다.
+ * ②글자당 간격이 `80 + ((nowMs + i * 37) % 100)`이었다 — 실제 수열이 80·117·154·91·128…로
+ *   차이가 +37/−63만 반복하는 등차수열이고, 아이디와 비밀번호가 같은 `nowMs`를 써서 두 필드의
+ *   수열이 통째로 같았다. 폼에는 행위 수집 필드(`#bvsd`)가 있다.
+ *
+ * 범위(80~180ms)는 가드 ①이므로 좁히지 않는다. 여기서 고정하는 것은 범위와 **모양**이다.
+ */
+async function testLoginKeepAndRhythm() {
+  const root = process.cwd();
+  const autoLogin = await fs.readFile(path.join(root, "src/lib/naver-auto-login.ts"), "utf8");
+
+  // 유지 체크박스 후보. 현재 폼의 것이 맨 앞이어야 한다(`#keep`은 구버전 폼용으로 남긴다).
+  assert.match(
+    autoLogin,
+    /KEEP_LOGIN_SELECTORS = \["#loginStay", "input\[name='nvlong'\]"/,
+    "로그인 상태 유지 후보에 현재 폼의 #loginStay가 없다 — 유지가 조용히 안 걸린다"
+  );
+  // 체크박스를 눌렀다고 성공으로 보지 않는다. 쿠키 만료 시각으로 확인하고, 안 걸리면 남긴다.
+  assert.match(autoLogin, /NID_AUT|NID_SES/, "인증 쿠키 만료를 확인하지 않는다");
+  assert.match(
+    autoLogin,
+    /kind: "guard",\s*\n\s*action: "로그인 상태 유지가 걸리지 않음"/,
+    "유지가 안 걸린 것을 기록하지 않는다 — 조용히 짧은 세션으로 돌아간다"
+  );
+  const manual = await fs.readFile(path.join(root, "scripts/naver-login.ts"), "utf8");
+  assert.match(manual, /#loginStay/, "수동 로그인이 유지 체크박스를 못 찾는다");
+
+  // 마우스 이동. 실측에서 자동 로그인의 마우스 이벤트는 0이었다.
+  assert.match(autoLogin, /page\.mouse\.move\(/, "클릭 전 마우스 이동이 없다 — 사람은 궤적을 남긴다");
+  assert.match(autoLogin, /moveMouseTo\(page, selector, seed\)/, "입력 칸으로 마우스를 옮기지 않는다");
+
+  // 필드마다 다른 seed. 같은 nowMs만 쓰면 아이디·비밀번호 수열이 통째로 같아진다.
+  assert.match(autoLogin, /typingSeed\(selector, nowMs\)/, "필드별 seed를 쓰지 않는다");
+
+  // 간격의 범위와 모양. 등차수열이면 diff가 두 종류뿐이다(옛 구현: +37/−63).
+  const seeds = [1, 12_345, 0x9e3779b1 | 0, Date.now() | 0];
+  for (const seed of seeds) {
+    const values = Array.from({ length: 400 }, (_, i) => keystrokeDelayMs(seed, i));
+    assert.ok(Math.min(...values) >= 80, "글자당 지연이 80ms보다 짧다 — 가드 ①을 좁혔다");
+    assert.ok(Math.max(...values) <= 180, "글자당 지연이 180ms보다 길다 — 가드 ①을 넓혔다");
+    const diffs = new Set(values.slice(1).map((v, i) => v - values[i]));
+    assert.ok(diffs.size > 50, `간격 수열이 등차에 가깝다(diff ${diffs.size}종) — 사람의 리듬이 아니다`);
+    assert.ok(new Set(values).size > 60, "간격이 몇 개 값만 돌려 쓴다");
+  }
+  // 다른 seed면 다른 수열이어야 한다(아이디·비밀번호가 같은 수열을 쓰던 것이 원래 문제다).
+  const a = Array.from({ length: 20 }, (_, i) => keystrokeDelayMs(1, i)).join(",");
+  const b = Array.from({ length: 20 }, (_, i) => keystrokeDelayMs(2, i)).join(",");
+  assert.notEqual(a, b, "seed가 달라도 같은 간격 수열이 나온다");
+
+  // 실패로 끝난 로그인은 화면 증거를 남긴다. 2026-09-09에 보호조치가 걸렸는데 우리 기록에는
+  // 화면이 없어서 어느 문구를 못 알아봤는지 특정할 수 없었다.
+  assert.match(autoLogin, /function pageEvidence\(/, "실패 화면을 기록하는 함수가 없다");
+  const evidenceUses = autoLogin.match(/detail: pageEvidence\(/g) ?? [];
+  assert.ok(
+    evidenceUses.length >= 3,
+    `실패 경로 중 화면 증거를 남기지 않는 곳이 있다(${evidenceUses.length}곳만 남긴다)`
+  );
+}
 
 /**
  * 사람을 붙잡는 화면 판정. 이 분류가 틀리면 **조용히** 틀린다 — 보호조치 화면을

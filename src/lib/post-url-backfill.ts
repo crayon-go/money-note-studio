@@ -13,11 +13,11 @@
 //
 // url이 빈 발행글이 0개면 브라우저를 띄우지 않고 즉시 반환한다(불필요한 반복 방지).
 
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { type BrowserContext, type Page } from "playwright";
 import { blogIdLower } from "./blog-id";
 import { db } from "./db";
-import { NAVER_SESSION_PATH } from "./naver-session";
-import fs from "node:fs";
+import { openNaverBrowser } from "./naver-browser";
+import { storedNaverSessionExists } from "./naver-session";
 import { runNaverOperation } from "./naver-operation-lock";
 
 // 동시 실행 방지(여러 트리거가 겹쳐도 1개만 실제 수행). 진행 중이면 같은 Promise를 공유한다.
@@ -153,8 +153,8 @@ async function runBackfill(opts?: {
     throw new Error("네이버 블로그 ID가 설정되지 않았습니다. 설정 화면에서 입력해주세요.");
   }
 
-  if (!fs.existsSync(NAVER_SESSION_PATH)) {
-    throw new Error(`세션 없음: ${NAVER_SESSION_PATH}. npm run naver:login 실행 필요`);
+  if (!storedNaverSessionExists()) {
+    throw new Error("네이버 세션이 없습니다. npm run naver:login 실행 필요");
   }
 
   progress(`URL 미수집 발행글 ${pending.length}개 — 글목록에서 링크 수집 시작`);
@@ -166,20 +166,14 @@ async function runBackfill(opts?: {
     if (!wanted.has(key)) wanted.set(key, row);
   }
 
-  const browser: Browser = await chromium.launch({
-    headless: true,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
-  const context: BrowserContext = await browser.newContext({
-    storageState: NAVER_SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
     viewport: { width: 430, height: 900 },
     isMobile: true,
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context: BrowserContext = browser.context;
 
   try {
     const page = await context.newPage();

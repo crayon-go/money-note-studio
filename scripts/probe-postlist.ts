@@ -1,8 +1,7 @@
-import { chromium, type Page } from "playwright";
-import fs from "node:fs";
-import path from "node:path";
+import { type Page } from "playwright";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 
 interface Candidate {
   idx: number;
@@ -21,19 +20,17 @@ async function main() {
   const headed = process.argv.includes("--headed");
   const limit = Number(readArg("--limit") ?? 80);
   if (!url) throw new Error("--url 필수");
-  if (!fs.existsSync(SESSION_PATH)) throw new Error(`세션 없음: ${SESSION_PATH}`);
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
 
-  const browser = await chromium.launch({ headless: !headed, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  const browser = await openNaverBrowser({
+    headed: headed,
     viewport: headed ? { width: 520, height: 900 } : { width: 430, height: 900 },
     isMobile: true,
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context = browser.context;
   const page = await context.newPage();
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });

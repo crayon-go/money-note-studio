@@ -20,14 +20,13 @@
 import { requireBlogId } from "../src/lib/blog-id";
 import { db } from "../src/lib/db";
 import { ensureNaverSession } from "../src/lib/ensure-naver-session";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 import type { BodyImagesPayload } from "../src/lib/db";
 import { mdToHtml, imageSlotsForBody } from "../src/lib/markdown";
 import { resolveNaverCategoryNo } from "../src/lib/naver-categories";
 import { selectRelatedPosts } from "../src/lib/related-posts";
 import { publishToNaver, type NaverPublishInput } from "../src/lib/naver-publisher";
 import { buildBodyBlocks, resolveRepresentativePath } from "../src/lib/naver-worker";
-import path from "node:path";
-import fs from "node:fs";
 
 interface CliArgs {
   draft: number;
@@ -128,13 +127,12 @@ async function main() {
   // --check-only는 "브라우저를 실행하지 않는" 모드라고 문서화돼 있으므로 여기서는
   // 파일 존재만 본다. 검증이 목적인 모드에서 브라우저를 띄우면 계약이 깨진다.
   if (args.checkOnly) {
-    const sessionPath = path.join(process.cwd(), ".playwright-session", "naver.json");
-    const exists = fs.existsSync(sessionPath);
+    const exists = storedNaverSessionExists();
     checks.push({
       label: "네이버 세션(파일만)",
       status: exists ? "ok" : "down",
       detail: exists
-        ? ".playwright-session/naver.json 존재 — 유효성은 실제 발행 시 확인"
+        ? "저장된 세션 있음(Chrome 프로필 또는 스냅샷) — 유효성은 실제 발행 시 확인"
         : "세션 없음. npm run naver:login 실행 필요",
     });
   } else {

@@ -1,24 +1,21 @@
 // 모바일 검색(SectionPostSearch) 결과 카드에 글 날짜가 노출되는지 확인하는 probe (읽기 전용).
 // 활동 필터(유령 블로그 제외) 설계 근거: 카드에서 날짜를 못 뽑으면 PostList 재방문 방식이 필요.
 // 실행: npx tsx scripts/probe-search-dates.ts [keyword]
-import { chromium } from "playwright";
-import path from "node:path";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 const keyword = process.argv[2] ?? "갱년기 건강";
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
+  const browser = await openNaverBrowser({
     viewport: { width: 430, height: 900 },
     isMobile: true,
     userAgent:
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 " +
       "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
   });
+  const context = browser.context;
   const page = await context.newPage();
   await page.goto(
     `https://m.blog.naver.com/SectionPostSearch.naver?orderType=sim&pageAccess=tab&periodType=all&searchValue=${encodeURIComponent(keyword)}`,

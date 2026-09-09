@@ -1,36 +1,31 @@
-import { chromium } from "playwright";
-import { desktopUserAgent } from "./browser-ua";
 import fs from "node:fs";
 import path from "node:path";
+import { NAVER_SESSION_PATH, naverProfileDir, openNaverBrowser } from "./naver-browser";
 import { classifyNaverPage, naverPageStateAdvice, probeNaverPage, type NaverPageState } from "./naver-page-state";
 
-export const NAVER_SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
+// 세션 경로 상수의 집은 `naver-browser.ts`다(그쪽 주석 참고 — 순환 import를 피하려고 옮겼다).
+// 기존 호출부가 이 모듈에서 가져가고 있어 그대로 재수출한다.
+export { NAVER_SESSION_PATH };
+
+/** 저장된 세션이 있을 수 있는가. 프로필 디렉터리가 실제 저장소이고, 스냅샷은 표시·씨앗이다. */
+export function storedNaverSessionExists(): boolean {
+  if (fs.existsSync(NAVER_SESSION_PATH)) return true;
+  return fs.existsSync(path.join(naverProfileDir(), "Default", "Cookies"));
+}
 
 // `state`를 함께 돌려주는 이유: 만료(`login-required`)와 **보호조치**를 호출부가 구분해야 한다.
 // 예전에는 둘 다 `ok: false`였고, 그러면 호출부가 하는 일이 똑같아진다 — 자동 재로그인 시도.
 // 보호조치 상태에서의 재로그인이 정확히 계정을 더 위험하게 만드는 행동이었다(2026-09-05).
 //
-// 홀드를 세우는 것은 여기가 아니라 호출부(`ensure-naver-session.ts`)다. 이 모듈은
-// `naver-auto-login.ts`가 세션 경로 상수를 가져가는 곳이라, 반대로 그쪽을 import하면
-// 순환 import가 된다.
+// 홀드를 세우는 것은 여기가 아니라 호출부(`ensure-naver-session.ts`)다.
 export async function verifyNaverLogin(): Promise<{ ok: boolean; detail: string; state: NaverPageState }> {
-  if (!fs.existsSync(NAVER_SESSION_PATH)) {
+  if (!storedNaverSessionExists()) {
     return { ok: false, detail: "세션 없음. npm run naver:login 실행 필요", state: "login-required" };
   }
 
-  const browser = await chromium.launch({
-    headless: true,
-    args: ["--disable-blink-features=AutomationControlled"],
-  });
+  const browser = await openNaverBrowser({ viewport: { width: 1280, height: 900 } });
   try {
-    const context = await browser.newContext({
-      storageState: NAVER_SESSION_PATH,
-      locale: "ko-KR",
-      timezoneId: "Asia/Seoul",
-      viewport: { width: 1280, height: 900 },
-      userAgent: desktopUserAgent(browser),
-    });
-    const page = await context.newPage();
+    const page = await browser.context.newPage();
     // 인증 검증 URL로 MyBlog.naver를 쓴다. PostWriteForm.naver는 세션이 죽어도 nidlogin으로
     // '리다이렉트'하지 않고 "유효하지 않은 요청" 에러 페이지를 그대로 보여줘서, URL만 보면
     // 만료를 못 잡는 false positive가 났다(2026-06-17 실측). MyBlog.naver는 미인증 시
@@ -43,7 +38,6 @@ export async function verifyNaverLogin(): Promise<{ ok: boolean; detail: string;
     const probe = await probeNaverPage(page);
     const state = classifyNaverPage(probe);
     const url = probe.url;
-    await context.close().catch(() => {});
     if (state === "protection") {
       return { ok: false, detail: `계정 보호조치 화면. ${naverPageStateAdvice(state)}`, state };
     }
@@ -69,6 +63,6 @@ export async function verifyNaverLogin(): Promise<{ ok: boolean; detail: string;
     // 여기서 정상(`ok`)으로 적으면 만료된 세션으로 작업을 강행해 통째로 실패한다.
     return { ok: false, detail: err instanceof Error ? err.message : String(err), state: "login-required" };
   } finally {
-    await browser.close().catch(() => {});
+    await browser.close();
   }
 }

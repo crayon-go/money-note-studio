@@ -1,22 +1,16 @@
 // 공감 위젯 심층 probe: 프레임별 위젯 분포, 클릭 차단 요소, hover→레이어 동작 확인.
 // 실행: npx tsx scripts/probe-like2.ts [keyword]
-import { chromium } from "playwright";
-import path from "node:path";
+import { openNaverBrowser } from "../src/lib/naver-browser";
+import { storedNaverSessionExists } from "../src/lib/naver-session";
 
-const SESSION_PATH = path.join(process.cwd(), ".playwright-session", "naver.json");
 const keyword = process.argv[2] ?? "갱년기 건강";
 
 async function main() {
-  const browser = await chromium.launch({ headless: true, args: ["--disable-blink-features=AutomationControlled"] });
-  const context = await browser.newContext({
-    storageState: SESSION_PATH,
-    locale: "ko-KR",
-    timezoneId: "Asia/Seoul",
+  if (!storedNaverSessionExists()) throw new Error("네이버 세션 없음 — `npm run naver:login` 실행 필요");
+  const browser = await openNaverBrowser({
     viewport: { width: 1440, height: 1100 },
-    userAgent:
-      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
   });
+  const context = browser.context;
 
   const search = await context.newPage();
   await search.goto(
