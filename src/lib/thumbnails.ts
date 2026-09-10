@@ -105,7 +105,11 @@ async function callAzureImageRaw(
 }
 
 // gpt-image-2 우선, 실패/타임아웃 시 gpt-image-1.5로 폴백해 raw 버퍼를 얻는다.
-async function generateRawWithFallback(
+//
+// export하는 이유는 `scripts/brand-assets.ts`(프로필·배너 생성) 하나다. 초안 이미지 경로의
+// 런타임 소비자는 여전히 generateOneImage뿐이다 — 프롬프트 규칙(글자 금지·클리셰 금지)은
+// 호출부가 각자 지킨다.
+export async function generateRawWithFallback(
   prompt: string,
   size: string
 ): Promise<{ buffer: Buffer; modelUsed: string; fallbackFrom?: string } | null> {
