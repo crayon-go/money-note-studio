@@ -26,7 +26,7 @@
 // DB 컬럼이 아니라 응답 전용 필드라 ISO-Z를 유지한다.
 
 import { db, type PublishSlotKind } from "./db";
-import { kstDateKey, kstStamp, parseKstStamp } from "./kst";
+import { kstDateKey, kstStamp, parseKstStamp, SQL_NOW } from "./kst";
 import { boolSetting, intSetting } from "./settings";
 
 interface AvailableSlot {
@@ -148,8 +148,10 @@ export function planAndPersistSchedules(now: Date = new Date()): ScheduleResult 
        AND status IN ('pending', 'processing', 'failed', 'submitted_unverified')`
   );
   const insertSchedule = conn.prepare(
-    `INSERT INTO publish_schedules (draft_id, scheduled_at, slot_kind, status)
-     VALUES (?, ?, ?, 'pending')`
+    // `created_at`을 명시한다 — 생략하면 예약 행만 UTC가 되어 "언제 잡힌 예약인가"가
+    // 다른 표와 9시간 어긋난다(표의 DEFAULT는 아직 `CURRENT_TIMESTAMP`다).
+    `INSERT INTO publish_schedules (draft_id, scheduled_at, slot_kind, status, created_at)
+     VALUES (?, ?, ?, 'pending', ${SQL_NOW})`
   );
   const updateTopic = conn.prepare(
     `UPDATE topics SET status = 'scheduled' WHERE id = ?`

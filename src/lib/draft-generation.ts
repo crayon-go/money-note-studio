@@ -388,10 +388,12 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       conn.prepare("DELETE FROM drafts WHERE topic_id = ?").run(topic.id);
       const result = conn
         .prepare(
+           // `updated_at`까지 명시한다 — 표의 DEFAULT가 `CURRENT_TIMESTAMP`(UTC)라
+           // 생략하면 방금 만든 초안의 수정 시각만 9시간 전으로 찍힌다.
            `INSERT INTO drafts (
              topic_id, title, body_md, tags, meta_description, tistory_category,
-             title_candidates, generation_choices, generated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW})`
+             title_candidates, generation_choices, generated_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW}, ${SQL_NOW})`
         )
         .run(
           topic.id,

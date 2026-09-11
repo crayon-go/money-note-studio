@@ -2663,6 +2663,48 @@ async function testKstTimestampContract() {
   assert.equal(sqlSince("-7 days"), "datetime('now', 'localtime', '-7 days')");
   // 기간을 문자열로 박는 형태는 형태를 좁혀 둔다 — 호출부가 사용자 입력을 넘기면 SQL 주입이다.
   assert.throws(() => sqlSince("-7 days'); DROP TABLE topics; --"), /허용하지 않는 시각 수정자/);
+
+  // ── 계약의 나머지 절반: 시각 컬럼을 **생략한** INSERT ──────────────────────
+  //
+  // 위 금지 목록은 소스에 적힌 `CURRENT_TIMESTAMP`만 본다. 그런데 표의 DEFAULT는 아직
+  // `CURRENT_TIMESTAMP`(UTC)이므로, INSERT에서 그 컬럼을 **그냥 빼면** 소스에는 금지어가
+  // 없는데 그 행만 UTC가 된다. `logOperation()`이 정확히 그랬고(2026-09-12 발견), 운영 로그
+  // 836행이 9시간 어긋난 채 쌓였다 — 그 시각으로 보호조치를 되짚다가 오늘 아침 작업을
+  // 전날 밤으로 읽었다. 그래서 "쓰는 자리가 기본값에 기대지 않는다"를 여기서 단정한다.
+  const migrationSource = await fs.readFile(path.join(root, "src", "lib", "migrations.ts"), "utf8");
+  const defaultNowColumns = new Map<string, string[]>();
+  for (const match of migrationSource.matchAll(
+    /CREATE TABLE (?:IF NOT EXISTS )?"?(\w+)"?\s*\(([\s\S]*?)\n\s*\);/g
+  )) {
+    const [, table, body] = match;
+    const columns = body
+      .split("\n")
+      .filter((line) => /DEFAULT CURRENT_TIMESTAMP/i.test(line))
+      .map((line) => line.trim().split(/\s+/)[0].replace(/"/g, ""));
+    if (columns.length > 0) defaultNowColumns.set(table, columns);
+  }
+  assert.ok(
+    defaultNowColumns.size > 3,
+    `DEFAULT CURRENT_TIMESTAMP 컬럼을 ${defaultNowColumns.size}개 표에서만 찾았다 — 파싱이 빗나가면 이 계약이 조용히 통과한다`
+  );
+
+  for (const file of files) {
+    const rel = path.relative(root, file);
+    // migrations.ts의 INSERT는 표를 옮기는 자리다(옛 행의 시각을 그대로 들고 간다).
+    if (rel === path.join("src", "lib", "migrations.ts")) continue;
+    const source = stripComments(await fs.readFile(file, "utf8"));
+    for (const [table, columns] of defaultNowColumns) {
+      const pattern = new RegExp(`INSERT(?:\\s+OR\\s+\\w+)?\\s+INTO\\s+"?${table}"?\\s*\\(([^)]*)\\)`, "gi");
+      for (const match of source.matchAll(pattern)) {
+        for (const column of columns) {
+          assert.ok(
+            match[1].includes(column),
+            `${rel}: ${table} INSERT가 ${column}을 생략했다 — 표의 DEFAULT가 CURRENT_TIMESTAMP(UTC)라 그 행만 9시간 어긋난다. SQL_NOW를 명시할 것`
+          );
+        }
+      }
+    }
+  }
   assert.throws(() => sqlSince("어제"), /허용하지 않는 시각 수정자/);
 
   // 날짜 키는 지역 시각이어야 한다. UTC 기준이면 KST 00:00~09:00에 어제 날짜가 나온다.

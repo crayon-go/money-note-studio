@@ -42,7 +42,7 @@ import {
   selectDiverseTopicPortfolio,
 } from "@/lib/topic-diversity";
 import { loadRecentDiversityProfile } from "@/lib/topic-diversity-store";
-import { SQL_SINCE } from "@/lib/kst";
+import { SQL_NOW, SQL_SINCE } from "@/lib/kst";
 
 // 데이터랩(Playwright) + 자동완성 + LLM이라 넉넉히.
 export const maxDuration = 180;
@@ -338,12 +338,15 @@ export async function POST(req: Request) {
       for (const [index, { suggestion: s, category: cat, strategyResult }] of enriched.entries()) {
         const r = conn
           .prepare(
+            // `created_at`을 명시한다 — 표의 DEFAULT가 `CURRENT_TIMESTAMP`(UTC)라
+            // 생략하면 추천된 주제만 9시간 어긋난다.
             `INSERT INTO topics (
                title, keyword, category, difficulty, status, sort_order,
                topic_source, topic_intent, topic_cluster, topic_strategy,
-               suggestion_score, suggestion_reason, competition_score, competition_summary
+               suggestion_score, suggestion_reason, competition_score, competition_summary,
+               created_at
              )
-             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW})`
           )
           .run(
             s.title,

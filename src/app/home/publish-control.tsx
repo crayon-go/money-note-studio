@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { consumeSseResponse } from "@/lib/sse-client";
 import { cn } from "@/lib/utils";
-import { Send, X } from "lucide-react";
+import { Send, Square, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ProgressBar } from "@/components/ui/progress-bar";
 import type { PublishCardProgress } from "./types";
@@ -55,6 +55,10 @@ export function PublishButton({
 }) {
   const [running, setRunning] = useState(false);
   const [checking, setChecking] = useState(false);
+  // 취소 요청을 보낸 뒤 스트림이 끝날 때까지의 구간. 이 동안 버튼을 잠그는 이유는
+  // 취소가 **즉시 멈추는 것이 아니기 때문**이다 — 진행 중인 1건은 끝까지 등록한다.
+  // 잠그지 않으면 사용자가 반응 없는 버튼을 여러 번 누르고 "취소가 안 듣는다"로 읽는다.
+  const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState<PublishProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   // 완료 요약. 네이티브 `alert()`를 대체한다 — 아래 setSummary 주석 참고.
@@ -155,7 +159,11 @@ export function PublishButton({
       } catch {
         // attach 실패는 무시
       } finally {
+        // 취소 상태는 running을 내리는 자리에서 함께 내린다. 이펙트로 되맞추면 렌더 후
+        // 한 번 더 렌더가 돌고(react-hooks/set-state-in-effect), 무엇보다 "언제 풀리는가"가
+        // 코드에서 안 보인다 — 작업 종료가 유일한 해제 시점이다.
         setRunning(false);
+        setCancelling(false);
         setProgress(null);
         cbRef.current.onPublished();
       }
@@ -206,8 +214,33 @@ export function PublishButton({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
+      setCancelling(false);
       setProgress(null);
       onPublished();
+    }
+  }
+
+  // 진행 중인 발행 배치 전체를 취소한다.
+  //
+  // 서버는 이미 이 경로를 갖고 있었다(`DELETE /api/publish/schedule` → `cancelPublishJob()`).
+  // 없던 것은 **화면에서 부를 방법**뿐이었고, 그래서 한 번 시작하면 33건이 남았어도 멈출
+  // 수단이 없었다. 실패가 반복되는 날(네이버가 셀렉터 해시를 바꾼 날처럼) 그 차이가 크다.
+  async function cancelRun() {
+    if (!running || cancelling) return;
+    setCancelling(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/publish/schedule", { method: "DELETE" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const j = (await res.json()) as { cancelled: boolean };
+      if (!j.cancelled) {
+        // 이미 끝난 작업이었다는 뜻 — 버튼을 계속 잠가 두면 안 된다.
+        setCancelling(false);
+        setError("이미 끝난 작업입니다.");
+      }
+    } catch (err) {
+      setCancelling(false);
+      setError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -224,24 +257,67 @@ export function PublishButton({
 
   return (
     <div className="relative">
-      {/* 이 화면의 주 동작이라 `default`(accent 채움)를 쓴다 — 헤더의 다른 버튼은 전부
-          `outline`이므로 무게 차이로 위계가 드러난다. */}
-      <Button
-        variant="default"
-        size="md"
-        onClick={publish}
-        disabled={running || checking || publishTargetCount === 0}
-        title={
-          publishTargetCount === 0
-            ? "'검토 완료' 상태 초안이나 재개할 예약 작업이 없습니다"
-            : reviewDoneCount === 0
-              ? "미처리 예약 등록 작업 재개"
-            : "검토 완료된 초안을 일괄 예약등록"
-        }
-      >
-        <Send className={cn("h-3.5 w-3.5", (running || checking) && "animate-pulse")} aria-hidden="true" />
-        {label}
-      </Button>
+      {/* 진행 중에는 **같은 자리가 취소 버튼이 된다.** 카드의 초안 생성 버튼과 같은 방식이고
+          (topic-card.tsx `CardAction`), 이유도 같다 — 진행 상황을 보는 자리와 멈추는 자리가
+          떨어져 있으면 멈출 방법을 찾다가 못 찾는다. 실제로 33건이 남은 배치를 세울 수단이
+          화면에 없었다.
+
+          평상시에 빨강을 칠하지 않고 **호버에서만** fail로 바꾼다. 진행 중 버튼이 처음부터
+          빨강이면 "이미 실패한 작업"으로 읽힌다. Tailwind는 hover 변형을 base 뒤에 출력하므로
+          `secondary` 위에 무조건 덮인다. */}
+      {running ? (
+        <Button
+          variant="secondary"
+          size="md"
+          onClick={cancelRun}
+          disabled={cancelling}
+          className="group/pubcancel hover:bg-fail/15 hover:text-fail-fg"
+          title={
+            cancelling
+              ? "취소를 요청했습니다. 진행 중인 1건은 끝까지 등록한 뒤 멈춥니다."
+              : "클릭하면 남은 예약 등록을 모두 중단합니다(진행 중인 1건은 완주). 남은 예약은 그대로 남아 다음에 이어서 등록합니다."
+          }
+        >
+          {cancelling ? (
+            <>
+              <Square className="h-3.5 w-3.5 animate-pulse" aria-hidden="true" />
+              취소 중 — 진행 중 1건 마무리
+            </>
+          ) : (
+            <>
+              <Send
+                className="h-3.5 w-3.5 animate-pulse group-hover/pubcancel:hidden"
+                aria-hidden="true"
+              />
+              <Square
+                className="hidden h-3.5 w-3.5 group-hover/pubcancel:block"
+                aria-hidden="true"
+              />
+              <span className="group-hover/pubcancel:hidden">{label}</span>
+              <span className="hidden group-hover/pubcancel:inline">전체 진행 취소</span>
+            </>
+          )}
+        </Button>
+      ) : (
+        /* 이 화면의 주 동작이라 `default`(accent 채움)를 쓴다 — 헤더의 다른 버튼은 전부
+           `outline`이므로 무게 차이로 위계가 드러난다. */
+        <Button
+          variant="default"
+          size="md"
+          onClick={publish}
+          disabled={checking || publishTargetCount === 0}
+          title={
+            publishTargetCount === 0
+              ? "'검토 완료' 상태 초안이나 재개할 예약 작업이 없습니다"
+              : reviewDoneCount === 0
+                ? "미처리 예약 등록 작업 재개"
+              : "검토 완료된 초안을 일괄 예약등록"
+          }
+        >
+          <Send className={cn("h-3.5 w-3.5", checking && "animate-pulse")} aria-hidden="true" />
+          {label}
+        </Button>
+      )}
       {running && progress && <PublishProgressPanel progress={progress} />}
       {summary && !running && (
         <PublishSummaryPanel summary={summary} onClose={() => setSummary(null)} />
@@ -299,6 +375,12 @@ function PublishProgressPanel({ progress }: { progress: PublishProgress }) {
           실패 <span className="tabular font-mono">{progress.failed}</span>건 — 예약 큐에서 사유를 확인하세요.
         </div>
       )}
+      {/* 호버로만 드러나는 동작은 **찾지 못하면 없는 것과 같다.** 진행 패널은 사용자가 이미
+          보고 있는 자리라 안내를 여기에 둔다. */}
+      <div className="mt-2 border-t border-line-soft pt-2 text-ink-dim">
+        멈추려면 위 버튼에 마우스를 올려 <span className="font-semibold text-ink-mid">전체 진행 취소</span>를 누르세요.
+        진행 중인 1건은 완주하고, 남은 예약은 다음에 이어서 등록합니다.
+      </div>
     </div>
   );
 }

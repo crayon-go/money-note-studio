@@ -28,6 +28,62 @@ import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
 import { storedNaverSessionExists } from "./naver-session";
 import { normalizeNaverTags } from "./tags";
 
+// ── 해시가 붙은 클래스 셀렉터 ────────────────────────────────────────────────
+//
+// 위 anchor 목록의 `__KjA2i`·`__m9KHH` 같은 꼬리는 네이버가 CSS 모듈로 빌드할 때 붙는
+// 해시다. 네이버가 번들을 다시 빌드하면 **예고 없이 바뀌고**, 그러면 이 자동화는 그 지점
+// 하나에서만 멈춘다. 2026-09-10·09-12에 실제로 그 일이 일어나 `open-publish-panel`에서
+// 세 번 연속 실패해 발행 배치가 중단됐다 — 제목·본문·이미지를 모두 채운 **마지막** 단계라
+// 매번 한 편치 작업이 버려졌고, 원인은 로그 detail의 셀렉터 문자열에만 남아 있었다.
+//
+// 그래서 자리마다 **"지금까지 맞던 정확한 셀렉터 + 해시를 뺀 접두사 매칭"** 둘을 함께 둔다.
+// 조작 순서와 방법은 그대로다(둘 다 같은 요소를 가리키므로 정확한 쪽이 있으면 그것이 잡힌다).
+// 접두사 쪽은 해시가 또 바뀌어도 살아남는다. **정확한 쪽을 지우지 않는 이유**는 그것이
+// 실측으로 검증된 값이라는 기록이고, 접두사 매칭이 형제 컴포넌트를 잘못 잡는 날
+// 무엇과 비교해야 하는지가 남아 있어야 하기 때문이다.
+const SEL = {
+  /** 발행 패널 토글(에디터 우상단). */
+  publishTrigger:
+    '.publish_btn_area__KjA2i > div:nth-child(2), [class*="publish_btn_area"] > div:nth-child(2)',
+  /** 같은 자리의 top-level 발행 버튼. */
+  publishBtn: 'button.publish_btn__m9KHH, button[class*="publish_btn__"]',
+  /** 임시저장. */
+  saveBtn: 'button.save_btn__bzc5B, button[class*="save_btn__"]',
+  /** 패널 안 라디오 라벨(공개설정·카테고리 항목이 모두 이 모양이다). */
+  radioLabel: 'label.radio_label__mB6ia, label[class*="radio_label"]',
+  /** 카테고리 영역. */
+  categoryArea: '.option_category___kpJc, [class*="option_category_"]',
+  /** 카테고리 드롭다운 펼치기 버튼. */
+  categoryExpand:
+    '.option_category___kpJc button.selectbox_button__jb1Dt, [class*="option_category_"] button[class*="selectbox_button"]',
+  /** 발행 시각 영역. */
+  timeArea: '.option_time__ft1tA, [class*="option_time_"]',
+  /** 발행 패널 레이어. */
+  publishLayer: '.layer_publish__vA9PX, [class*="layer_publish"]',
+  /**
+   * 발행 시각 영역 안의 입력들.
+   *
+   * 후보를 콤마로 잇는 자리에서는 **조합을 미리 해 둔다**. `${timeArea} input...`처럼
+   * 이어붙이면 `.option_time__ft1tA, [class*=option_time_] input...`이 되어 첫 항목이
+   * 컨테이너 자체를 매칭한다(하위 조건이 사라진다).
+   */
+  dateInput:
+    '.option_time__ft1tA input.input_date__QmA0s, [class*="option_time_"] input[class*="input_date"]',
+  hourSelect:
+    '.option_time__ft1tA select.hour_option__J_heO, [class*="option_time_"] select[class*="hour_option"]',
+  minuteSelect:
+    '.option_time__ft1tA select.minute_option__Vb3xB, [class*="option_time_"] select[class*="minute_option"]',
+  /** 패널 안 라디오 전체(진단용 덤프에 쓴다). */
+  timeRadio: 'input.radio_item__PIBr7, input[class*="radio_item"]',
+  /** 그중 '예약' 라디오. `data-testid`는 해시가 아니라 안정적이므로 클래스만 넓힌다. */
+  preTimeRadio:
+    'input.radio_item__PIBr7[data-testid="preTimeRadioBtn"], input[class*="radio_item"][data-testid="preTimeRadioBtn"]',
+  /** 태그 입력. */
+  tagInput: 'input.tag_input__rvUB5, input[class*="tag_input"]',
+  /** 최종 발행 확정. */
+  confirmBtn: 'button.confirm_btn__WEaBq, button[class*="confirm_btn__"]',
+} as const;
+
 const STICKER_ALLOWED_INDEXES = [0, 1, 4, 5, 6, 7, 8, 9, 10, 15, 17, 18, 23];
 
 // 본문 블록 — 블록 HTML을 paste한 뒤, 블록 끝(caret 위치)에 부가요소를 순서대로 삽입.
@@ -169,7 +225,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
       step("save-draft");
       // 도움말 패널이 다시 떴을 수 있으니 한 번 더 정리하고 click
       await dismissHelpDim(page);
-      await safeClick(page, "button.save_btn__bzc5B", 8_000);
+      await safeClick(page, SEL.saveBtn, 8_000);
       // '임시저장 완료' 토스트 또는 dialog 대기
       await page.waitForTimeout(2_500);
       await saveNaverSessionSnapshot(context); // 갱신된 세션 스냅샷
@@ -233,7 +289,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     }
 
     step("click-final-publish");
-    await page.click("button.confirm_btn__WEaBq", { timeout: 8000 });
+    await page.click(SEL.confirmBtn, { timeout: 8000 });
 
     // 발행 후 URL 변경 또는 alert 대기.
     // 예약 발행은 글 URL로 이동하지 않는 경우가 많아 30초 URL 대기가 거의 순수 지연이 된다.
@@ -841,16 +897,46 @@ async function clickVisibleElementByText(page: Page, pattern: RegExp): Promise<b
 async function openPublishPanel(page: Page) {
   await dismissHelpDim(page);
   // 사용자 셀렉터: publish_btn_area > div:nth-child(2). 우선 trigger를 클릭.
-  const trigger = ".publish_btn_area__KjA2i > div:nth-child(2)";
+  const trigger = SEL.publishTrigger;
   const exists = await page.$(trigger);
   if (exists) {
     await safeClick(page, trigger, 5000);
   } else {
     // 폴백: top-level 발행 버튼
-    await safeClick(page, "button.publish_btn__m9KHH", 5000);
+    const btn = await page.$(SEL.publishBtn);
+    if (btn) {
+      await safeClick(page, SEL.publishBtn, 5000);
+    } else {
+      // 마지막 폴백: 텍스트가 정확히 '발행'인 보이는 요소.
+      //
+      // 클래스 후보가 둘 다 빗나가는 경우가 실제로 있었다(2026-09-10·09-12 — 해시 교체).
+      // 그때 남은 신호는 5초 타임아웃 하나였고, **본문·이미지를 다 채운 뒤라 그 한 편이
+      // 그대로 버려졌다.** 텍스트 매칭은 클래스가 어떻게 바뀌어도 살아남는다.
+      //
+      // 패널이 열린 뒤에는 패널 안 확정 버튼도 '발행'이라 잘못 누를 위험이 있지만, 여기는
+      // **패널을 열기 전**이라 그 버튼이 아직 보이지 않는다(clickVisibleElementByText는
+      // 보이는 요소만 고른다). 순서가 안전을 만드는 자리다.
+      const clicked = await clickVisibleElementByText(page, /^발행$/);
+      if (!clicked) {
+        // 다음 실패가 새 해시를 알려주도록 실제 클래스 이름을 함께 남긴다. 이게 없으면
+        // 로그에 우리가 찾던 셀렉터만 남아 "무엇으로 바뀌었나"를 사람이 브라우저를 열어
+        // 확인해야 한다.
+        const seen = await page
+          .evaluate(() =>
+            Array.from(document.querySelectorAll<HTMLElement>('[class*="publish"], [class*="btn_area"]'))
+              .slice(0, 12)
+              .map((el) => `${el.tagName.toLowerCase()}.${el.className}`)
+          )
+          .catch(() => [] as string[]);
+        throw new Error(
+          `발행 패널을 여는 버튼을 찾지 못했습니다(해시 클래스가 바뀐 것으로 보입니다). ` +
+            `찾은 후보: ${seen.join(" | ") || "없음"}`
+        );
+      }
+    }
   }
   // 패널 안 라디오가 보일 때까지 대기
-  await page.waitForSelector("label.radio_label__mB6ia", { timeout: 8000 });
+  await page.waitForSelector(SEL.radioLabel, { timeout: 8000 });
 }
 
 // 발행 패널이 닫혀 있으면 다시 연다. 이미 열려있으면 noop.
@@ -858,7 +944,7 @@ async function ensurePublishPanelOpen(page: Page) {
   // 패널 안 시간 옵션 영역이 visible이면 패널 열린 것으로 간주.
   // (confirm 버튼은 fixed-position일 수 있어 부정확)
   const visible = await page
-    .locator(".option_time__ft1tA, .layer_publish__vA9PX")
+    .locator(`${SEL.timeArea}, ${SEL.publishLayer}`)
     .first()
     .isVisible()
     .catch(() => false);
@@ -868,7 +954,7 @@ async function ensurePublishPanelOpen(page: Page) {
 
 async function setCategory(page: Page, categoryNo: number) {
   // 1) 카테고리 드롭다운 펼치기 — selectbox 버튼
-  const expandBtn = ".option_category___kpJc button.selectbox_button__jb1Dt";
+  const expandBtn = SEL.categoryExpand;
   await safeClick(page, expandBtn, 5_000);
   await page.waitForTimeout(800);
 
@@ -884,13 +970,16 @@ async function setCategory(page: Page, categoryNo: number) {
 
   // span 자체보다 부모 label/li를 클릭하는 게 라디오 toggle에 더 안전.
   // evaluate로 가장 가까운 label을 찾아 .click().
-  const clicked = await page.evaluate((sel: string) => {
-    const span = document.querySelector(sel) as HTMLElement | null;
-    if (!span) return false;
-    const label = span.closest('label.radio_label__mB6ia') as HTMLElement | null;
-    (label ?? span).click();
-    return true;
-  }, itemSel);
+  const clicked = await page.evaluate(
+    ({ sel, labelSel }: { sel: string; labelSel: string }) => {
+      const span = document.querySelector(sel) as HTMLElement | null;
+      if (!span) return false;
+      const label = span.closest(labelSel) as HTMLElement | null;
+      (label ?? span).click();
+      return true;
+    },
+    { sel: itemSel, labelSel: SEL.radioLabel }
+  );
 
   if (!clicked) {
     throw new Error(
@@ -910,19 +999,20 @@ async function setVisibility(
 async function selectRadioByText(page: Page, label: string) {
   // label.radio_label__mB6ia 중 카테고리 wrapper(option_category___kpJc) 외부에 있는 것만 매칭.
   // 카테고리 항목들도 같은 클래스를 쓰기 때문에 wrapper 필터 없으면 잘못된 라디오를 누를 수 있음.
-  const clicked = await page.evaluate((targetText: string) => {
-    const labels = Array.from(
-      document.querySelectorAll<HTMLElement>("label.radio_label__mB6ia")
-    );
-    for (const el of labels) {
-      if ((el.textContent || "").trim() !== targetText) continue;
-      // 카테고리 항목이면 skip
-      if (el.closest(".option_category___kpJc")) continue;
-      el.click();
-      return true;
-    }
-    return false;
-  }, label);
+  const clicked = await page.evaluate(
+    ({ targetText, labelSel, categorySel }: { targetText: string; labelSel: string; categorySel: string }) => {
+      const labels = Array.from(document.querySelectorAll<HTMLElement>(labelSel));
+      for (const el of labels) {
+        if ((el.textContent || "").trim() !== targetText) continue;
+        // 카테고리 항목이면 skip
+        if (el.closest(categorySel)) continue;
+        el.click();
+        return true;
+      }
+      return false;
+    },
+    { targetText: label, labelSel: SEL.radioLabel, categorySel: SEL.categoryArea }
+  );
   if (!clicked) {
     throw new Error(`라디오 라벨 '${label}'을 찾지 못했습니다.`);
   }
@@ -932,7 +1022,7 @@ async function selectRadioByText(page: Page, label: string) {
 // jQuery UI datepicker로 목표 날짜를 클릭한다.
 // 목표 월까지 prev/next 버튼으로 이동 → 해당 일자 button.ui-state-default 클릭.
 async function pickDateViaCalendar(page: Page, target: Date) {
-  const dateInput = ".option_time__ft1tA input.input_date__QmA0s";
+  const dateInput = SEL.dateInput;
   // 캘린더가 화면에 보이도록 input을 스크롤 안으로.
   await page
     .locator(dateInput)
@@ -1051,14 +1141,12 @@ async function setReserveTime(page: Page, when: Date) {
   // 1) '예약' 라디오를 input.checked로 직접 클릭 (data-testid="preTimeRadioBtn").
   //    selectRadioByText는 label 텍스트 매칭인데, 일부 케이스에서 label 클릭 직후
   //    React가 패널을 reflow하며 visibility가 짧게 깨지는 듯. 직접 input click이 더 안정.
-  const reserved = await page.evaluate(() => {
-    const radio = document.querySelector(
-      'input.radio_item__PIBr7[data-testid="preTimeRadioBtn"]'
-    ) as HTMLInputElement | null;
+  const reserved = await page.evaluate((radioSel: string) => {
+    const radio = document.querySelector(radioSel) as HTMLInputElement | null;
     if (!radio) return { ok: false, reason: "radio not found" };
     radio.click();
     return { ok: true, checked: radio.checked };
-  });
+  }, SEL.preTimeRadio);
   if (!reserved.ok) {
     throw new Error(`예약 라디오 클릭 실패: ${reserved.reason}`);
   }
@@ -1066,7 +1154,7 @@ async function setReserveTime(page: Page, when: Date) {
 
   // 2) 시간 위젯이 보일 때까지 대기. 안 보이면 패널이 닫힌 것 → 다시 열고 라디오 다시.
   let optionVisible = await page
-    .locator(".option_time__ft1tA")
+    .locator(SEL.timeArea)
     .first()
     .isVisible()
     .catch(() => false);
@@ -1074,37 +1162,34 @@ async function setReserveTime(page: Page, when: Date) {
   if (!optionVisible) {
     // 패널이 닫혔거나 .option_time이 아직 mount 안 됨 → 재오픈 후 한 번 더 시도.
     await ensurePublishPanelOpen(page);
-    await page.evaluate(() => {
-      const r = document.querySelector(
-        'input.radio_item__PIBr7[data-testid="preTimeRadioBtn"]'
-      ) as HTMLInputElement | null;
+    await page.evaluate((radioSel: string) => {
+      const r = document.querySelector(radioSel) as HTMLInputElement | null;
       r?.click();
-    });
+    }, SEL.preTimeRadio);
     await page.waitForTimeout(800);
     optionVisible = await page
-      .locator(".option_time__ft1tA")
+      .locator(SEL.timeArea)
       .first()
       .isVisible()
       .catch(() => false);
   }
 
   if (!optionVisible) {
-    const radios = await page.evaluate(() =>
-      Array.from(
-        document.querySelectorAll<HTMLInputElement>("input.radio_item__PIBr7")
-      ).map((r) => ({
+    const radios = await page.evaluate((radioSel: string) =>
+      Array.from(document.querySelectorAll<HTMLInputElement>(radioSel)).map((r) => ({
         testid: r.getAttribute("data-testid"),
         value: r.value,
         checked: r.checked,
-      }))
+      })),
+      SEL.timeRadio
     );
     const layerVisible = await page
-      .locator(".layer_publish__vA9PX")
+      .locator(SEL.publishLayer)
       .first()
       .isVisible()
       .catch(() => false);
     throw new Error(
-      `.option_time__ft1tA가 안 보임. layerVisible=${layerVisible}, radios=${JSON.stringify(radios)}`
+      `발행 시각 영역(${SEL.timeArea})이 안 보임. layerVisible=${layerVisible}, radios=${JSON.stringify(radios)}`
     );
   }
 
@@ -1117,13 +1202,13 @@ async function setReserveTime(page: Page, when: Date) {
   // 4) 시 select.
   const hourStr = String(rounded.getHours()).padStart(2, "0");
   await page
-    .locator(".option_time__ft1tA select.hour_option__J_heO")
+    .locator(SEL.hourSelect)
     .selectOption(hourStr);
 
   // 5) 분 select.
   const minStr = String(rounded.getMinutes()).padStart(2, "0");
   await page
-    .locator(".option_time__ft1tA select.minute_option__Vb3xB")
+    .locator(SEL.minuteSelect)
     .selectOption(minStr);
 
   await page.waitForTimeout(300);
@@ -1139,7 +1224,7 @@ function roundDownTo10Min(d: Date): Date {
 
 
 async function setTags(page: Page, tags: string[]) {
-  const input = page.locator("input.tag_input__rvUB5").first();
+  const input = page.locator(SEL.tagInput).first();
   for (const t of normalizeNaverTags(tags).slice(0, 10)) {
     await input.click({ timeout: 3000 });
     await input.fill(t);
@@ -1147,12 +1232,10 @@ async function setTags(page: Page, tags: string[]) {
     await page.waitForTimeout(200);
   }
   // 입력란에서 evaluate로 안전하게 blur — DOM click을 추가로 트리거하지 않음.
-  await page.evaluate(() => {
-    const el = document.querySelector(
-      "input.tag_input__rvUB5"
-    ) as HTMLInputElement | null;
+  await page.evaluate((tagSel: string) => {
+    const el = document.querySelector(tagSel) as HTMLInputElement | null;
     el?.blur();
-  });
+  }, SEL.tagInput);
   await page.waitForTimeout(200);
 }
 
@@ -1275,7 +1358,7 @@ export async function appendToExistingPost(
     }
 
     step("click-final-publish");
-    await page.click("button.confirm_btn__WEaBq", { timeout: 8000 });
+    await page.click(SEL.confirmBtn, { timeout: 8000 });
     await page.waitForTimeout(4_000);
 
     await saveNaverSessionSnapshot(context).catch(() => {});

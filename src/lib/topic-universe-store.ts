@@ -237,9 +237,10 @@ export function upsertContentEntity(conn: Database.Database, candidate: EntityCa
   }
 
   return Number(conn.prepare(
+    // 시각 컬럼을 명시한다 — DEFAULT(`CURRENT_TIMESTAMP`)는 UTC다.
     `INSERT INTO content_entities
-       (entity_type, canonical_name, normalized_name, aliases, source)
-     VALUES (?, ?, ?, ?, ?)`
+       (entity_type, canonical_name, normalized_name, aliases, source, first_seen_at, last_seen_at)
+     VALUES (?, ?, ?, ?, ?, ${SQL_NOW}, ${SQL_NOW})`
   ).run(candidate.entityType, candidate.canonicalName, candidate.normalizedName, JSON.stringify(aliases), source).lastInsertRowid);
 }
 
@@ -253,8 +254,9 @@ export function insertTopicBlueprint(
   conn.prepare(
     `INSERT INTO topic_blueprints (
        topic_id, entity_id, schema_version, primary_query, intent, angle, situation, seasonal_context,
-       experience_archetype, title_archetype, intro_archetype, structure_archetype, fingerprint, visual_plan
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       experience_archetype, title_archetype, intro_archetype, structure_archetype, fingerprint, visual_plan,
+       created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW}, ${SQL_NOW})
      ON CONFLICT(topic_id) DO UPDATE SET
        entity_id = excluded.entity_id,
        schema_version = excluded.schema_version,
