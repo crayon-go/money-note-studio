@@ -106,6 +106,7 @@ export default function HomeClient({
   const [newIds, setNewIds] = useState<Set<number>>(new Set());
   const newIdsRef = useRef<Set<number>>(new Set());
   const [selectedQueuedIds, setSelectedQueuedIds] = useState<Set<number>>(new Set());
+  const [selectedScheduledIds, setSelectedScheduledIds] = useState<Set<number>>(new Set());
   const [batchProgress, setBatchProgress] = useState<{
     running: boolean;
     total: number;
@@ -130,6 +131,10 @@ export default function HomeClient({
   const [confirmBatch, setConfirmBatch] = useState<{ total: number; concurrency: number } | null>(
     null
   );
+  // 예약 등록됨 → 예약 대기 되돌리기. 확인 대화상자에 개수만 담는다 — 실행 시점에 대상을
+  // 다시 뽑기 때문이다(확인을 누르기까지 사이에 선택이나 필터가 바뀔 수 있다).
+  const [confirmRevert, setConfirmRevert] = useState<{ total: number } | null>(null);
+  const [reverting, setReverting] = useState(false);
 
   async function fetchTopics() {
     try {
@@ -442,19 +447,94 @@ export default function HomeClient({
     await fetchClusters();
   }
 
-  async function revertScheduled(topicId: number) {
-    const res = await fetch(`/api/topics/${topicId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: "review_done" }),
-    });
-    if (!res.ok) {
-      const j = await res.json().catch(() => ({}));
-      setNotice({ tone: "fail", title: `되돌리기 실패: ${j.error ?? `HTTP ${res.status}`}` });
-      return;
+  /**
+   * 예약 등록됨 → 예약 대기 되돌리기. 카드 한 장도 섹션 전체도 이 함수를 지난다.
+   *
+   * 되돌릴 수 있는지는 서버가 판단한다(`schedule-revert.ts`) — 네이버에 이미 등록된 예약은
+   * 되돌리면 같은 글이 두 번 발행되므로 건너뛰고, 그 사유를 문장으로 돌려준다. 화면이
+   * 사유를 자체 판단하지 않는 이유는 규칙이 두 벌이 되면 한쪽만 낡기 때문이다.
+   */
+  async function revertScheduled(topicIds: number[]) {
+    if (topicIds.length === 0) return;
+    setReverting(true);
+    try {
+      const res = await fetch("/api/publish/schedules/revert", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ topicIds }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        reverted?: number;
+        skipped?: { title: string; message: string }[];
+      };
+      if (!res.ok) {
+        setNotice({ tone: "fail", title: `되돌리기 실패: ${data.error ?? `HTTP ${res.status}`}` });
+        return;
+      }
+      setSelectedScheduledIds(new Set());
+      await fetchTopics();
+      await fetchClusters();
+      const skipped = data.skipped ?? [];
+      if (skipped.length > 0) {
+        // 건너뛴 사유는 5건까지만 적는다(검토 완료 통지와 같은 이유 — 그 이상은 패널이
+        // 화면을 덮는다). 잘린 건수는 마지막 줄에 남긴다.
+        const lines = skipped.slice(0, 5).map((item) => `${item.title}: ${item.message}`);
+        setNotice({
+          tone: "warn",
+          title: `예약 대기로 ${data.reverted ?? 0}건 되돌림, 건너뜀 ${skipped.length}건`,
+          lines: [
+            ...lines,
+            ...(skipped.length > lines.length ? [`그 외 ${skipped.length - lines.length}건`] : []),
+          ],
+        });
+      } else if ((data.reverted ?? 0) > 1) {
+        // 한 건은 카드가 그 자리에서 다른 섹션으로 옮겨가므로 통지가 없어도 보인다.
+        // 여러 건은 화면 여러 곳이 한꺼번에 바뀌어서 무슨 일이 일어났는지 한 줄이 필요하다.
+        setNotice({ tone: "ok", title: `${data.reverted}건을 예약 대기로 되돌렸습니다.` });
+      }
+    } finally {
+      setReverting(false);
     }
-    await fetchTopics();
-    await fetchClusters();
+  }
+
+  function toggleScheduledSelection(topicId: number) {
+    setSelectedScheduledIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(topicId)) next.delete(topicId);
+      else next.add(topicId);
+      return next;
+    });
+  }
+
+  function selectAllScheduled() {
+    setSelectedScheduledIds((prev) => {
+      const next = new Set(prev);
+      for (const t of filteredTopics) {
+        if (t.status === "scheduled") next.add(t.id);
+      }
+      return next;
+    });
+  }
+
+  function requestRevertSelectedScheduled() {
+    if (reverting) return;
+    const total = selectedScheduledTopicIds().length;
+    if (total === 0) return;
+    setConfirmRevert({ total });
+  }
+
+  async function revertSelectedScheduled() {
+    setConfirmRevert(null);
+    await revertScheduled(selectedScheduledTopicIds());
+  }
+
+  // 되돌릴 대상은 **보이는 카드 중 선택된 것**이다. 필터로 감춰 둔 카드까지 되돌리면
+  // 화면에서 확인하지 않은 글이 움직인다(섹션 머리글의 개수도 같은 집합을 센다).
+  function selectedScheduledTopicIds(): number[] {
+    return filteredTopics
+      .filter((t) => t.status === "scheduled" && selectedScheduledIds.has(t.id))
+      .map((t) => t.id);
   }
 
   useEffect(() => {
@@ -814,14 +894,20 @@ export default function HomeClient({
             progressNow={progressNow}
             newIds={newIds}
             selectedQueuedIds={selectedQueuedIds}
+            selectedScheduledIds={selectedScheduledIds}
             publishProgressMap={publishProgressMap}
             batchRunning={batchProgress?.running ?? false}
+            reverting={reverting}
             onToggleGroup={toggleGroup}
             onSuggestTopics={suggestTopics}
             onToggleQueuedSelection={toggleQueuedSelection}
+            onToggleScheduledSelection={toggleScheduledSelection}
+            onSelectAllScheduled={selectAllScheduled}
+            onClearScheduledSelection={() => setSelectedScheduledIds(new Set())}
+            onRevertSelectedScheduled={requestRevertSelectedScheduled}
             onGenerate={generateDraft}
             onCancel={cancelGeneration}
-            onRevertScheduled={revertScheduled}
+            onRevertScheduled={(topicId) => void revertScheduled([topicId])}
             onDelete={(topicId, status) => setConfirmDelete({ topicId, status })}
           />
         </div>
@@ -844,6 +930,25 @@ export default function HomeClient({
             </Button>
             <Button size="md" onClick={generateSelectedDrafts}>
               생성 시작
+            </Button>
+          </>
+        }
+      />
+
+      {/* 되돌리기 확인. 글이 사라지는 동작은 아니지만 **배정된 발행 시각이 풀린다** —
+          다시 예약 등록하면 그때 계산으로 새 시각을 받으므로 그 사실을 말해 둔다. */}
+      <Dialog
+        open={confirmRevert !== null}
+        onClose={() => setConfirmRevert(null)}
+        title={`선택한 ${confirmRevert?.total ?? 0}개를 예약 대기로 되돌릴까요?`}
+        description="배정된 발행 시각이 풀리고 '예약 등록' 버튼의 대상으로 돌아갑니다. 네이버에 이미 등록된 예약은 되돌리지 않고 건너뜁니다."
+        footer={
+          <>
+            <Button variant="outline" size="md" onClick={() => setConfirmRevert(null)}>
+              취소
+            </Button>
+            <Button size="md" onClick={revertSelectedScheduled}>
+              되돌리기
             </Button>
           </>
         }

@@ -1,5 +1,6 @@
-import { ChevronDown, ChevronRight, RefreshCw } from "lucide-react";
+import { ChevronDown, ChevronRight, RefreshCw, Undo2 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
 import { categoryStyle } from "./category-style";
 import { TopicCard } from "./topic-card";
 import { SECTIONS, sectionOf, subCategory } from "./topic-utils";
@@ -20,11 +21,17 @@ export function TopicSections({
   progressNow,
   newIds,
   selectedQueuedIds,
+  selectedScheduledIds,
   publishProgressMap,
   batchRunning,
+  reverting,
   onToggleGroup,
   onSuggestTopics,
   onToggleQueuedSelection,
+  onToggleScheduledSelection,
+  onSelectAllScheduled,
+  onClearScheduledSelection,
+  onRevertSelectedScheduled,
   onGenerate,
   onCancel,
   onRevertScheduled,
@@ -38,11 +45,17 @@ export function TopicSections({
   progressNow: number;
   newIds: ReadonlySet<number>;
   selectedQueuedIds: ReadonlySet<number>;
+  selectedScheduledIds: ReadonlySet<number>;
   publishProgressMap: ReadonlyMap<number, PublishCardProgress>;
   batchRunning: boolean;
+  reverting: boolean;
   onToggleGroup: (groupKey: string) => void;
   onSuggestTopics: (category: string) => void;
   onToggleQueuedSelection: (topicId: number) => void;
+  onToggleScheduledSelection: (topicId: number) => void;
+  onSelectAllScheduled: () => void;
+  onClearScheduledSelection: () => void;
+  onRevertSelectedScheduled: () => void;
   onGenerate: (topicId: number) => void;
   onCancel: (topicId: number) => void;
   onRevertScheduled: (topicId: number) => void;
@@ -51,16 +64,35 @@ export function TopicSections({
   return SECTIONS.map((sec) => {
     const items = filteredTopics.filter((t) => sectionOf(t.status) === sec.key);
     const groups = grouped[sec.key] ?? [];
+    // 선택 개수는 **보이는 카드** 기준이다. 필터로 감춰 둔 카드까지 세면 버튼의 숫자와
+    // 실제로 되돌아가는 글이 어긋난다(되돌리기 실행도 같은 집합을 쓴다).
+    const selectedScheduledCount =
+      sec.key === "scheduled" ? items.filter((t) => selectedScheduledIds.has(t.id)).length : 0;
     return (
       // `scroll-mt`가 필요하다 — 상태 바가 `sticky top-0`이라 해시로 점프하면 제목이
       // 그 아래로 숨는다(home-client.tsx의 `#topics`·`#metrics`와 같은 처리).
       <section key={sec.key} id={sec.anchorId} className="flex scroll-mt-16 flex-col gap-3">
-        <h2 className="flex items-center justify-between px-1 text-xl font-black tracking-tight text-ink">
-          <span>{sec.title}</span>
+        {/* 제목과 컨트롤을 한 줄에 두되 **버튼을 `<h2>` 안에 넣지 않는다** — 머리글은
+            스크린리더의 목차에 그대로 읽혀서, 안에 컨트롤을 넣으면 "예약 등록됨 전체 선택
+            체크박스 되돌리기 버튼"이 목차의 한 항목이 된다. */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <h2 className="text-xl font-black tracking-tight text-ink">{sec.title}</h2>
+            {sec.key === "scheduled" && items.length > 0 && (
+              <ScheduledRevertControls
+                total={items.length}
+                selectedCount={selectedScheduledCount}
+                reverting={reverting}
+                onSelectAll={onSelectAllScheduled}
+                onClear={onClearScheduledSelection}
+                onRevert={onRevertSelectedScheduled}
+              />
+            )}
+          </div>
           <span className="tabular rounded-full bg-raised px-2.5 py-1 font-mono text-xs font-bold text-ink-mid">
             {items.length}
           </span>
-        </h2>
+        </div>
 
         {groups.length === 0 ? (
           <div className="rounded-xl border border-dashed border-line px-4 py-8 text-center text-sm text-ink-mid">
@@ -150,14 +182,23 @@ export function TopicSections({
                           creating={creatingMap.get(t.id) ?? null}
                           now={progressNow}
                           isNew={newIds.has(t.id)}
-                          selected={selectedQueuedIds.has(t.id)}
+                          selected={
+                            t.status === "scheduled"
+                              ? selectedScheduledIds.has(t.id)
+                              : selectedQueuedIds.has(t.id)
+                          }
+                          selectLabel={
+                            t.status === "scheduled" ? "되돌리기 대상 선택" : "일괄 생성 대상 선택"
+                          }
                           publishProgress={
                             t.draft_id ? publishProgressMap.get(t.draft_id) ?? null : null
                           }
                           onToggleSelected={
                             t.status === "queued" && !batchRunning
                               ? () => onToggleQueuedSelection(t.id)
-                              : undefined
+                              : t.status === "scheduled" && !reverting
+                                ? () => onToggleScheduledSelection(t.id)
+                                : undefined
                           }
                           onGenerate={() => onGenerate(t.id)}
                           onCancel={() => onCancel(t.id)}
@@ -182,4 +223,70 @@ export function TopicSections({
       </section>
     );
   });
+}
+
+/**
+ * "예약 등록됨" 머리글 옆 컨트롤 — 전체 선택과 선택분 되돌리기.
+ *
+ * 왜 이 섹션에만 있나: 슬롯 배정은 `publish_schedules`에 `pending` 행을 넣으면서 토픽을
+ * 곧바로 `scheduled`로 올린다. 그래서 이 칸에는 **네이버에 아직 올라가지 않은 글**이 섞일 수
+ * 있고, 그것을 다시 "예약 대기"로 내리는 것이 이 버튼이다(판단 규칙은 `schedule-revert.ts`).
+ *
+ * 되돌리기에 `danger`를 쓰지 않는다 — 카드 안에서 빨강은 이미 "예약 실패"를 뜻하고
+ * (topic-card.tsx의 배지), 이 동작은 글을 지우는 게 아니라 한 칸 앞으로 되돌리는 것이다.
+ */
+function ScheduledRevertControls({
+  total,
+  selectedCount,
+  reverting,
+  onSelectAll,
+  onClear,
+  onRevert,
+}: {
+  total: number;
+  selectedCount: number;
+  reverting: boolean;
+  onSelectAll: () => void;
+  onClear: () => void;
+  onRevert: () => void;
+}) {
+  const allSelected = total > 0 && selectedCount === total;
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {/* 테두리를 `line-strong`(4.01:1)으로 잡아 옆의 `outline` 버튼과 같은 선을 쓴다.
+          `line`(1.48:1)은 흰 면에서 사실상 안 보여서 체크박스만 떠 있는 것처럼 된다. */}
+      <label className="flex cursor-pointer items-center gap-1.5 rounded-md border border-line-strong px-2 py-1 text-xs font-semibold text-ink-mid transition-colors duration-200 ease-out-expo hover:bg-ink/5">
+        <input
+          type="checkbox"
+          checked={allSelected}
+          // 일부만 골랐을 때 체크가 비어 있으면 "아무것도 안 골랐다"로 읽힌다. 중간 상태는
+          // DOM 속성이라 ref로 넣는다(React의 `checked`로는 표현할 수 없다).
+          ref={(el) => {
+            if (el) el.indeterminate = selectedCount > 0 && !allSelected;
+          }}
+          onChange={allSelected ? onClear : onSelectAll}
+          disabled={reverting}
+          aria-label={`예약 등록됨 ${total}건 전체 선택`}
+          className="h-3.5 w-3.5 cursor-pointer accent-accent"
+        />
+        전체 선택
+      </label>
+      <Button
+        variant="outline"
+        onClick={onRevert}
+        disabled={selectedCount === 0 || reverting}
+        title="선택한 글을 예약 대기로 되돌립니다. 네이버에 이미 등록된 예약은 되돌리지 않습니다."
+      >
+        <Undo2 className={cn("h-3 w-3", reverting && "animate-spin")} aria-hidden="true" />
+        {reverting
+          ? "되돌리는 중"
+          : `예약 대기로 되돌리기${selectedCount > 0 ? ` (${selectedCount})` : ""}`}
+      </Button>
+      {selectedCount > 0 && !reverting && (
+        <Button variant="ghost" onClick={onClear}>
+          선택 해제
+        </Button>
+      )}
+    </div>
+  );
 }

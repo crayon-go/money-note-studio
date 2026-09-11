@@ -47,6 +47,7 @@ import { naverBrowserChannel, naverProfileDir } from "../src/lib/naver-browser";
 import { listAccountEvents, maskAccountSecrets, recordAccountEvent } from "../src/lib/account-events";
 import { canTransitionTopicStatus, reviewCompletionIssues } from "../src/lib/topic-state";
 import { syncPublishedStatus } from "../src/lib/topics-query";
+import { revertScheduledTopics } from "../src/lib/schedule-revert";
 import {
   currentNaverOperation,
   runWithNaverOperation,
@@ -303,6 +304,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "topics: enforces status transition rules", fn: testTopicStatusTransitions },
   { name: "topics: requires quality and representative image for review completion", fn: testReviewCompletionGate },
   { name: "topics: only syncs verified submissions as published", fn: testVerifiedPublishSync },
+  { name: "topics: revert keeps schedules already registered on naver", fn: testRevertScheduledGuard },
   { name: "jobs: waitForJobFinal rejects cancelled jobs", fn: testWaitForJobFinalCancelled },
   { name: "jobs: can subscribe without replaying cached progress", fn: testJobSubscribeWithoutReplay },
   { name: "jobs: serializes naver browser operations and releases after failure", fn: testNaverOperationLock },
@@ -2086,6 +2088,83 @@ function testVerifiedPublishSync() {
       (conn.prepare("SELECT status FROM topics WHERE id = ?").get(id) as { status: string }).status
     );
     assert.deepEqual(statuses, ["published", "scheduled"]);
+  } finally {
+    const remove = conn.prepare("DELETE FROM topics WHERE id = ?");
+    for (const topicId of topicIds) remove.run(topicId);
+  }
+}
+
+// 되돌리기가 "네이버에 이미 등록된 예약"을 지우지 않는지 본다.
+//
+// 이 가드가 없으면 삭제는 조용히 성공하고, 네이버는 예정대로 발행하고 스튜디오는 같은 글을
+// 다시 등록해 **같은 글이 두 번 발행된다.** 실패 지점이 없어서 테스트로 고정한다.
+function testRevertScheduledGuard() {
+  const conn = db();
+  const topicIds: number[] = [];
+  try {
+    const cases = [
+      { schedule: "pending", expectReverted: true },
+      { schedule: "failed", expectReverted: true },
+      { schedule: "processing", expectReverted: false },
+      { schedule: "submitted", expectReverted: false },
+      { schedule: "submitted_unverified", expectReverted: false },
+    ] as const;
+    for (const item of cases) {
+      const topic = conn
+        .prepare(
+          `INSERT INTO topics (title, keyword, category, difficulty, status)
+           VALUES (?, ?, ?, 1, 'scheduled')`
+        )
+        .run(`되돌리기 ${item.schedule}`, item.schedule, SAMPLE_CATEGORY);
+      const topicId = Number(topic.lastInsertRowid);
+      topicIds.push(topicId);
+      const draft = conn
+        .prepare(
+          `INSERT INTO drafts (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at)
+           VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`
+        )
+        .run(topicId, item.schedule, "본문", "태그", "설명", SAMPLE_CATEGORY);
+      conn
+        .prepare(
+          `INSERT INTO publish_schedules (draft_id, scheduled_at, slot_kind, status)
+           VALUES (?, datetime('now', '+1 day'), 'morning', ?)`
+        )
+        .run(Number(draft.lastInsertRowid), item.schedule);
+    }
+
+    const result = revertScheduledTopics(topicIds);
+    assert.equal(result.reverted.length, 2);
+    assert.deepEqual(
+      result.skipped.map((item) => item.reason).sort(),
+      ["in-flight", "registered", "registered"]
+    );
+
+    for (const [index, item] of cases.entries()) {
+      const topicId = topicIds[index];
+      const topic = conn.prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as {
+        status: string;
+      };
+      const schedules = conn
+        .prepare(
+          `SELECT COUNT(*) AS n FROM publish_schedules
+            WHERE draft_id IN (SELECT id FROM drafts WHERE topic_id = ?)`
+        )
+        .get(topicId) as { n: number };
+      if (item.expectReverted) {
+        assert.equal(topic.status, "review_done");
+        assert.equal(schedules.n, 0);
+      } else {
+        // 네이버에 올라간 예약(과 등록 중인 예약)은 상태도 행도 그대로여야 한다.
+        assert.equal(topic.status, "scheduled");
+        assert.equal(schedules.n, 1);
+      }
+    }
+
+    // 예약 대기로 이미 내려온 글을 다시 되돌리려 하면 건너뛴다(중복 클릭).
+    const again = revertScheduledTopics(result.reverted);
+    assert.equal(again.reverted.length, 0);
+    assert.deepEqual(again.skipped.map((item) => item.reason), ["not-scheduled", "not-scheduled"]);
+    assert.deepEqual(revertScheduledTopics([]), { reverted: [], skipped: [] });
   } finally {
     const remove = conn.prepare("DELETE FROM topics WHERE id = ?");
     for (const topicId of topicIds) remove.run(topicId);

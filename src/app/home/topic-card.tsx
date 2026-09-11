@@ -84,6 +84,7 @@ export function TopicCard({
   now,
   isNew,
   selected,
+  selectLabel = "일괄 생성 대상 선택",
   publishProgress,
   onToggleSelected,
   onGenerate,
@@ -96,6 +97,12 @@ export function TopicCard({
   now: number;
   isNew: boolean;
   selected: boolean;
+  /**
+   * 체크박스가 무엇을 고르는 것인지. 섹션마다 다르다 — 발행 후보에서는 일괄 초안 생성
+   * 대상이고, 예약 등록됨에서는 예약 대기로 되돌릴 대상이다. 체크박스 모양이 같으므로
+   * 이 문구가 유일한 구분이고, 그래서 `aria-label`과 `title` 둘 다에 들어간다.
+   */
+  selectLabel?: string;
   publishProgress: PublishCardProgress | null;
   onToggleSelected?: () => void;
   onGenerate: () => void;
@@ -127,10 +134,10 @@ export function TopicCard({
       {onToggleSelected && !creating && (
         <label
           className="absolute top-1 left-1 cursor-pointer rounded-md p-1 hover:bg-raised"
-          title="일괄 생성 대상 선택"
+          title={selectLabel}
         >
           <input
-            aria-label={`${topic.title} 일괄 생성 대상 선택`}
+            aria-label={`${topic.title} ${selectLabel}`}
             type="checkbox"
             checked={selected}
             onChange={onToggleSelected}
@@ -192,6 +199,11 @@ export function TopicCard({
           <Timer className="h-3 w-3 shrink-0" aria-hidden="true" />
           <span className="tabular truncate">
             {formatScheduledAt(topic.scheduled_at)}
+            {/* `pending`에 문구가 없으면 "예약 등록됨" 섹션에서 **네이버에 올라간 글과 구분이
+                안 된다.** 슬롯 배정이 토픽을 곧바로 `scheduled`로 올리기 때문에 이 칸에는
+                시각만 잡힌 글이 섞이고, 실제로 2026-09-12에 35편이 그 상태로 남아 있었다
+                (네이버 예약 목록에는 없었다). 시각 옆 한 마디가 그 구분의 전부다. */}
+            {topic.schedule_status === "pending" && " · 네이버 등록 대기"}
             {topic.schedule_status === "processing" && " · 등록 중"}
             {topic.schedule_status === "submitted" && " · 등록됨"}
             {topic.schedule_status === "submitted_unverified" && " · 확인 필요"}
