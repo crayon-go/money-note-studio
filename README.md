@@ -51,7 +51,9 @@ NAVER_SEARCHAD_ACCESS_LICENSE / NAVER_SEARCHAD_SECRET_KEY / NAVER_SEARCHAD_CUSTO
 AWS_REGION / AWS_BEARER_TOKEN_BEDROCK  # Bedrock(Claude) API key 인증
 BEDROCK_MODEL_ID                       # 예: global.anthropic.claude-opus-5
                                        # SCP가 foundation-model 직접 호출을 막은 계정이면
-                                       # application inference profile ARN을 넣는다(403 방지)
+                                       # application inference profile ARN을 넣는다(403 방지).
+                                       # 셸의 ANTHROPIC_DEFAULT_OPUS_MODEL/…_SONNET_MODEL이
+                                       # 그 ARN이면 비워 둬도 된다
 BEDROCK_COMMENT_MODEL_ID               # 댓글 자동화용 (Sonnet 5)
 BEDROCK_CONTENT_STUDIO_MODEL_ID        # 선택: 제목·도입 후보용. 없으면 댓글 모델 사용
 AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_API_KEY  # 이미지 생성(gpt-image)

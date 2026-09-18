@@ -28,16 +28,26 @@ export function anthropic(): AnthropicBedrock {
 // 코드 기본값을 ARN으로 바꾸지 않는 이유는 계정마다 다른 값이고 저장소가 공개되기 때문이다.
 // 모델 ID는 호출부에서 그대로 전달만 하므로(문자열을 검사하는 분기 ❌) ARN도 그냥 통한다.
 //
+// `ANTHROPIC_DEFAULT_*_MODEL`은 그런 계정의 기계가 **이미 선언해 둔** 프로파일 ARN이다
+// (Claude Code가 쓰는 이름을 그대로 빌린다). `.env.local`이 비어 있을 때 여기로 떨어지는
+// 것을 조용한 폴백으로 둬도 되는 이유는, 그런 기계에서 아래 `global.*` 기본값은 **확실한
+// 403**이라 폴백이 더 나쁜 상태를 만들 수 없기 때문이다 — 변수가 없으면 동작도 그대로다.
+// 우선순위는 그래도 `.env.local`이 위다: 이 앱이 어느 모델을 쓰는지는 이 앱의 설정에
+// 적혀 있어야 하고, 기계 쪽 선언이 바뀌었을 때 앱이 조용히 따라가면 안 된다.
+//
 // ⚠️ Opus 5 / Sonnet 5는 `thinking`을 생략하면 adaptive thinking이 켜진다
 // (Opus 4.7·Haiku 4.5는 꺼짐이 기본이었음). max_tokens가 thinking + 응답 텍스트
 // 합계 상한이므로, 호출부 max_tokens에 thinking 몫의 여유를 둬야 잘리지 않는다.
 export const DRAFT_MODEL_ID =
-  process.env.BEDROCK_MODEL_ID ?? "global.anthropic.claude-opus-5";
+  process.env.BEDROCK_MODEL_ID ??
+  process.env.ANTHROPIC_DEFAULT_OPUS_MODEL ??
+  "global.anthropic.claude-opus-5";
 
 // 댓글·콘텐츠 스튜디오용. Haiku 계열에서 Sonnet 5로 상향(2026-08).
 export const COMMENT_MODEL_ID =
   process.env.BEDROCK_COMMENT_MODEL_ID ??
   process.env.COMMENT_MODEL_ID ??
+  process.env.ANTHROPIC_DEFAULT_SONNET_MODEL ??
   "global.anthropic.claude-sonnet-5";
 
 export const CONTENT_STUDIO_MODEL_ID =
