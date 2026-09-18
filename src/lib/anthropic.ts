@@ -19,6 +19,15 @@ export function anthropic(): AnthropicBedrock {
 // on-demand 호출 ❌ — inference profile ID를 써야 함. `global.` 접두사가 global
 // cross-region 프로파일이고, 5세대는 날짜/버전 suffix가 없다(`-v1:0` 붙이면 실패).
 //
+// ⚠️ 아래 기본값이 **모든 계정에서 통하는 값이 아니다**(2026-09-18). 조직 SCP가
+// foundation-model 리소스에 대한 `bedrock:InvokeModel*`을 explicit deny로 막아 두면
+// `global.*` 시스템 프로파일도 403이 된다 — 시스템 프로파일 호출은 결국 그 아래
+// foundation-model 리소스로 평가되기 때문이다. 그런 계정에서는 env로
+// **application inference profile ARN**을 넣어야 한다
+// (`arn:aws:bedrock:<region>:<account>:application-inference-profile/<id>`).
+// 코드 기본값을 ARN으로 바꾸지 않는 이유는 계정마다 다른 값이고 저장소가 공개되기 때문이다.
+// 모델 ID는 호출부에서 그대로 전달만 하므로(문자열을 검사하는 분기 ❌) ARN도 그냥 통한다.
+//
 // ⚠️ Opus 5 / Sonnet 5는 `thinking`을 생략하면 adaptive thinking이 켜진다
 // (Opus 4.7·Haiku 4.5는 꺼짐이 기본이었음). max_tokens가 thinking + 응답 텍스트
 // 합계 상한이므로, 호출부 max_tokens에 thinking 몫의 여유를 둬야 잘리지 않는다.
