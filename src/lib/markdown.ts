@@ -102,7 +102,7 @@ export interface BodySegment {
   sectionIndex: number; // -1 = 도입(대표 이미지 자리), 0.. = 본문 이미지 슬롯
   label: string; // 편집 화면·이미지 프롬프트 표시용. 예전 heading 자리를 대신한다
   md: string;
-  isClosing: boolean; // 한줄 코멘트~면책. 이미지를 넣지 않고 스티커만 붙인다
+  isClosing: boolean; // 기존 맺음 또는 자동 출처 목록. 이미지 없이 본문에 보존한다.
 }
 
 // 마크다운을 "문단 단위"로 끊는다. 코드블록·::: 펜스·표·연속 목록은 쪼개지 않고 한 덩이로 둔다.
@@ -173,15 +173,21 @@ export function splitBodyForImages(md: string): BodySegment[] {
   const units = splitIntoParagraphUnits(md ?? "");
   if (units.length === 0) return [];
 
-  const closingStart = units.findIndex((u) =>
+  const commentStart = units.findIndex((u) =>
     CLOSING_COMMENT_RE.test(u.split("\n")[0].trim())
   );
+  // 자동 출처 목록은 고정 결말이 없어도 이미지에서 제외한다. 문중의 출처 설명은 그대로 본문이다.
+  let citationStart = units.length;
+  while (citationStart > 0 && /^출처: \[.+ 원문\]\(https:\/\/\S+\) \(발표일: .+ \/ 시행일: .+ \/ 귀속·적용기간: .+ \/ 원문 조회: .+\)$/.test(units[citationStart - 1])) {
+    citationStart--;
+  }
+  const closingStart = commentStart >= 0 ? commentStart : citationStart < units.length ? citationStart : -1;
   const bodyUnits = closingStart >= 0 ? units.slice(0, closingStart) : units;
 
   const segments: BodySegment[] = [];
   let cur: string[] = [];
   let curChars = 0;
-  // 첫 조각은 도입(-1)이다 — 대표 이미지가 인사말 뒤에 들어가는 블록.
+  // 첫 조각은 도입(-1)이다. 대표 이미지는 첫 문단 뒤에 들어간다.
   let nextIndex = -1;
 
   const push = () => {
@@ -218,7 +224,7 @@ export function splitBodyForImages(md: string): BodySegment[] {
     const text = units.slice(closingStart).join("\n\n").trim();
     segments.push({
       sectionIndex: nextIndex < 0 ? 0 : nextIndex,
-      label: segmentLabel(text, true),
+      label: commentStart >= 0 ? segmentLabel(text, true) : "출처",
       md: text,
       isClosing: true,
     });
@@ -352,10 +358,73 @@ function normalizeSentence(s: string): string {
     .trim();
 }
 
+// 렌더 전용 판정이다. 저장 원문·이미지 슬롯의 분할 계약은 바꾸지 않는다.
+function codeFenceOpening(line: string): string | null {
+  const match = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+  if (!match || (match[1][0] === "`" && match[2].includes("`"))) return null;
+  return match[1];
+}
+
+function codeFenceClosing(line: string, marker: string): boolean {
+  const match = line.match(/^ {0,3}(`+|~+)\s*$/);
+  return !!match && match[1][0] === marker[0] && match[1].length >= marker.length;
+}
+
+function presentationFenceOpening(line: string): RegExpMatchArray | null {
+  return line.match(/^:::\s*([a-zA-Z]+)(?:\s+(\S+))?\s*$/);
+}
+
+// 저장 분할기와 달리 렌더러의 닫힘 규칙을 따른다. 미완성 펜스는 본문 끝까지 한 덩이다.
+export function splitIntoPresentationUnits(md: string): string[] {
+  const units: string[] = [];
+  let buf: string[] = [];
+  let codeMarker: string | null = null;
+  let inFence = false;
+  const flush = () => {
+    const text = buf.join("\n").trim();
+    if (text) units.push(text);
+    buf = [];
+  };
+  for (const raw of md.split("\n")) {
+    const line = raw.replace(/\s+$/, "");
+    if (codeMarker) {
+      buf.push(raw);
+      if (codeFenceClosing(line, codeMarker)) {
+        codeMarker = null;
+        if (!inFence) flush();
+      }
+      continue;
+    }
+    if (inFence) {
+      buf.push(raw);
+      if (line.trim() === ":::") {
+        inFence = false;
+        flush();
+      } else {
+        codeMarker = codeFenceOpening(line);
+      }
+      continue;
+    }
+    codeMarker = codeFenceOpening(line);
+    if (codeMarker || presentationFenceOpening(line)) {
+      flush();
+      inFence = !codeMarker;
+      buf.push(raw);
+    } else if (!line.trim()) {
+      flush();
+    } else {
+      buf.push(raw);
+    }
+  }
+  flush();
+  return units;
+}
+
 export function mdToHtml(md: string): string {
   const lines = md.split("\n");
   const out: string[] = [];
-  let inCode = false;
+  let codeMarker: string | null = null;
+  let codeOpening = "";
   let codeLang = "";
   let codeBuf: string[] = [];
   // 일반 ::: 펜스. type은 "diagram"|"tip"|"warn"|"info"|"stat"|"compare"|"keypoint"
@@ -363,6 +432,8 @@ export function mdToHtml(md: string): string {
   let fenceType: string = "";
   let fenceVariant: string = "";
   let fenceBuf: string[] = [];
+  let fenceOpening = "";
+  let nestedCodeMarker: string | null = null;
   let listType: "ul" | "ol" | null = null;
   let paraBuf: string[] = [];
 
@@ -380,7 +451,7 @@ export function mdToHtml(md: string): string {
 
     // 한 단락 = 한 `<p>`. 마크다운에서 단락 안에 개행이 있어도 공백으로 이어 붙인다
     // (문장마다 줄을 바꾸지 않는 이유는 파일 위쪽 주석 참고).
-    const merged = paraBuf.join(" ").replace(/\s+/g, " ").trim();
+    const merged = paraBuf.join(" ").trim();
     if (merged) {
       out.push(`<p style="${P_STYLE}">${inlineFormat(merged)}</p>`);
       out.push(SPACER_HTML);
@@ -396,13 +467,56 @@ export function mdToHtml(md: string): string {
     }
   }
 
+  function flushCode(unclosed = false) {
+    // 언어 이름은 클래스 토큰만 허용한다. info 문자열을 HTML 속성으로 직접 넣지 않는다.
+    const langAttr = /^[a-zA-Z0-9_+-]+$/.test(codeLang) ? ` class="language-${codeLang}"` : "";
+    const content = unclosed ? [codeOpening, ...codeBuf] : codeBuf;
+    // SE3는 <pre>의 개행을 무시하므로 <br>를 유지한다.
+    const codeHtml = content.map(escapeHtml).join("<br>");
+    out.push(`<pre style="${PRE_STYLE}"><code${langAttr} style="${PRE_CODE_STYLE}">${codeHtml}</code></pre>`);
+    out.push(SPACER_HTML);
+    codeBuf = [];
+    codeMarker = null;
+    codeLang = "";
+  }
+
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     const line = raw.replace(/\s+$/, "");
 
+    // 코드 안에서는 :::·목록·HTML을 포함한 모든 내용을 문자 그대로 보존한다.
+    if (codeMarker) {
+      if (codeFenceClosing(line, codeMarker)) flushCode();
+      else codeBuf.push(raw);
+      continue;
+    }
+
+    if (inFence) {
+      if (nestedCodeMarker) {
+        if (codeFenceClosing(line, nestedCodeMarker)) nestedCodeMarker = null;
+      } else if (line.trim() === ":::") {
+        flushFence();
+        continue;
+      } else {
+        nestedCodeMarker = codeFenceOpening(line);
+      }
+      fenceBuf.push(raw);
+      continue;
+    }
+
+    const codeOpen = codeFenceOpening(line);
+    if (codeOpen) {
+      flushPara();
+      closeList();
+      codeMarker = codeOpen;
+      codeOpening = raw;
+      codeLang = line.trimStart().slice(codeOpen.length).trim();
+      continue;
+    }
+
     // ::: 펜스 처리 — diagram / tip / warn / info / stat / compare / keypoint
     // 시작: ":::TYPE [VARIANT]" / 끝: ":::"
-    const fenceOpen = line.match(/^:::\s*([a-zA-Z]+)(?:\s+(\S+))?\s*$/);
+    const fenceOpen = presentationFenceOpening(line);
     if (fenceOpen && !inFence) {
       flushPara();
       closeList();
@@ -410,43 +524,7 @@ export function mdToHtml(md: string): string {
       fenceType = fenceOpen[1].toLowerCase();
       fenceVariant = fenceOpen[2] ?? "";
       fenceBuf = [];
-      continue;
-    }
-    if (inFence) {
-      if (line.trim() === ":::") {
-        flushFence();
-        continue;
-      }
-      fenceBuf.push(line);
-      continue;
-    }
-
-    if (line.startsWith("```")) {
-      flushPara();
-      closeList();
-      if (inCode) {
-        const langAttr = codeLang ? ` class="language-${codeLang}"` : "";
-        // SE3가 <pre>의 \n을 무시 → <br>로 변환해야 줄바꿈이 살아남음.
-        // 코드 안 공백/탭은 escape 후 보존되도록 white-space:pre-wrap (style에 포함됨).
-        const codeHtml = codeBuf
-          .map((l) => escapeHtml(l))
-          .join("<br>");
-        out.push(
-          `<pre style="${PRE_STYLE}"><code${langAttr} style="${PRE_CODE_STYLE}">${codeHtml}</code></pre>`
-        );
-        out.push(SPACER_HTML);
-        codeBuf = [];
-        codeLang = "";
-        inCode = false;
-      } else {
-        codeLang = line.slice(3).trim();
-        inCode = true;
-      }
-      continue;
-    }
-
-    if (inCode) {
-      codeBuf.push(raw);
+      fenceOpening = raw;
       continue;
     }
 
@@ -511,7 +589,7 @@ export function mdToHtml(md: string): string {
       continue;
     }
 
-    const ol = line.match(/^\d+\.\s+(.+)$/);
+    const ol = line.match(/^(\d+)\.\s+(.+)$/);
     // 번호 줄이 **목록**인지 **번호를 붙인 문단**인지를 가른다. 앞줄이 목록 항목이거나
     // 바로 다음 줄이 또 번호 줄이면 목록이고, 빈 줄로 홀로 떨어진 번호 줄은 문단이다.
     //
@@ -524,10 +602,12 @@ export function mdToHtml(md: string): string {
       flushPara();
       if (listType !== "ol") {
         closeList();
-        out.push('<ol style="margin:8px 0 12px;padding-left:24px;line-height:1.8;">');
+        const start = Number(ol[1]);
+        const startAttr = Number.isSafeInteger(start) && start !== 1 ? ` start="${start}"` : "";
+        out.push(`<ol${startAttr} style="margin:8px 0 12px;padding-left:24px;line-height:1.8;">`);
         listType = "ol";
       }
-      out.push(`<li style="margin:4px 0;">${inlineFormat(ol[1])}</li>`);
+      out.push(`<li style="margin:4px 0;">${inlineFormat(ol[2])}</li>`);
       continue;
     }
 
@@ -565,20 +645,16 @@ export function mdToHtml(md: string): string {
       continue;
     }
 
+    closeList();
     paraBuf.push(line);
   }
 
   flushPara();
   closeList();
-  if (inCode && codeBuf.length > 0) {
-    const codeHtml = codeBuf.map((l) => escapeHtml(l)).join("<br>");
-    out.push(
-      `<pre style="${PRE_STYLE}"><code style="${PRE_CODE_STYLE}">${codeHtml}</code></pre>`
-    );
-  }
-  // 펜스가 닫히지 않은 채 끝났으면 안전하게 렌더 (diagram이면 vertical, 아니면 type별 기본).
-  if (inFence && fenceBuf.length > 0) {
-    out.push(renderFence(fenceType, fenceVariant, fenceBuf));
+  if (codeMarker) flushCode(true);
+  // 닫히지 않은 펜스는 표지까지 본문으로 남긴다. 불완전한 입력도 조용히 버리지 않는다.
+  if (inFence) {
+    out.push(renderPlainParagraphs([fenceOpening, ...fenceBuf]));
     out.push(SPACER_HTML);
   }
 
@@ -608,31 +684,106 @@ function splitTableRow(line: string): string[] {
 
 // 원문 인용 — 발표문·법 조항을 그대로 옮기는 자리. 좌측 띠 + 좌측 정렬.
 function renderPullQuote(rawLines: string[]): string {
-  const text = rawLines.map((l) => l.trim()).filter(Boolean).join(" ");
-  if (!text) return "";
-  return `<blockquote style="${PULLQUOTE_STYLE}">${inlineFormat(text)}</blockquote>`;
+  const paragraphs = renderPlainParagraphs(rawLines);
+  if (!paragraphs) return "";
+  return `<blockquote style="${PULLQUOTE_STYLE}">${paragraphs}</blockquote>`;
 }
 
 // 금지한 펜스(tip/warn/info 등)를 일반 문단으로 풀어 렌더한다. 빈 줄은 단락 경계로 본다.
 function renderPlainParagraphs(rawLines: string[]): string {
-  const paragraphs: string[][] = [[]];
-  for (const l of rawLines) {
-    if (!l.trim()) {
-      if (paragraphs[paragraphs.length - 1].length > 0) paragraphs.push([]);
+  const paragraphs: string[] = [];
+  let buf: string[] = [];
+  const flush = () => {
+    if (buf.length) paragraphs.push(`<p style="${P_STYLE}">${inlineFormat(buf.join(" "))}</p>`);
+    buf = [];
+  };
+  for (let i = 0; i < rawLines.length; i++) {
+    const l = rawLines[i];
+    const marker = codeFenceOpening(l.replace(/\s+$/, ""));
+    if (marker) {
+      flush();
+      const code = [l];
+      for (i++; i < rawLines.length; i++) {
+        code.push(rawLines[i]);
+        if (codeFenceClosing(rawLines[i], marker)) break;
+      }
+      // 인용 안 코드도 같은 렌더러로 이스케이프한다. 단락 간격은 이 함수가 붙인다.
+      paragraphs.push(mdToHtml(code.join("\n")).slice(0, -(SPACER_HTML.length + 1)));
       continue;
     }
-    paragraphs[paragraphs.length - 1].push(l.trim());
+    if (!l.trim()) {
+      flush();
+      continue;
+    }
+    buf.push(l.trim());
   }
-
-  return paragraphs
-    .filter((p) => p.length > 0)
-    .map((p) => `<p style="${P_STYLE}">${inlineFormat(p.join(" ").replace(/\s+/g, " "))}</p>`)
-    .join(SPACER_HTML);
+  flush();
+  return paragraphs.join(SPACER_HTML);
 }
 
-function inlineFormat(s: string): string {
-  let r = escapeHtml(normalizeBoldMarkers(s));
-  r = r.replace(/`([^`]+)`/g, `<code style="${INLINE_CODE_STYLE}">$1</code>`);
+function inlineFormat(s: string, allowLinks = true): string {
+  // 리터럴·링크 HTML을 먼저 격리한다. 뒤의 강조 치환이 코드·속성 안을 다시 해석하면 안 된다.
+  let marker = "\u0000";
+  while (s.includes(marker)) marker += "\u0000";
+  const tokens: string[] = [];
+  const protect = (html: string) => `${marker}${tokens.push(html) - 1}${marker}`;
+  let text = "";
+  for (let i = 0; i < s.length;) {
+    const rest = s.slice(i);
+    const escaped = rest.match(/^\\([!"#$%&'()*+,\-./:;<=>?@[\]\\^_`{|}~])/);
+    if (escaped) {
+      text += protect(escapeHtml(escaped[1]));
+      i += escaped[0].length;
+      continue;
+    }
+    const ticks = rest.match(/^`+/)?.[0];
+    if (ticks) {
+      // 템플릿 안의 백틱 이스케이프는 압축기가 구분자로 잘못 출력할 수 있어 정규식 이스케이프로 남긴다.
+      const closing = new RegExp("(?<!\\x60)\\x60{" + ticks.length + "}(?!\\x60)", "g");
+      closing.lastIndex = i + ticks.length;
+      const end = closing.exec(s);
+      if (end) {
+        text += protect(`<code style="${INLINE_CODE_STYLE}">${escapeHtml(s.slice(i + ticks.length, end.index))}</code>`);
+        i = end.index + ticks.length;
+        continue;
+      }
+      text += protect(escapeHtml(ticks));
+      i += ticks.length;
+      continue;
+    }
+    const link = allowLinks && rest.match(/^\[((?:\\.|[^\]\\])+)\]\(/);
+    if (link) {
+      let end = i + link[0].length;
+      const start = end;
+      let depth = 1;
+      for (; end < s.length; end++) {
+        if (s[end] === "\\") { end++; continue; }
+        if (s[end] === "(") depth++;
+        if (s[end] === ")") {
+          depth--;
+          if (depth === 0) break;
+        }
+      }
+      if (depth === 0) {
+        const url = s.slice(start, end);
+        let safe = /^https?:\/\//i.test(url) && !/[\s\u0000-\u001f\u007f-\u009f<>"'\\]/.test(url)
+          && !/&#|&[a-z][a-z0-9]*;/i.test(url) && !/%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(url);
+        if (safe) {
+          try { safe = !!new URL(url).hostname; } catch { safe = false; }
+        }
+        // 위험한 주소도 원문 텍스트는 남긴다. 링크를 끊는 것이 내용을 지우는 것은 아니다.
+        text += protect(safe
+          ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline;">${inlineFormat(link[1], false)}</a>`
+          : escapeHtml(s.slice(i, end + 1)));
+        i = end + 1;
+        continue;
+      }
+    }
+    text += escapeHtml(s[i]);
+    i++;
+  }
+  // 문단 공백 정리는 코드 리터럴·주소 검증 뒤에 한다. 탭이 섞인 URL을 정상 주소로 바꾸지 않는다.
+  let r = normalizeBoldMarkers(text.replace(/\s+/g, " "));
   // 볼드/이탤릭 — SE3는 <b style="font-weight:bold">를 가장 안정적으로 bold로 인식한다.
   // (<strong style="font-weight:700">는 paste 시 무시되어 ** 가 텍스트로 남는 경우가 있음)
   r = r.replace(
@@ -645,13 +796,14 @@ function inlineFormat(s: string): string {
   );
   // 깨진 bold 마커가 발행문에 그대로 보이는 것을 방지한다.
   r = r.replace(/\*\*/g, "");
-  r = r.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
-  return r;
+  return r.replace(new RegExp(`${marker}(\\d+)${marker}`, "g"), (_, index: string) => tokens[Number(index)]);
 }
 
 function escapeHtml(s: string): string {
   return s
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }

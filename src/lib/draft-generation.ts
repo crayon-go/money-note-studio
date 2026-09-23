@@ -3,13 +3,17 @@ import { anthropic, DRAFT_MODEL_ID, DRAFT_SYSTEM_PROMPT, categoryGuide } from ".
 import { buildTitleCandidates } from "./content-quality";
 import { generateContentStudioSelection } from "./content-studio-generation";
 import {
-  replaceBodyIntro,
   type ContentStudioContext,
   type ContentStudioSelection,
 } from "./content-studio";
 import { dataPath } from "./data-path";
 import { db } from "./db";
-import { buildEvidencePrompt, collectDraftEvidence, type DraftEvidence } from "./draft-evidence";
+import { buildEvidencePrompt, collectDraftEvidence, readEvidenceLimits, type DraftEvidence } from "./draft-evidence";
+import { appendEvidenceCitations, createEvidenceRecord, evidenceContentHash, evidenceIssuesForDraft, evidenceTopicKey, parseEvidenceRecord } from "./draft-evidence-record";
+import { intSetting } from "./settings";
+import { recoverDraft, createRecoveryBudget, readKnownRecoveryCauses, buildRecoveryPreventionPrompt, type RecoveryBudget } from "./draft-recovery";
+import { contentProhibitionIssues } from "./content-prohibitions";
+import type { RecoveryCause } from "./recovery-model";
 import {
   emitFinal,
   emitProgress,
@@ -27,6 +31,7 @@ import { assembleSectionStructure, buildSectionStructurePrompt } from "./section
 import { inferTopicIntent } from "./topic-strategy";
 import { buildTopicBlueprint, type TopicBlueprintShadow } from "./topic-universe";
 import { SQL_NOW } from "./kst";
+import { buildEditorialBriefPrompt, parseRecommendationContext, rebindRecommendationTitle, type EditorialBrief } from "./topic-editorial";
 import {
   insertTopicBlueprint,
   loadRecentDraftNarrativeArchetypes,
@@ -44,6 +49,7 @@ interface TopicRow {
   topic_intent: string | null;
   topic_cluster: string | null;
   suggestion_reason: string | null;
+  recommendation_context?: string | null;
 }
 
 interface DraftJSON {
@@ -51,13 +57,21 @@ interface DraftJSON {
   meta_description: string;
   tags: string[];
   body_md: string;
+  source_uses: unknown;
 }
+
+class DraftInputChangedError extends Error {}
 
 export type StartDraftGenerationResult =
   | { ok: true; job: Job; created: boolean }
   | { ok: false; status: 404 | 409; error: string };
 
-export function startDraftGeneration(topicId: number): StartDraftGenerationResult {
+export interface DraftGenerationOptions {
+  recoveryBudget?: RecoveryBudget;
+  recover?: typeof recoverDraft;
+}
+
+export function startDraftGeneration(topicId: number, options: DraftGenerationOptions = {}): StartDraftGenerationResult {
   const existing = getDraftGenerationJob(topicId);
   if (existing?.status === "running") return { ok: true, job: existing, created: false };
 
@@ -70,6 +84,10 @@ export function startDraftGeneration(topicId: number): StartDraftGenerationResul
       status: 409,
       error: `초안을 새로 만들 수 없는 상태입니다 (현재: ${topic.status}). 카드 삭제 후 다시 시도해주세요.`,
     };
+  }
+  if (conn.prepare(`SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+    WHERE d.topic_id=? AND ps.status IN ('pending','processing','submitted','submitted_unverified') LIMIT 1`).get(topic.id)) {
+    return { ok: false, status: 409, error: "예약·등록 기록이 있는 원고는 다시 생성할 수 없습니다." };
   }
   const failureStatus = topic.status === "drafting" ? "queued" : topic.status;
 
@@ -85,12 +103,13 @@ export function startDraftGeneration(topicId: number): StartDraftGenerationResul
     detail: { category: topic.category, keyword: topic.keyword },
   });
 
-  void runDraftJob(job, topic, failureStatus).catch((error) => {
+  void runDraftJob(job, topic, failureStatus, options).catch((error) => {
     if (job.status === "running") {
       const message = error instanceof Error ? error.message : String(error);
       const cancelled = (job.meta.abort as AbortController | undefined)?.signal.aborted === true;
       try {
-        conn.prepare("UPDATE topics SET status = ? WHERE id = ?").run(failureStatus, topic.id);
+        const nextStatus = error instanceof DraftInputChangedError && conn.prepare("SELECT 1 FROM drafts WHERE topic_id=? LIMIT 1").get(topic.id) ? "review" : failureStatus;
+        conn.prepare("UPDATE topics SET status = ? WHERE id = ? AND status = 'drafting'").run(nextStatus, topic.id);
         logOperation({
           kind: "draft",
           status: cancelled ? "cancelled" : "failed",
@@ -121,8 +140,24 @@ export function cancelDraftGeneration(topicId: number): boolean {
   return true;
 }
 
-async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["status"]): Promise<void> {
+async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["status"], options: DraftGenerationOptions): Promise<void> {
+  const brief = loadDraftEditorialBrief(topic);
   const conn = db();
+  const draftSnapshot = () => JSON.stringify(conn.prepare(`SELECT d.*, i.payload AS image_payload, i.generated_at AS image_generated_at
+    FROM drafts d LEFT JOIN draft_body_images i ON i.draft_id=d.id WHERE d.topic_id=? ORDER BY d.id`).all(topic.id));
+  const originalDraftSnapshot = draftSnapshot();
+  const previous = conn.prepare("SELECT generation_choices FROM drafts WHERE topic_id=? ORDER BY id DESC LIMIT 1").get(topic.id) as { generation_choices: string | null } | undefined;
+  const previousEvidence = parseEvidenceRecord(previous?.generation_choices);
+  const reusableSources = previousEvidence?.binding.topicKey === evidenceTopicKey(topic) ? previousEvidence.collection.sources : [];
+  const assertCurrentTopic = () => {
+    const current = conn.prepare("SELECT title, keyword, category, status, recommendation_context FROM topics WHERE id=?").get(topic.id) as TopicRow | undefined;
+    if (!current || current.status !== "drafting" || current.title !== topic.title || current.keyword !== topic.keyword || current.category !== topic.category ||
+        (current.recommendation_context ?? null) !== (topic.recommendation_context ?? null) ||
+        draftSnapshot() !== originalDraftSnapshot || conn.prepare(`SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+          WHERE d.topic_id=? AND ps.status IN ('pending','processing','submitted','submitted_unverified') LIMIT 1`).get(topic.id)) {
+      throw new DraftInputChangedError("생성 도중 원고·이미지·주제·질문·예약 상태가 변경되어 덮어쓰지 않았습니다.");
+    }
+  };
   const recentArchetypes = loadRecentDraftNarrativeArchetypes(conn, 30, topic.id);
   const currentPrimaryQuery = topic.keyword?.trim() || topic.title.trim();
   const sectionSourceKey = JSON.stringify([
@@ -173,15 +208,51 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     };
   }
   insertTopicBlueprint(conn, topic.id, blueprint);
-  const narrativePrompt = buildNarrativePrompt(narrativePlan, {
-    totalImages: blueprint.visualPlan.expectedTotalImages,
-  });
+  const narrativePrompt = buildNarrativePrompt(narrativePlan);
   const narrativeProfile = getNarrativeProfile(narrativePlan.archetype);
   const abortController = new AbortController();
   job.meta.abort = abortController;
+  const recoveryBudget = options.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run"));
+  let collectedEvidence: DraftEvidence | null = null;
+  let writing = false;
+
+  const preserveFailure = (collection: DraftEvidence, cause: RecoveryCause, reasons: string[], candidate?: {
+    title: string; bodyMd: string; tags: string; meta: string; choices: string;
+  }) => conn.transaction(() => {
+    assertCurrentTopic();
+    const old = conn.prepare("SELECT id,title,body_md,generation_choices FROM drafts WHERE topic_id=? ORDER BY id DESC LIMIT 1").get(topic.id) as
+      { id: number; title: string | null; body_md: string | null; generation_choices: string | null } | undefined;
+    const choices = old?.generation_choices ? JSON.parse(old.generation_choices) as Record<string, unknown> : candidate ? JSON.parse(candidate.choices) as Record<string, unknown> : {};
+    const title = old?.title ?? candidate?.title ?? topic.title;
+    const body = old?.body_md ?? candidate?.bodyMd ?? "";
+    // 실패한 후보가 건강한 기존 원고·근거·이미지를 덮지 않는다. 실패 정보만 별도로 남긴다.
+    if (!choices.evidence) choices.evidence = createEvidenceRecord(collection, title, body, topic, [], intSetting("draft_staleness_days"));
+    choices.recoveryPending = { cause, reasons, collection };
+    const raw = JSON.stringify(choices);
+    let id = old?.id;
+    if (id) conn.prepare(`UPDATE drafts SET generation_choices=?,updated_at=${SQL_NOW} WHERE id=?`).run(raw, id);
+    else id = Number(conn.prepare(`INSERT INTO drafts (topic_id,title,body_md,tags,meta_description,tistory_category,generation_choices,generated_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,${SQL_NOW},${SQL_NOW})`).run(topic.id, title, body, candidate?.tags ?? "", candidate?.meta ?? "", topic.category, raw).lastInsertRowid);
+    conn.prepare("UPDATE topics SET status='review' WHERE id=?").run(topic.id);
+    return id;
+  }).immediate();
+
+  const recoverAndFinish = async (draftId: number, collection: DraftEvidence, cause: RecoveryCause, reasons: string[]) => {
+    const result = await (options.recover ?? recoverDraft)(draftId, { collection, force: { cause, reasons }, budget: recoveryBudget,
+      signal: abortController.signal,
+      onStep: (message) => emitProgress(job, "notice", { message: `자동 복구: ${message}`, recovery: true }),
+    });
+    abortController.signal.throwIfAborted();
+    const held = result.status !== "ready";
+    logOperation({ kind: "draft", status: held ? "warn" : "success", topicId: topic.id, draftId,
+      message: held ? "원인별 자동 복구 후에도 확인이 필요합니다." : "원인별 자동 복구와 이미지 준비를 마쳤습니다.", detail: { recovery: result.summary, reasons: result.reasons } });
+    emitFinal(job, "done", "done", { draft_id: draftId, held, imagesReady: !held && result.imagesReady,
+      recovered: result.recovered, reasons: held ? [...new Set([...reasons, ...result.reasons])] : [] });
+  };
 
   try {
     const studioContext: ContentStudioContext = {
+      brief,
       primaryQuery: blueprint.primaryQuery,
       entity: blueprint.entity,
       intent: blueprint.intent,
@@ -199,98 +270,45 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       narrativeArchetype: narrativePlan.archetype,
       recentSnapshots: loadRecentDraftTitleIntroSnapshots(conn, 30, topic.id),
     };
-    // 근거 수집. **실패해도 초안 생성을 멈추지 않는다** — 근거가 없으면 근거 블록이
-    // "시점 의존 수치를 쓰지 마세요"로 바뀌어 오히려 안전한 글이 나온다. 여기서 던지면
-    // 뉴스 API가 잠깐 죽은 동안 초안이 통째로 실패한다.
-    //
-    // **스튜디오 호출보다 먼저 한다.** 도입 hook은 "날짜·주체·무슨 일"을 요구하는 자리라
-    // 근거 없이 만들면 거기서 숫자를 지어내고, 그 한 줄이 글의 첫 문장으로 발행된다.
-    let evidence: DraftEvidence | null = null;
-    try {
-      evidence = await collectDraftEvidence({
-        title: topic.title,
-        keyword: topic.keyword,
-        today: new Date(),
-      });
-      if (evidence.failures.length > 0) {
-        logOperation({
-          kind: "draft",
-          status: "warn",
-          message: `근거 수집 일부 실패 (기사 ${evidence.articles.length}건 확보)`,
-          topicId: topic.id,
-          detail: { failures: evidence.failures },
-        });
-      }
-      emitProgress(job, "notice", {
-        message:
-          evidence.articles.length > 0
-            ? `근거 기사 ${evidence.articles.length}건 확보 — 이 안의 수치만 씁니다.`
-            : "근거 기사를 찾지 못했습니다 — 시점 의존 수치 없이 작성합니다.",
-      });
-    } catch (error) {
-      if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-      evidence = null;
-      logOperation({
-        kind: "draft",
-        status: "warn",
-        message: "근거 수집 실패 — 수치 금지 모드로 작성",
-        topicId: topic.id,
-        detail: { error: error instanceof Error ? error.message : String(error) },
-      });
+    // 필수 원문을 먼저 찾는다. 뉴스 요약·조회 실패를 일반론으로 바꿔 작성하지 않는다.
+    emitProgress(job, "notice", { message: "독자 질문에 필요한 공식 원문을 확인합니다." });
+    const evidence = await collectDraftEvidence({ title: topic.title, keyword: topic.keyword, category: topic.category,
+      brief, today: new Date(), signal: abortController.signal,
+      sourceUrls: reusableSources.filter((source) => source.excerpts.length > 0).map((source) => source.url),
+      discoveryUrls: reusableSources.filter((source) => source.excerpts.length === 0).map((source) => source.requestedUrl),
+    }, { limits: readEvidenceLimits(intSetting) });
+    collectedEvidence = evidence;
+    abortController.signal.throwIfAborted();
+    if (evidence.status !== "ready") {
+      const reasons = [...evidence.requirements.filter((item) => item.status === "missing").map((item) => `원문 미확보: ${item.text}`), ...evidence.failures.map((item) => item.message)];
+      const draftId = preserveFailure(evidence, "source_gap", reasons);
+      await recoverAndFinish(draftId, evidence, "source_gap", reasons);
+      return;
     }
+    logOperation({ kind: "draft", status: evidence.failures.length ? "warn" : "progress", topicId: topic.id,
+      message: `필수 원문 구절 확보: 자료 ${evidence.sources.filter((source) => source.excerpts.length > 0).length}건`, detail: { failures: evidence.failures } });
     // 두 LLM 호출이 **같은 근거 문자열**을 본다. 따로 만들면 도입과 본문이 서로 다른
     // 수치 집합을 근거로 삼아 글 안에서 숫자가 어긋난다.
     const evidencePrompt = buildEvidencePrompt(evidence);
 
     let studioSelection: ContentStudioSelection | null = null;
-    try {
-      studioSelection = await generateContentStudioSelection({
-        context: studioContext,
-        signal: abortController.signal,
-        evidencePrompt,
-      });
-    } catch (error) {
-      if (abortController.signal.aborted || (error instanceof Error && error.name === "AbortError")) throw error;
-      studioSelection = null;
-    }
-    // **폴백을 화면에 띄운다.** 스튜디오가 폴백하면 제목과 도입 두 문단이 통째로
-    // `buildFallbackStudioCandidates()`의 조립 문장이 된다 — `○○은 조건과 기준이 자료마다
-    // 다르게 정리돼 있다` + `구성 요소는 자료마다 기준이 다르다…`. 정보가 0인 문단이고
-    // 사건도 날짜도 없는데, **형태 검사는 전부 통과한다**(인사말·소제목·경어체·이미지
-    // 지시가 없으므로). 그래서 지금까지 `detail.studioFallback`에만 남고 발행 직전까지
-    // 아무도 몰랐다(draft 8). 초안 생성은 계속하되 검수자가 알고 보게 만든다.
-    if (studioSelection == null || studioSelection.fallback) {
-      const reason = studioSelection?.fallbackReason ?? "스튜디오 호출 자체가 실패";
-      emitProgress(job, "notice", {
-        message: `제목·도입 후보를 고르지 못했습니다 (${reason}). 작가가 쓴 제목과 도입을 그대로 씁니다.`,
-      });
-      logOperation({
-        kind: "draft",
-        status: "warn",
-        message: "제목·도입 스튜디오 폴백",
-        topicId: topic.id,
-        detail: { reason },
-      });
-    }
 
+    const prevention = buildRecoveryPreventionPrompt(readKnownRecoveryCauses());
     const userPrompt = buildDraftUserPrompt(
       topic,
       blueprint,
       narrativePrompt,
       recentArchetypes,
-      studioSelection,
-      evidence
-    );
+      evidence,
+      brief
+    ) + (prevention ? `\n\n[반복 실패 예방]\n${prevention}` : "");
     // Opus 5는 thinking이 기본 on이고 max_tokens는 thinking+본문 합계 상한이다.
     // 본문 JSON만 2만 토큰 가까이 쓰므로 thinking 몫을 더 얹어야 잘리지 않는다
     // (잘리면 아래에서 에러로 폐기 → 초안 1편이 통째로 버려진다).
     const maxTokens = 40000;
 
-    // 깨진 문자가 나오면 같은 프롬프트로 다시 부른다. 시도 상한을 2로 두는 이유는 이게
-    // 프롬프트 문제가 아니라 전송·디코딩 쪽 사고라서, 재시도가 결정적으로 낫거나 나쁘지
-    // 않고 그냥 다시 뽑으면 대개 깨끗하게 온다는 것뿐이다. 3회 이상은 초안 하나에 5분씩
-    // 더 쓰면서 성공률은 안 올린다.
-    const MAX_ATTEMPTS = 2;
+    // 추가 작성은 원인 피드백과 영속 횟수를 갖는 복구 엔진만 맡는다. 같은 입력을 숨겨서 반복하지 않는다.
+    const MAX_ATTEMPTS = 1;
     let parsed: DraftJSON | null = null;
     let message: Awaited<ReturnType<typeof callWriter>>["message"] | null = null;
     let outputChars = 0;
@@ -303,7 +321,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
           system: [{ type: "text", text: DRAFT_SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
           messages: [{ role: "user", content: userPrompt }],
         },
-        { signal: abortController.signal }
+        { signal: abortController.signal, maxRetries: 0 }
       );
 
       let lastEmit = 0;
@@ -334,6 +352,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       return { message: finalMessage, draft: extractDraftJSON(textBlock.text) };
     }
 
+    writing = true;
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       const result = await callWriter(attempt);
       // 제목·본문·메타를 함께 본다. 깨진 문자가 제목에 있으면 발행 목록과 검색 결과에까지
@@ -365,14 +384,53 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     // 그래도 좁혀 두는 이유는 타입이 아니라, 나중에 루프 조건을 손댔을 때 `parsed!`가
     // 조용히 빈 초안을 저장하는 경로가 되지 않게 하려는 것이다.
     if (!parsed || !message) throw new Error("초안 생성이 결과 없이 끝났습니다.");
+    writing = false;
     const normalizedBodyMd = normalizeGeneratedMarkdown(parsed.body_md);
-    // 스튜디오가 후보를 고르지 못했으면(`fallback`) **작가가 쓴 제목·도입을 그대로 쓴다.**
-    // 예전에는 여기서 조립 템플릿이 작가의 도입을 지우고 들어갔다(content-studio.ts의
-    // `ContentStudioSelection.fallback` 주석).
+    // 먼저 작가 원고를 검사한다. 잘못된 본문을 제목 후보로 포장하거나 도입으로 덮지 않는다.
+    const writerTopic = { ...topic, title: parsed.title,
+      recommendation_context: rebindRecommendationTitle(topic.recommendation_context, parsed.title) };
+    const writerEvidence = createEvidenceRecord(evidence, parsed.title, normalizedBodyMd, writerTopic, parsed.source_uses, intSetting("draft_staleness_days"));
+    const writerChoices = JSON.stringify({ evidence: writerEvidence });
+    const writerProhibited = contentProhibitionIssues(parsed.title, normalizedBodyMd);
+    const writerIssues = [...writerProhibited, ...evidenceIssuesForDraft({ title: parsed.title, bodyMd: normalizedBodyMd,
+      topic: writerTopic, generationChoices: writerChoices })];
+    if (writerIssues.length) {
+      const cause: RecoveryCause = writerProhibited.length ? "prohibited_content" : "binding_failed";
+      const draftId = preserveFailure(evidence, cause, writerIssues, { title: parsed.title, bodyMd: normalizedBodyMd,
+        tags: normalizeNaverTags(parsed.tags).join(","), meta: parsed.meta_description, choices: writerChoices });
+      await recoverAndFinish(draftId, evidence, cause, writerIssues);
+      return;
+    }
+    emitProgress(job, "notice", { phase: "title", message: "완성된 본문에 맞는 제목을 확인합니다. 도입과 본문은 그대로 보존합니다." });
+    studioSelection = await generateContentStudioSelection({
+      context: { ...studioContext, draft: { title: parsed.title, bodyMd: normalizedBodyMd } },
+      signal: abortController.signal, evidencePrompt,
+    });
+    abortController.signal.throwIfAborted();
+    if (studioSelection.fallback) {
+      const reason = studioSelection.fallbackReason;
+      emitProgress(job, "notice", { message: `제목 후보를 채택하지 못했습니다 (${reason}). 작가의 제목과 도입을 그대로 씁니다.` });
+      logOperation({ kind: "draft", status: "warn", message: "본문 기반 제목 후보 미채택", topicId: topic.id, detail: { reason } });
+    }
     const finalTitle = studioSelection?.selectedTitle ?? parsed.title;
-    const bodyMd = studioSelection?.selectedIntro
-      ? replaceBodyIntro(normalizedBodyMd, studioSelection.selectedIntro)
-      : normalizedBodyMd;
+    const assembledBody = normalizedBodyMd;
+    const finalContext = rebindRecommendationTitle(topic.recommendation_context, finalTitle);
+    const finalTopic = { ...topic, title: finalTitle, recommendation_context: finalContext };
+    // 자동 출처 목록이 아니라 실제 본문에서 사용한 문장을 먼저 대조한다.
+    const evidenceRecord = createEvidenceRecord(evidence, finalTitle, assembledBody, finalTopic, parsed.source_uses, intSetting("draft_staleness_days"));
+    const bodyMd = appendEvidenceCitations(assembledBody, evidence, parsed.source_uses);
+    evidenceRecord.binding.contentHash = evidenceContentHash(finalTitle, bodyMd);
+    const generationChoices = JSON.stringify({ ...studioSelection, appliedContentHash: evidenceRecord.binding.contentHash, evidence: evidenceRecord });
+    const evidenceIssues = evidenceIssuesForDraft({ title: finalTitle, bodyMd, topic: finalTopic, generationChoices });
+    const prohibited = contentProhibitionIssues(finalTitle, bodyMd);
+    if (evidenceIssues.length || prohibited.length) {
+      const cause: RecoveryCause = prohibited.length ? "prohibited_content" : "binding_failed";
+      const reasons = [...prohibited, ...evidenceIssues];
+      const draftId = preserveFailure(evidence, cause, reasons, { title: finalTitle, bodyMd,
+        tags: normalizeNaverTags(parsed.tags).join(","), meta: parsed.meta_description, choices: generationChoices });
+      await recoverAndFinish(draftId, evidence, cause, reasons);
+      return;
+    }
     // 초안 채점을 하지 않는다(content-quality.ts 위쪽 주석). 제목 후보만 만들어 편집
     // 화면에 대안으로 띄운다 — 이건 판정이 아니라 목록이고, 낮은 점수가 아무것도 막지 않는다.
     const titleCandidates = buildTitleCandidates({
@@ -380,8 +438,11 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       keyword: topic.keyword,
       topicTitle: topic.title,
       bodyMd,
+      alternatives: studioSelection.titles.filter((candidate) => !candidate.rejected)
+        .map((candidate) => ({ title: candidate.text, score: candidate.score, reason: "본문 기반 후보" })),
     });
     const replaceDrafts = conn.transaction(() => {
+      assertCurrentTopic();
       const oldDrafts = conn
         .prepare("SELECT id FROM drafts WHERE topic_id = ?")
         .all(topic.id) as { id: number }[];
@@ -403,24 +464,26 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
           parsed.meta_description,
           topic.category,
           JSON.stringify(titleCandidates),
-          studioSelection ? JSON.stringify(studioSelection) : null
+          generationChoices
         );
       // 주제 제목을 확정 제목으로 맞춘다. **여기가 없으면 대시보드 카드(`topics.title`)와
       // 편집·발행 화면(`drafts.title`)이 서로 다른 제목을 보여준다** — 스튜디오가 고른 제목이
       // 초안에만 들어가고 주제 행은 추천 당시의 가제로 남기 때문이다. 실제로 카드는
       // '8월 금통위 기준금리 동결 관건은 무엇인가', 초안은 '금통위 기준금리, 기대와 실제 차이'로
       // 갈렸다. 발행되는 것은 `drafts.title`이므로 그쪽을 정본으로 삼아 주제를 따라가게 한다.
-      conn.prepare("UPDATE topics SET status = 'thumbnailing', title = ? WHERE id = ?").run(finalTitle, topic.id);
+      conn.prepare("UPDATE topics SET status = ?, title = ?, recommendation_context = ? WHERE id = ?")
+        .run(evidenceIssues.length ? "review" : "thumbnailing", finalTitle, finalContext, topic.id);
       return { draftId: Number(result.lastInsertRowid), oldDraftIds: oldDrafts.map((draft) => draft.id) };
     });
     const { draftId, oldDraftIds } = replaceDrafts.immediate();
     for (const oldDraftId of oldDraftIds) {
-      void fs.rm(dataPath("thumbnails", String(oldDraftId)), { recursive: true, force: true }).catch(() => {});
+      // 완료 알림 뒤까지 삭제가 남지 않게 기다린다. 정리 실패는 이미 저장된 새 원고를 무효화하지 않는다.
+      await fs.rm(dataPath("thumbnails", String(oldDraftId)), { recursive: true, force: true }).catch(() => {});
     }
     logOperation({
       kind: "draft",
-      status: "success",
-      message: `초안 생성 완료: ${finalTitle}`,
+      status: evidenceIssues.length ? "warn" : "success",
+      message: `${evidenceIssues.length ? "초안 저장·근거 연결 확인 필요" : "초안 생성 완료"}: ${finalTitle}`,
       topicId: topic.id,
       draftId,
       detail: {
@@ -440,6 +503,8 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     });
     emitFinal(job, "done", "done", {
       draft_id: draftId,
+      held: evidenceIssues.length > 0,
+      reasons: evidenceIssues,
       elapsed: Date.now() - job.startedAt,
       usage: {
         input: message.usage.input_tokens,
@@ -452,8 +517,16 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     if (job.status !== "running") return;
     const message = error instanceof Error ? error.message : String(error);
     const cancelled = abortController.signal.aborted || (error instanceof Error && error.name === "AbortError");
+    if (writing && !cancelled && !(error instanceof DraftInputChangedError) && collectedEvidence?.status === "ready") {
+      writing = false;
+      const reasons = [`작가 응답을 완성하지 못했습니다: ${message}`];
+      const draftId = preserveFailure(collectedEvidence, "binding_failed", reasons);
+      await recoverAndFinish(draftId, collectedEvidence, "binding_failed", reasons);
+      return;
+    }
     try {
-      conn.prepare("UPDATE topics SET status = ? WHERE id = ?").run(failureStatus, topic.id);
+      const nextStatus = error instanceof DraftInputChangedError && conn.prepare("SELECT 1 FROM drafts WHERE topic_id=? LIMIT 1").get(topic.id) ? "review" : failureStatus;
+      conn.prepare("UPDATE topics SET status = ? WHERE id = ? AND status = 'drafting'").run(nextStatus, topic.id);
       logOperation({
         kind: "draft",
         status: cancelled ? "cancelled" : "failed",
@@ -469,13 +542,22 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
   }
 }
 
+export function loadDraftEditorialBrief(topic: Pick<TopicRow, "title" | "keyword" | "category" | "recommendation_context">): EditorialBrief | null {
+  const context = parseRecommendationContext(topic.recommendation_context);
+  if (!context) return null;
+  if (context.topic.title !== topic.title || context.topic.keyword !== topic.keyword || context.topic.category !== topic.category) {
+    throw new Error("추천 당시 주제와 현재 제목·키워드·카테고리가 다릅니다. 편집 브리프를 다시 확인해주세요.");
+  }
+  return context.brief;
+}
+
 export function buildDraftUserPrompt(
   topic: TopicRow,
   blueprint: TopicBlueprintShadow,
   narrativePrompt: string,
   recentArchetypes: readonly string[],
-  studioSelection?: ContentStudioSelection | null,
-  evidence?: DraftEvidence | null
+  evidence?: DraftEvidence | null,
+  brief: EditorialBrief | null = loadDraftEditorialBrief(topic)
 ): string {
   const guide = categoryGuide(topic.category);
   const situation = Object.entries(blueprint.situation)
@@ -495,55 +577,35 @@ export function buildDraftUserPrompt(
     `**카테고리**: ${topic.category}`,
     `**난이도**: ${topic.difficulty === 1 ? "입문" : topic.difficulty === 2 ? "중급" : "심화"}`,
     "",
-    "[Blueprint 현재 글 계약]",
+    "[소재 참고 정보]",
     `검색 의도/각도: ${blueprint.intent} / ${blueprint.angle}`,
     `상황: ${situation}`,
     `계절·시기: ${season}`,
-    `구조 유형: ${structure.label} (${structure.id})`,
-    // **글자 수 목표를 이 줄에서 지웠다(2026-08-14).** 전에는 `본문 공백 제외 N자
-    // 내외`를 요구했는데, 그 숫자가 남아 있으면 프롬프트 §2("글자 수를 세지 않는다")와
-    // 정면으로 어긋나고 모델은 구체적인 숫자를 따른다. `targetChars`는 이제 이미지
-    // 장수를 정하는 데만 쓴다(`topic-universe.ts` 위쪽 주석).
-    `정확한 구조 계약: 소제목 없음, :::quote는 발표문·법 조항 원문 인용에만 최대 ${structure.quoteBudget}회. 발행 단계에서 이미지 ${blueprint.visualPlan.expectedTotalImages}장이 본문 길이에 맞춰 자동 배치되므로 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다.`,
-    "Blueprint 구조 계약은 아래 일반 카테고리 가이드보다 우선합니다.",
+    "형태: 소제목 없음. 이미지는 본문 길이에 맞춰 자동 배치되므로 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않는다.",
     ...(structure.sectionPlan ? ["", buildSectionStructurePrompt(structure.sectionPlan)] : []),
     "",
     narrativePrompt,
     "",
     "[최근 실제 초안 서술 각도]",
     recentArchetypes.length > 0 ? recentArchetypes.join(", ") : "최근 이력 없음",
+    "이력과 다른 형태를 만들려고 질문에 필요 없는 설명을 추가하지 않습니다.",
   ];
-  // 폴백 선택(`selectedTitle`·`selectedIntro`가 null)은 계약을 만들지 않는다 — 그때는 작가가
-  // 제목과 도입을 직접 쓴다. 예전에는 폴백 템플릿이 여기로 들어와 작가에게 "이 도입으로
-  // 시작하라"고 강제했고, 그 문장이 발행 글 절반의 첫 문단이 됐다.
-  if (studioSelection?.selectedTitle && studioSelection.selectedIntro) {
-    lines.push(
-      "",
-      "[확정 제목·도입 계약]",
-      `선택 제목 archetype: ${studioSelection.selectedTitleArchetype}`,
-      `선택 도입 archetype: ${studioSelection.selectedIntroArchetype}`,
-      `정확한 제목: ${studioSelection.selectedTitle}`,
-      "정확한 조립 도입:",
-      studioSelection.selectedIntro,
-      "<title>에는 위 정확한 제목을 글자 하나도 바꾸지 말고 출력하세요.",
-      // 이전 문구는 "첫 H2부터 이어지는 본문만 작성하세요"였다. 소제목을 쓰지 않는 골격에서는
-      // 모델이 그 지시를 지키려고 없는 H2를 만들어 낸다. 도입 다음 문단부터로 바꿨다.
-      "<body>는 위 정확한 조립 도입으로 시작하고, 도입을 다시 쓰거나 덧붙이지 마세요. 도입 다음 문단부터 이어지는 본문만 작성하세요."
-    );
-  }
   if (guide) lines.push("", guide);
-  // 근거 블록은 **맨 끝**에 둔다. 시스템 프롬프트가 "숫자·기관명·날짜를 문장 안에 넣습니다"를
-  // 요구하므로 수치 금지 규칙이 그것보다 나중에 읽혀야 한다. 앞에 두면 뒤에 오는 요구가
-  // 이겨서 지어낸 숫자가 다시 들어온다.
+  // 선택적인 편집 참고 뒤에 실제 질문과 필수 원문을 둔다. 초기 작성·복구 작가가 같은 우선순위를 쓴다.
+  if (brief) lines.push("", buildEditorialBriefPrompt(brief));
   lines.push("", buildEvidencePrompt(evidence ?? null));
   lines.push(
     "",
-    "시스템 프롬프트의 모든 규칙을 지키되, Blueprint와 서술 각도 필수 계약을 일반 카테고리 가이드보다 우선 적용하고, 근거 자료의 수치 규칙을 시스템 프롬프트의 \"수치를 넣으라\"는 요구보다 우선하며, 지정된 XML 태그(<title>/<meta>/<tags>/<body>) 형식으로만 응답하세요."
+    brief
+      ? "편집 브리프의 독자 질문·답변 범위·제외 범위를 모든 편집 참고보다 우선 적용하세요. 검색형에 최신 사건 도입을 강제하지 마세요."
+      : "별도 독자 질문 계획이 없으면 제목과 검색어가 묻는 범위 안에서만 답하세요. 독자의 사정이나 최신 사건을 추정해 추가하지 마세요.",
+    "답과 적용 조건을 먼저 전달하고 필요한 설명만 이어가세요. 원문 근거와 금융 안전 규칙은 선택 사항이 아닙니다. 지정된 XML 태그(<title>/<meta>/<tags>/<body>/<source_uses>) 형식으로 응답하세요.",
+    "<source_uses>에는 원문 근거의 requirementId·sourceId·excerptId와 실제 본문 문장 claim을 연결한 JSON 배열을 넣으세요. 모든 필수 요구사항에 대응하는 본문 근거가 필요합니다."
   );
   return lines.join("\n");
 }
 
-function extractDraftJSON(text: string): DraftJSON {
+export function extractDraftJSON(text: string): DraftJSON {
   const pick = (tag: string) => text.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1].trim() ?? "";
   const title = pick("title");
   const metaDescription = pick("meta");
@@ -553,10 +615,13 @@ function extractDraftJSON(text: string): DraftJSON {
       `필수 태그 누락. title=${title ? "✓" : "✗"}, body=${bodyMd ? "✓" : "✗"}. raw 응답 앞부분: ${text.slice(0, 200)}`
     );
   }
+  let sourceUses: unknown;
+  try { sourceUses = JSON.parse(pick("source_uses")); } catch { sourceUses = null; }
   return {
     title,
     meta_description: metaDescription,
     tags: pick("tags").split(",").map((tag) => tag.trim()).filter(Boolean),
     body_md: bodyMd,
+    source_uses: sourceUses,
   };
 }

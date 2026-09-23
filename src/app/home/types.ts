@@ -1,3 +1,6 @@
+import type { RecoverySummary } from "@/lib/recovery-model";
+import type { TopicWorkflow } from "@/lib/topic-workflow";
+
 export type TopicStatus =
   | "queued"
   | "drafting"
@@ -27,6 +30,17 @@ export interface TopicRow {
   suggestion_reason: string | null;
   competition_score: number | null;
   competition_summary: string | null;
+  recommendation_context?: string | null;
+  recoverySummary?: RecoverySummary;
+  workflow?: TopicWorkflow;
+}
+
+export interface TopicRecommendationResponse {
+  added: number;
+  ids: number[];
+  skipped?: string;
+  warnings: string[];
+  dedupeRejected: { title: string; against: string; reason: string }[];
 }
 
 export interface TopicClusterSummary {
@@ -44,14 +58,16 @@ export type Status = TopicRow["status"];
 
 // 'candidates'  : queued + drafting + review (작업 진행 중)
 // 'review_done' : 검토 완료 — 다음 '발행' 버튼 클릭 대상
-// 'scheduled'   : 네이버에 예약등록 완료, 아직 발행 시각 안 됨
+// 'scheduled'   : 시각 배정부터 등록 확인까지의 예약 현황
 // 'published'   : 실제 발행 완료
-export type Section = "candidates" | "review_done" | "scheduled" | "published";
+export type Section = "candidates" | "review_done" | "scheduled" | "published" | "archived";
 
 export interface CreatingState {
   topicId: number;
   draftId: number | null;
-  phase: "drafting" | "thumbnailing";
+  phase: "evidence" | "drafting" | "title" | "thumbnailing" | "recovery";
+  canCancel?: boolean;
+  statusText?: string;
   abort: AbortController;
   startedAt: number;
   outputTokens: number;
@@ -61,6 +77,9 @@ export interface CreatingState {
   // 썸네일 단계용 — 슬롯 done 카운트
   thumbsTotal: number;
   thumbsDone: number;
+  thumbsFailed?: number;
+  cancelRequested?: boolean;
+  thumbSlots?: Record<number, "pending" | "generating" | "done" | "failed">;
 }
 
 export interface PublishCardProgress {

@@ -34,28 +34,25 @@ export async function GET() {
   const conn = db();
   const today = kstDateKey();
 
-  // 오늘 발행 완료 / 오늘 예약된 전체.
+  // 오늘 등록 확인 / 오늘 예약된 전체. 확인 대기는 완료에 포함하지 않는다.
   //
   // `substr(scheduled_at, 1, 10)`으로 날짜를 자르는 건 scheduled_at이 `YYYY-MM-DD HH:MM:SS`
   // **KST 문자열**이라 그렇다(`date()`를 씌우면 UTC로 해석해 자정 근처 날짜가 밀린다).
   // 오늘 날짜도 `kstDateKey()`로 만든다 — `toISOString().slice(0,10)`은 KST 00:00~09:00에
   // 어제 날짜를 주므로, 그 시간대에 이 화면이 **어제 예약을 오늘로** 세고 있었다.
   //
-  // ⚠️ 완료 상태는 **`submitted`와 `submitted_unverified` 둘**이다. 처음에 `'done'`으로
-  // 썼는데 이 테이블에 그런 값은 아예 없어서 **오류 없이 항상 0을 반환했다.** 실제 값은
-  // `pending`·`processing`·`submitted`·`submitted_unverified`·`failed`뿐이다
-  // (`naver-worker.ts`·`topics/[id]/route.ts`가 쓰는 자리로 확인). 상태 문자열을 새로
-  // 다룰 땐 쓰기 지점을 먼저 grep할 것 — 없는 값과 비교해도 SQL은 조용히 통과한다.
+  // submitted_unverified는 재등록을 금지할 기록이지 성공 증거가 아니다.
   const publishToday = conn
     .prepare(
       `SELECT
          COUNT(*) AS total,
-         SUM(CASE WHEN status IN ('submitted', 'submitted_unverified') THEN 1 ELSE 0 END) AS done,
+          SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END) AS done,
+          SUM(CASE WHEN status = 'submitted_unverified' THEN 1 ELSE 0 END) AS unverified,
          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
        FROM publish_schedules
        WHERE substr(scheduled_at, 1, 10) = ?`
     )
-    .get(today) as { total: number; done: number | null; failed: number | null };
+    .get(today) as { total: number; done: number | null; unverified: number | null; failed: number | null };
 
   const reviewDone = conn
     .prepare(`SELECT COUNT(*) AS count FROM topics WHERE status = 'review_done'`)
@@ -86,6 +83,7 @@ export async function GET() {
     publishToday: {
       total: publishToday.total,
       done: publishToday.done ?? 0,
+      unverified: publishToday.unverified ?? 0,
       failed: publishToday.failed ?? 0,
     },
     reviewDoneCount: reviewDone.count,

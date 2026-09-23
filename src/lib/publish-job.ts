@@ -39,22 +39,26 @@ import {
   type JobEvent,
 } from "./job-registry";
 import { logOperation } from "./operation-log";
-import { finishRun, startRunNow, updateRunProgress } from "./auto-run-history";
-import { boolSetting } from "./settings";
+import { appendRunLog, finishRun, startRunNow, updateRunProgress } from "./auto-run-history";
+import { boolSetting, intSetting } from "./settings";
 import { planAndPersistSchedules } from "./scheduler";
-import { runScheduledRegistrations } from "./naver-worker";
-import { ensureNaverSession } from "./ensure-naver-session";
+import { runScheduledRegistrations, type WorkerSummary } from "./naver-worker";
+import { prepareDraftForPublicationAsync } from "./content-repair";
+import { recoverDraft, createRecoveryBudget, type RecoveryBudget } from "./draft-recovery";
+import { db } from "./db";
 import {
   currentNaverOperation,
   releaseNaverOperation,
   runWithNaverOperation,
   tryAcquireNaverOperation,
+  touchNaverOperation,
 } from "./naver-operation-lock";
 
 // 발행 job은 계정당 1개뿐이므로 key를 고정 문자열로 둔다.
 const PUBLISH_JOB_KEY = "publish:run";
 
 export interface StartPublishJobOptions {
+  recoveryBudget?: RecoveryBudget;
   /**
    * 자동 운전이 자기 이력 행을 이미 만들어 뒀을 때 그 id. 넘어오면 새 행을 만들지 않고 진행
    * 개수만 그 행에 적는다 — 자동 운전 1회가 현황판에 두 줄로 보이면 "발행이 두 번 돌았나"로 읽힌다.
@@ -80,7 +84,10 @@ export function runningPublishJob(): Job | undefined {
 //   2) 새로 시작하면 planAndPersistSchedules(now)로 분배 → plan emit
 //      → runScheduledRegistrations를 hooks로 연결해 항목별 진행을 emit
 //      → 완료 시 summary emit + emitFinal(done), operation_logs 기록
-export function startPublishJob(options?: StartPublishJobOptions): StartPublishJobResult {
+export function startPublishJob(options?: StartPublishJobOptions, dependencies: {
+  register?: typeof runScheduledRegistrations;
+  recover?: typeof recoverDraft;
+} = {}): StartPublishJobResult {
   // 같은 key가 이미 실행 중 → 재접속.
   const existing = runningPublishJob();
   if (existing) return { job: existing, created: false };
@@ -115,25 +122,29 @@ export function startPublishJob(options?: StartPublishJobOptions): StartPublishJ
   // 자동 운전이 한다. 없으면 사람이 누른 발행이므로 여기서 만들고 여기서 마감한다.
   const historyId = options?.historyId ?? startRunNow({ kind: "publish", trigger: "manual" });
   const ownHistoryId = options?.historyId == null ? historyId : null;
+  job.meta.publishHistoryId = historyId;
+  appendRunLog(historyId, "예약 등록 준비 시작");
 
   const signal = job.abort!.signal;
 
   // 백그라운드 실행 — 클라이언트 fetch와 무관하게 완주한다.
-  runWithNaverOperation(lease, () => runPublish(job, signal, historyId))
+  runWithNaverOperation(lease, () => runPublish(job, signal, historyId,
+    options?.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run")), dependencies))
     .then((summary) => {
+      const message = `예약 등록 ${signal.aborted ? "취소" : "종료"}: ${summary.total}건 중 ${summary.success}건 등록(자동 교정 ${summary.repaired}건), 보류 ${summary.held}건, 실패 ${summary.failed}건, 미처리 ${summary.remaining ?? 0}건, 예약 배정 전 대기 ${summary.preparationRemaining ?? 0}건, 상한 초과 대기 ${summary.deferred}건`;
+      appendRunLog(historyId, message);
       if (ownHistoryId != null) {
         finishRun(ownHistoryId, {
-          status: signal.aborted ? "cancelled" : summary.failed > 0 ? "warn" : "success",
+          status: signal.aborted ? "cancelled" : summary.failed > 0 || summary.held > 0 || (summary.remaining ?? 0) > 0 || (summary.preparationRemaining ?? 0) > 0 ? "warn" : "success",
           counts: { target: summary.total, visited: null, done: summary.success },
-          message:
-            summary.failed > 0 ? `${summary.total}건 중 ${summary.success}건 등록, ${summary.failed}건 실패` : null,
+          message,
         });
       }
       if (job.status !== "running") return;
       const cancelled = signal.aborted;
       logOperation({
         kind: "publish",
-        status: cancelled ? "cancelled" : "success",
+        status: cancelled ? "cancelled" : summary.held > 0 || summary.failed > 0 || (summary.remaining ?? 0) > 0 || (summary.preparationRemaining ?? 0) > 0 ? "warn" : "success",
         message: `발행 ${cancelled ? "취소됨" : "완료"}`,
         detail: { summary },
       });
@@ -144,10 +155,18 @@ export function startPublishJob(options?: StartPublishJobOptions): StartPublishJ
     })
     .catch((err) => {
       const failMessage = err instanceof Error ? err.message : String(err);
+      const s = snapshot(job);
+      const summary: WorkerSummary = { total: s.total, success: s.done, failed: s.failed, held: s.held,
+        repaired: s.repaired, deferred: s.deferred ?? 0, heldItems: s.heldItems ?? [],
+        remaining: Math.max(0, s.total - s.done - s.failed - s.held - (s.preparationRemaining ?? 0)),
+        ...(s.preparationRemaining ? { preparationRemaining: s.preparationRemaining } : {}) };
+      const failureNote = `예약 등록 ${signal.aborted ? "취소" : "중단"}: ${failMessage} (등록 ${s.done}건, 미처리 ${summary.remaining}건, 예약 배정 전 대기 ${summary.preparationRemaining ?? 0}건)`;
+      appendRunLog(historyId, failureNote);
       if (ownHistoryId != null) {
         finishRun(ownHistoryId, {
           status: signal.aborted ? "cancelled" : "failed",
-          message: failMessage,
+          counts: { target: summary.total, visited: null, done: summary.success },
+          message: failureNote,
         });
       }
       if (job.status !== "running") return;
@@ -158,8 +177,9 @@ export function startPublishJob(options?: StartPublishJobOptions): StartPublishJ
         status: cancelled ? "cancelled" : "failed",
         message: `발행 ${cancelled ? "취소됨" : "실패"}: ${message}`,
       });
-      if (cancelled) emitFinal(job, "cancelled", "cancelled", { message: "발행이 취소되었습니다." });
-      else emitFinal(job, "error", "error", { message });
+      emitProgress(job, "summary", summary);
+      if (cancelled) emitFinal(job, "cancelled", "cancelled", { message: "예약 등록이 취소되었습니다.", summary });
+      else emitFinal(job, "error", "error", { message, summary });
     });
 
   return { job, created: true };
@@ -171,11 +191,16 @@ export interface PublishSnapshot {
   total: number;
   done: number;
   failed: number;
+  held: number;
+  repaired: number;
+  deferred?: number;
+  preparationRemaining?: number;
+  heldItems?: WorkerSummary["heldItems"];
   current?: { draft_id: number; title: string; scheduled_at: string };
 }
 
 function snapshot(job: Job): PublishSnapshot {
-  return (job.meta.publishSnapshot as PublishSnapshot | undefined) ?? { total: 0, done: 0, failed: 0 };
+  return (job.meta.publishSnapshot as PublishSnapshot | undefined) ?? { total: 0, done: 0, failed: 0, held: 0, repaired: 0 };
 }
 
 function setSnapshot(job: Job, next: PublishSnapshot) {
@@ -183,48 +208,105 @@ function setSnapshot(job: Job, next: PublishSnapshot) {
 }
 
 // 실제 발행 본체 — 분배 후 항목별 등록을 진행하며 이벤트를 emit한다.
-async function runPublish(job: Job, signal: AbortSignal, historyId: number) {
-  // 0) 세션 확인 — 만료됐고 자격증명 있으면 자동 재로그인. 분배 전에 막아야 슬롯 낭비가 없다
-  //    (만료 세션으로 등록하면 전건 실패하고 scheduled 상태만 남아 다음에 재시도됨).
-  const sess = await ensureNaverSession({ onStep: (m) => emitProgress(job, "step", { message: m }) });
-  if (!sess.ok) throw new Error(sess.message);
+async function runPublish(job: Job, signal: AbortSignal, historyId: number, recoveryBudget: RecoveryBudget,
+  dependencies: { register?: typeof runScheduledRegistrations; recover?: typeof recoverDraft }) {
+  const note = (message: string) => {
+    appendRunLog(historyId, message);
+    emitProgress(job, "notice", { message });
+  };
+  // 기존 미처리 예약은 워커가 자기 상한 안에서 검사한다. 신규 원고만 먼저 준비해 슬롯을 배정한다.
+  const drafts = db().prepare(`SELECT d.id, d.title FROM drafts d JOIN topics t ON t.id=d.topic_id
+    WHERE t.status='review_done' AND d.id=(SELECT MAX(latest.id) FROM drafts latest WHERE latest.topic_id=t.id)
+      AND NOT EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts other ON other.id=ps.draft_id
+        WHERE other.topic_id=t.id AND ps.status IN ('pending','processing','submitted','submitted_unverified'))
+    ORDER BY d.id`).all() as { id: number; title: string }[];
+  const readyIds: number[] = [];
+  const heldItems: WorkerSummary["heldItems"] = [];
+  // 준비를 마친 글도 실제 슬롯을 받기 전까지는 배정 전 대기다. 중간 취소·예외에도 남긴다.
+  setSnapshot(job, { total: drafts.length, done: 0, failed: 0, held: 0, repaired: 0,
+    preparationRemaining: drafts.length, heldItems });
+  updateRunProgress(historyId, { target: drafts.length, done: 0 });
+  for (const draft of drafts) {
+    if (signal.aborted) break;
+    try {
+      const recovery = await (dependencies.recover ?? recoverDraft)(draft.id, { signal, budget: recoveryBudget,
+        onStep: (message) => { touchNaverOperation(); note(`초안 #${draft.id} 자동 복구: ${message}`); } });
+      if (signal.aborted) break;
+      if (recovery.status !== "ready") {
+        if (recovery.status === "held") await prepareDraftForPublicationAsync(draft.id);
+        heldItems.push({ draftId: draft.id, title: draft.title, reasons: recovery.reasons });
+        continue;
+      }
+      const result = await prepareDraftForPublicationAsync(draft.id);
+      if (result.status === "ready" || result.status === "repaired") readyIds.push(draft.id);
+      else heldItems.push({ draftId: draft.id, title: draft.title, reasons: result.reasons });
+    } catch (error) {
+      if (signal.aborted) break;
+      heldItems.push({ draftId: draft.id, title: draft.title, reasons: [error instanceof Error ? error.message : String(error)] });
+    } finally {
+      setSnapshot(job, { ...snapshot(job), held: heldItems.length, preparationRemaining: drafts.length - heldItems.length });
+    }
+  }
 
   // 1) 분배 — review_done 초안을 가용 슬롯에 INSERT.
-  const plan = planAndPersistSchedules(new Date());
-  setSnapshot(job, { total: plan.scheduled, done: 0, failed: 0 });
-  updateRunProgress(historyId, { target: plan.scheduled, done: 0 });
+  const plan = planAndPersistSchedules(new Date(), signal.aborted ? [] : readyIds);
+  // 배정된 글은 워커의 선택분/상한 초과분으로 넘어갔으므로 준비 대기에 다시 더하지 않는다.
+  const preparationRemaining = Math.max(0, drafts.length - heldItems.length - plan.scheduled);
+  setSnapshot(job, { total: plan.scheduled + heldItems.length + preparationRemaining, done: 0, failed: 0,
+    held: heldItems.length, repaired: 0, heldItems, preparationRemaining });
+  updateRunProgress(historyId, { target: snapshot(job).total, done: 0 });
   emitProgress(job, "plan", plan);
+  note(`예약 배정 ${plan.scheduled}건, 준비 보류 ${heldItems.length}건, 예약 배정 전 대기 ${preparationRemaining}건`);
+  for (const item of heldItems) note(`초안 #${item.draftId} 보류: ${item.reasons.join(" / ")}`);
 
   const headed = boolSetting("publish_headed");
 
   // 2) 등록 — 한 항목씩 직렬. 각 단계/결과를 SSE로 통지. snapshot도 함께 갱신.
   //    signal을 worker에 전달 — 취소 시 다음 항목을 시작하지 않는다(진행 중 1건은 완주).
-  const summary = await runScheduledRegistrations(
+  const summary = await (dependencies.register ?? runScheduledRegistrations)(
     {
+      onBatchStart: ({ total, deferred }) => {
+        const next = { ...snapshot(job), total: total + heldItems.length + preparationRemaining, deferred };
+        setSnapshot(job, next);
+        updateRunProgress(historyId, { target: next.total, done: 0 });
+        emitProgress(job, "batch", next);
+        note(`이번 예약 등록 대상 ${total}건, 상한 초과 대기 ${deferred}건`);
+      },
       onItemStart: (it) => {
         setSnapshot(job, { ...snapshot(job), current: { draft_id: it.draft_id, title: it.title, scheduled_at: it.scheduled_at } });
         emitProgress(job, "item-start", it);
+        note(`초안 #${it.draft_id} 예약 등록 시작`);
       },
-      onItemStep: (it) => emitProgress(job, "item-step", it),
+      onItemStep: (it) => {
+        emitProgress(job, "item-step", it);
+        if (/^(자동 복구:|다음 등록까지 )/.test(it.step)) note(`초안 #${it.draft_id} ${it.step}`);
+      },
+      onNotice: note,
       onItemDone: (it) => {
         const s = snapshot(job);
         const next = {
           ...s,
           done: s.done + (it.ok ? 1 : 0),
-          failed: s.failed + (it.ok ? 0 : 1),
+          failed: s.failed + (!it.ok && !it.held ? 1 : 0),
+          held: s.held + (it.held ? 1 : 0),
+          repaired: s.repaired + (it.ok && it.repaired ? 1 : 0),
+          heldItems: it.held ? [...(s.heldItems ?? []), { draftId: it.draft_id, title: s.current?.title ?? `초안 #${it.draft_id}`, reasons: [it.error ?? "보류"] }] : s.heldItems,
           current: undefined,
         };
         setSnapshot(job, next);
         updateRunProgress(historyId, { target: next.total, done: next.done });
         // 누적 카운터(_total/_done/_failed)를 함께 실어 보낸다 → 클라이언트가 누적이 아니라
         // "설정"으로 처리해 history 절단·이중 구독에도 카운터가 어긋나지 않는다.
-        emitProgress(job, "item-done", { ...it, _total: next.total, _done: next.done, _failed: next.failed });
+        emitProgress(job, "item-done", { ...it, _total: next.total, _done: next.done, _failed: next.failed, _held: next.held, _repaired: next.repaired });
+        note(`초안 #${it.draft_id} ${it.held ? "보류" : it.ok ? "예약 등록 완료" : "등록 실패"}${it.error ? `: ${it.error}` : ""}`);
       },
     },
-    { headed, signal }
+    { headed, signal, recoveryBudget }
   );
 
-  return summary;
+  return { ...summary, total: summary.total + heldItems.length + preparationRemaining,
+    held: summary.held + heldItems.length, heldItems: [...heldItems, ...summary.heldItems],
+    ...(preparationRemaining ? { preparationRemaining } : {}) };
 }
 
 // 진행 중 발행 job 취소 (best-effort). 다음 항목부터 멈춘다 — 현재 처리 중 1건은 완주.
@@ -232,6 +314,7 @@ export function cancelPublishJob(): boolean {
   const job = runningPublishJob();
   if (!job) return false;
   job.abort?.abort();
+  if (typeof job.meta.publishHistoryId === "number") appendRunLog(job.meta.publishHistoryId, "취소 요청: 현재 항목 처리 후 남은 예약 등록을 멈춥니다.");
   // draft_id:0으로 item-step을 쏘면 publishProgressMap이 오염되므로 별도 notice 이벤트로.
   emitProgress(job, "notice", {
     message: "취소 요청을 받았습니다. 현재 항목까지 처리 후 멈춥니다.",

@@ -9,14 +9,15 @@ export function BatchDraftButton({
   onClear,
 }: {
   selectedCount: number;
-  progress: { running: boolean; total: number; done: number; failed?: number; currentTitle?: string } | null;
+  progress: { running: boolean; total: number; done: number; failed?: number; held?: number; currentTitle?: string } | null;
   onRun: () => void;
   onClear: () => void;
 }) {
   const running = progress?.running ?? false;
   const label = running
     ? `생성 중 ${progress?.done ?? 0}/${progress?.total ?? 0}` +
-      ((progress?.failed ?? 0) > 0 ? ` (실패 ${progress?.failed})` : "")
+      ((progress?.failed ?? 0) > 0 ? ` (실패 ${progress?.failed})` : "") +
+      ((progress?.held ?? 0) > 0 ? ` (확인 보류 ${progress?.held})` : "")
     : `선택 생성 (${selectedCount})`;
 
   return (
@@ -49,7 +50,7 @@ export function BatchDraftButton({
           aria-live="polite"
         >
           <div className="truncate font-semibold text-ink">생성 중: {progress.currentTitle}</div>
-          <div className="mt-0.5 text-ink-mid">초안 생성 후 이미지 생성까지 진행합니다.</div>
+          <div className="mt-0.5 text-ink-mid">원문 확인 후 작성·제목 선정·이미지 준비로 진행합니다. 해결되지 않은 문제는 해당 글만 이유와 함께 보류합니다.</div>
         </div>
       )}
     </div>

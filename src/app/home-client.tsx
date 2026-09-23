@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { cn } from "@/lib/utils";
 import { AutopilotControl } from "./autopilot-control";
 import { NaverSessionControl } from "./naver-session-control";
@@ -20,6 +20,7 @@ import {
   collectGroupKeys,
   filterTopics,
   groupBySection,
+  workflowOf,
   SUGGEST_CATEGORIES,
 } from "./home/topic-utils";
 import { TopicSections } from "./home/topic-sections";
@@ -29,6 +30,7 @@ import type {
   Status,
   TopicClusterSummary,
   TopicRow,
+  TopicRecommendationResponse,
   TopicStatus,
 } from "./home/types";
 import { consumeSseResponse } from "@/lib/sse-client";
@@ -63,15 +65,17 @@ interface Notice {
   tone: "ok" | "warn" | "fail";
   title: string;
   lines?: string[];
+  polite?: boolean;
 }
 
-// 주제 카드 삭제 확인 문구. 상태에 따라 결과가 다르다 — 특히 `scheduled`는 네이버에 이미
-// 예약된 글이 남으므로 **대시보드에서만 지워진다**는 걸 반드시 말해야 한다.
+// 등록되었거나 결과 확인 중인 글은 서버가 삭제를 거절한다. 로컬 삭제 성공을 먼저 표시하지 않는다.
 const DELETE_MESSAGES: Partial<Record<TopicStatus, string>> = {
   review_done: "검토를 마친 초안입니다. 아직 네이버에 등록되지 않았으므로 지금 삭제하면 초안만 사라집니다.",
   scheduled:
-    "대시보드에서만 삭제되며, 네이버에 이미 예약된 글은 자동으로 지워지지 않습니다. 필요하면 네이버 블로그 관리에서 예약발행 목록을 직접 정리해주세요.",
+    "아직 등록되지 않은 예약과 초안만 삭제할 수 있습니다. 등록 중이거나 등록 여부를 확인해야 하는 글은 삭제하지 않습니다.",
 };
+
+class ObservationError extends Error {}
 
 function saveCollapsed(set: Set<string>) {
   try {
@@ -112,12 +116,29 @@ export default function HomeClient({
     total: number;
     done: number;
     failed?: number;
+    held?: number;
     currentTitle?: string;
   } | null>(null);
   const [topicQuery, setTopicQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<Status | "all">("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [clusters, setClusters] = useState<TopicClusterSummary[]>([]);
+  const [topicsError, setTopicsError] = useState<string | null>(null);
+  const [clustersError, setClustersError] = useState<string | null>(null);
+  const [clustersLoaded, setClustersLoaded] = useState(false);
+  const [lastReadAt, setLastReadAt] = useState<number | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const topicRead = useRef(0);
+  const clusterRead = useRef(0);
+  const refreshingRef = useRef(false);
+  const deletingRef = useRef(new Set<number>());
+  const completingRef = useRef(false);
+  const batchRef = useRef(false);
+  const observedRef = useRef(new Set<number>());
+  const disposedRef = useRef(false);
+  const uncertainRef = useRef(new Set<number>());
+  const revertingRef = useRef(false);
+  const [completingReviews, setCompletingReviews] = useState(false);
   const [publishProgressMap, setPublishProgressMap] = useState<Map<number, PublishCardProgress>>(
     () => new Map()
   );
@@ -128,7 +149,7 @@ export default function HomeClient({
   const [confirmDelete, setConfirmDelete] = useState<{ topicId: number; status: TopicStatus } | null>(
     null
   );
-  const [confirmBatch, setConfirmBatch] = useState<{ total: number; concurrency: number } | null>(
+  const [confirmBatch, setConfirmBatch] = useState<{ total: number; concurrency: number; topicIds: number[] } | null>(
     null
   );
   // 예약 등록됨 → 예약 대기 되돌리기. 확인 대화상자에 개수만 담는다 — 실행 시점에 대상을
@@ -137,26 +158,62 @@ export default function HomeClient({
   const [reverting, setReverting] = useState(false);
 
   async function fetchTopics() {
+    if (disposedRef.current) return;
+    const request = ++topicRead.current;
     try {
       const res = await fetch("/api/topics", { cache: "no-store" });
-      if (!res.ok) return; // API 오류 시 기존 목록 유지 (화면 깨짐 방지)
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as TopicRow[];
-      if (Array.isArray(data)) setTopics(data);
-    } catch {
-      // 네트워크 오류 — 기존 목록 유지
+      if (!Array.isArray(data)) throw new Error("목록 응답 형식 오류");
+      if (request !== topicRead.current || disposedRef.current) return;
+      setTopics(data);
+      setTopicsError(null);
+      setLastReadAt(nowMs());
+    } catch (error) {
+      if (!disposedRef.current && request === topicRead.current) setTopicsError(`목록을 다시 읽지 못해 이전 정보를 표시합니다. ${error instanceof Error ? error.message : "연결 오류"}`);
     }
   }
 
   async function fetchClusters() {
+    if (disposedRef.current) return;
+    const request = ++clusterRead.current;
     try {
       const res = await fetch("/api/topics/clusters", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = (await res.json()) as { clusters?: TopicClusterSummary[] };
-      setClusters(Array.isArray(data.clusters) ? data.clusters : []);
-    } catch {
-      // ignore
+      if (!Array.isArray(data.clusters)) throw new Error("분포 응답 형식 오류");
+      if (request !== clusterRead.current || disposedRef.current) return;
+      setClusters(data.clusters);
+      setClustersLoaded(true);
+      setClustersError(null);
+    } catch (error) {
+      if (!disposedRef.current && request === clusterRead.current) setClustersError(`주제 분포를 다시 읽지 못했습니다. ${error instanceof Error ? error.message : "연결 오류"}`);
     }
   }
+
+  async function refreshHome() {
+    if (refreshingRef.current) return;
+    refreshingRef.current = true;
+    observedRef.current.clear();
+    setRefreshing(true);
+    try { await Promise.all([fetchTopics(), fetchClusters()]); }
+    finally { refreshingRef.current = false; setRefreshing(false); }
+  }
+  const refreshFromEvent = useEffectEvent(() => { void refreshHome(); });
+  useEffect(() => {
+    disposedRef.current = false;
+    const refresh = () => refreshFromEvent();
+    const timer = window.setTimeout(refresh, 0);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("studio:auto-run-status", refresh);
+    return () => {
+      disposedRef.current = true;
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("studio:auto-run-status", refresh);
+      for (const state of creatingRef.current.values()) state.abort.abort();
+    };
+  }, []);
 
   useEffect(() => {
     // 접기 상태 복원
@@ -180,10 +237,7 @@ export default function HomeClient({
     }
   }, []);
 
-  // 새로고침 후 자동 재접속:
-  // status가 drafting / thumbnailing인 토픽이 있으면 진행 중인 job에 SSE 다시 attach.
-  // - drafting: generateDraft를 다시 호출 (이미 진행 중인 job에 서버가 attach시킴)
-  // - thumbnailing: runThumbnailPhase를 직접 호출 (draft_id는 initialTopics에서 가져옴)
+  // 새로고침·외부 자동실행은 GET으로만 관찰한다. 작업이 없다고 새 생성이나 복구를 시작하지 않는다.
   useEffect(() => {
     let cancelled = false;
     const ranIds = new Set<number>();
@@ -191,12 +245,14 @@ export default function HomeClient({
     queueMicrotask(() => {
       if (cancelled) return;
       for (const t of topics) {
-        if (creatingRef.current.has(t.id)) continue;
+        if (creatingRef.current.has(t.id) || observedRef.current.has(t.id) || t.workflow?.active === false) continue;
         if (ranIds.has(t.id)) continue;
         if (t.status === "drafting") {
+          observedRef.current.add(t.id);
           ranIds.add(t.id);
-          generateDraft(t.id);
+          void generateDraft(t.id, { observeOnly: true, silent: true });
         } else if (t.status === "thumbnailing" && t.draft_id != null) {
+          observedRef.current.add(t.id);
           ranIds.add(t.id);
           const abort = new AbortController();
           const draftId = t.draft_id;
@@ -214,13 +270,13 @@ export default function HomeClient({
             thumbsTotal: 0,
             thumbsDone: 0,
           });
-          runThumbnailPhase(t.id, draftId, abort)
-            .catch(() => {
-              // 실패해도 fetchTopics로 동기화
+          runThumbnailPhase(t.id, draftId, abort, true)
+            .catch((error) => {
+              if (!abort.signal.aborted) setNotice({ tone: "warn", title: "이미지 진행 확인 필요", lines: [String(error)] });
             })
             .finally(() => {
-              setCreatingFor(t.id, null);
-              fetchTopics();
+              if (creatingRef.current.get(t.id)?.abort === abort) setCreatingFor(t.id, null);
+              if (!abort.signal.aborted) void fetchTopics();
             });
         }
       }
@@ -228,9 +284,9 @@ export default function HomeClient({
     return () => {
       cancelled = true;
     };
-    // 의도적으로 deps 비움 — 마운트 시 1회만. 새로고침 케이스 대응 목적.
+    // 관찰 함수의 렌더 참조가 아니라 서버 목록 변경이 재연결 기준이다.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [topics]);
 
   function saveNewIds(set: Set<number>) {
     newIdsRef.current = set;
@@ -275,17 +331,22 @@ export default function HomeClient({
     setSelectedQueuedIds((prev) => {
       const next = new Set(prev);
       for (const t of filteredTopics) {
-        if (t.status === "queued") next.add(t.id);
+        if (workflowOf(t).state === "queued") next.add(t.id);
       }
       return next;
     });
   }
 
   async function completeVisibleReviews() {
-    const targets = filteredTopics.filter((t) => t.status === "review");
+    if (completingRef.current) return;
+    const targets = visibleReviewTargets;
     if (targets.length === 0) return;
+    completingRef.current = true;
+    setCompletingReviews(true);
+    try {
     const results = await Promise.all(
       targets.map(async (t) => {
+        try {
         const res = await fetch(`/api/topics/${t.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -293,64 +354,69 @@ export default function HomeClient({
         });
         const data = (await res.json().catch(() => ({}))) as { error?: string; reasons?: string[] };
         return { title: t.title, ok: res.ok, reason: data.reasons?.join(" ") ?? data.error };
+        } catch (error) {
+          return { title: t.title, ok: false, reason: error instanceof Error ? error.message : "응답을 확인하지 못했습니다." };
+        }
       })
     );
     await fetchTopics();
     const failed = results.filter((result) => !result.ok);
     if (failed.length > 0) {
-      // 보류 사유는 5건까지만 적는다 — 그 이상은 통지 패널이 화면을 덮고, 어차피 카드마다
-      // 같은 사유가 품질 패널에 남아 있다. 잘린 건수는 숨기지 않고 마지막 줄에 적는다.
-      const details = failed.slice(0, 5).map((result) => `${result.title}: ${result.reason ?? "조건 미충족"}`);
+      const details = failed.map((result) => `${result.title}: ${result.reason ?? "조건 미충족"}`);
       setNotice({
         // 전체 실패가 아니라 일부 보류다 — 성공한 건이 섞여 있으므로 `fail`이 아니라 `warn`.
         tone: "warn",
         title: `검토 완료 ${results.length - failed.length}건, 보류 ${failed.length}건`,
-        lines: [
-          ...details,
-          ...(failed.length > details.length ? [`그 외 ${failed.length - details.length}건`] : []),
-        ],
+        lines: details,
       });
-    }
+    } else setNotice({ tone: "ok", title: `${results.length}건의 검토를 완료했습니다.` });
+    } finally { completingRef.current = false; setCompletingReviews(false); }
   }
 
   // 확인 단계와 실행 단계를 나눈다 — `confirm()`이 동기로 값을 돌려주던 자리를 상태로
   // 바꾸면 "묻기"와 "하기"가 서로 다른 렌더에서 일어나므로 함수도 나뉘어야 한다.
   function requestGenerateSelectedDrafts() {
-    if (batchProgress?.running) return;
-    const total = topics.filter((t) => t.status === "queued" && selectedQueuedIds.has(t.id)).length;
+    if (batchRef.current) return;
+    const total = selectedQueuedTargets.length;
     if (total === 0) return;
-    setConfirmBatch({ total, concurrency: Math.min(batchDraftConcurrency, total) });
+    setConfirmBatch({ total, concurrency: Math.min(batchDraftConcurrency, total), topicIds: selectedQueuedTargets.map((topic) => topic.id) });
   }
 
   async function generateSelectedDrafts() {
+    const confirmedTopicIds = [...(confirmBatch?.topicIds ?? [])].sort((a, b) => a - b);
+    const confirmedIds = new Set(confirmedTopicIds);
     setConfirmBatch(null);
-    if (batchProgress?.running) return;
-    // 대상을 여기서 다시 뽑는다 — 확인을 누르기까지 사이에 선택이 바뀔 수 있고,
-    // 확인 대화상자에 담아 둔 목록으로 실행하면 이미 없는 주제를 생성하려 한다.
-    const targets = topics.filter((t) => t.status === "queued" && selectedQueuedIds.has(t.id));
+    if (batchRef.current) return;
+    const targets = selectedQueuedTargets.filter((topic) => confirmedIds.has(topic.id));
     if (targets.length === 0) return;
+    const manualBatch = { batchId: crypto.randomUUID(), topicIds: confirmedTopicIds };
     const concurrency = Math.min(batchDraftConcurrency, targets.length);
-
-    setBatchProgress({ running: true, total: targets.length, done: 0, failed: 0 });
+    for (const target of targets) uncertainRef.current.delete(target.id);
+    batchRef.current = true;
+    setBatchProgress({ running: true, total: targets.length, done: 0, failed: 0, held: 0 });
     try {
       let nextIndex = 0;
       let done = 0;
       let failed = 0;
+      let held = 0;
       let skipped = 0;
       const workers = Array.from({ length: concurrency }, async () => {
-        while (nextIndex < targets.length) {
+        // 연결을 잃은 서버 작업은 계속 실행될 수 있다. 그 자리에 다음 유료 작업을 넣지 않는다.
+        while (!disposedRef.current && !targets.some((topic) => uncertainRef.current.has(topic.id)) && nextIndex < targets.length) {
           const target = targets[nextIndex++];
           setBatchProgress({
             running: true,
             total: targets.length,
             done,
             failed,
+            held,
             currentTitle: target.title,
           });
           // 배치 중에는 실패해도 alert로 멈추지 않는다(자리 비운 사이 정지 방지).
           // silent=true가 alert를 끈다. 취소(skipped)는 실패로 세지 않는다.
-          const result = await generateDraft(target.id, { silent: true });
+          const result = await generateDraft(target.id, { silent: true, manualBatch });
           if (result === "done") done++;
+          else if (result === "held") held++;
           else if (result === "skipped") skipped++;
           else failed++;
           setSelectedQueuedIds((prev) => {
@@ -363,26 +429,34 @@ export default function HomeClient({
             total: targets.length,
             done,
             failed,
+            held,
             currentTitle: target.title,
           });
         }
       });
       await Promise.all(workers);
-      if (failed > 0 || skipped > 0) {
+      const unstarted = targets.length - nextIndex;
+      if (!disposedRef.current && (failed > 0 || skipped > 0 || held > 0 || unstarted > 0)) {
         // 배치 전체가 끝난 뒤 한 번만 요약 통지 (중간 블로킹 없음).
         const parts = [`성공 ${done}`];
         if (failed > 0) parts.push(`실패 ${failed}`);
-        if (skipped > 0) parts.push(`취소 ${skipped}`);
+        if (held > 0) parts.push(`확인 보류 ${held}`);
+        if (skipped > 0) parts.push(`취소·건너뜀 ${skipped}`);
+        if (unstarted > 0) parts.push(`아직 시작하지 않음 ${unstarted}`);
         setNotice({
           // 취소만 있으면 사용자가 스스로 멈춘 것이라 경고할 일이 아니다.
-          tone: failed > 0 ? "warn" : "ok",
-          title: `일괄 생성 완료 — ${parts.join(" / ")}`,
-          lines: failed > 0 ? ["실패한 카드는 카드의 생성 버튼으로 다시 시도할 수 있습니다."] : undefined,
+          tone: failed > 0 || held > 0 ? "warn" : "ok",
+          title: `일괄 처리 종료 · ${parts.join(" / ")}`,
+          lines: [
+            ...(failed > 0 ? ["실패한 카드는 카드의 생성 버튼으로 다시 시도할 수 있습니다."] : []),
+             ...(held > 0 ? ["보류된 원고는 카드와 편집 화면에서 현재 원인·이미지·복구 이력을 확인해주세요."] : []),
+          ],
         });
       }
     } finally {
+      batchRef.current = false;
       setBatchProgress(null);
-      await fetchTopics();
+      if (!disposedRef.current) await fetchTopics();
     }
   }
 
@@ -428,8 +502,20 @@ export default function HomeClient({
         const j = await res.json().catch(() => ({}));
         throw new Error(j.error ?? "추천 실패");
       }
-      const { ids } = (await res.json()) as { ids?: number[] };
+      const { ids, added, skipped, warnings = [], dedupeRejected = [] } = (await res.json()) as TopicRecommendationResponse;
       if (ids?.length) markIdsAsNew(ids);
+      setNotice({
+        tone: warnings.length > 0 || added === 0 ? "warn" : "ok",
+        polite: true,
+        title: `추천 주제 ${added}건 추가`,
+        lines: [
+          ...(skipped ? [skipped] : []),
+          ...warnings.map((warning) => `추천 참고: ${warning}`),
+          ...(added === 0 && !skipped
+            ? ["이번 탐색에서 채택할 후보가 없었습니다."] : []),
+          ...dedupeRejected.map((item) => `후보 제외: ${item.title} / 비교 대상: ${item.against} / ${item.reason}`),
+        ],
+      });
       await fetchTopics();
       await fetchClusters();
     } catch (err) {
@@ -440,11 +526,22 @@ export default function HomeClient({
   }
 
   async function deleteTopic(topicId: number) {
+    if (deletingRef.current.has(topicId)) return;
+    deletingRef.current.add(topicId);
     setConfirmDelete(null);
-    setTopics((prev) => prev.filter((t) => t.id !== topicId));
-    clearNewMark(topicId);
-    await fetch(`/api/topics/${topicId}`, { method: "DELETE" });
-    await fetchClusters();
+    try {
+      const response = await fetch(`/api/topics/${topicId}`, { method: "DELETE" });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(result.error ?? `HTTP ${response.status}`);
+      }
+      setTopics((prev) => prev.filter((t) => t.id !== topicId));
+      clearNewMark(topicId);
+      await Promise.all([fetchTopics(), fetchClusters()]);
+    } catch (error) {
+      setNotice({ tone: "fail", title: "삭제 결과 확인 필요", lines: [error instanceof Error ? error.message : "삭제 응답을 받지 못해 카드를 유지했습니다."] });
+      await fetchTopics();
+    } finally { deletingRef.current.delete(topicId); }
   }
 
   /**
@@ -455,7 +552,8 @@ export default function HomeClient({
    * 사유를 자체 판단하지 않는 이유는 규칙이 두 벌이 되면 한쪽만 낡기 때문이다.
    */
   async function revertScheduled(topicIds: number[]) {
-    if (topicIds.length === 0) return;
+    if (topicIds.length === 0 || revertingRef.current) return;
+    revertingRef.current = true;
     setReverting(true);
     try {
       const res = await fetch("/api/publish/schedules/revert", {
@@ -467,33 +565,30 @@ export default function HomeClient({
         error?: string;
         reverted?: number;
         skipped?: { title: string; message: string }[];
+        restored?: { id: number; title: string; status: "review" | "review_done"; reasons: string[] }[];
       };
       if (!res.ok) {
         setNotice({ tone: "fail", title: `되돌리기 실패: ${data.error ?? `HTTP ${res.status}`}` });
         return;
       }
+      if (!Array.isArray(data.restored) || !Array.isArray(data.skipped) || data.restored.length !== data.reverted) {
+        throw new ObservationError("되돌리기 응답을 확인하지 못했습니다. 현재 서버 상태를 다시 조회합니다.");
+      }
       setSelectedScheduledIds(new Set());
       await fetchTopics();
       await fetchClusters();
       const skipped = data.skipped ?? [];
-      if (skipped.length > 0) {
-        // 건너뛴 사유는 5건까지만 적는다(검토 완료 통지와 같은 이유 — 그 이상은 패널이
-        // 화면을 덮는다). 잘린 건수는 마지막 줄에 남긴다.
-        const lines = skipped.slice(0, 5).map((item) => `${item.title}: ${item.message}`);
-        setNotice({
-          tone: "warn",
-          title: `예약 대기로 ${data.reverted ?? 0}건 되돌림, 건너뜀 ${skipped.length}건`,
-          lines: [
-            ...lines,
-            ...(skipped.length > lines.length ? [`그 외 ${skipped.length - lines.length}건`] : []),
-          ],
-        });
-      } else if ((data.reverted ?? 0) > 1) {
-        // 한 건은 카드가 그 자리에서 다른 섹션으로 옮겨가므로 통지가 없어도 보인다.
-        // 여러 건은 화면 여러 곳이 한꺼번에 바뀌어서 무슨 일이 일어났는지 한 줄이 필요하다.
-        setNotice({ tone: "ok", title: `${data.reverted}건을 예약 대기로 되돌렸습니다.` });
-      }
+      const restored = data.restored ?? [];
+      const held = restored.filter((item) => item.status === "review");
+      const ready = restored.filter((item) => item.status === "review_done");
+      setNotice({ tone: skipped.length || held.length ? "warn" : "ok",
+        title: `예약 대기 ${ready.length}건 · 검토로 이동 ${held.length}건 · 건너뜀 ${skipped.length}건`,
+        lines: [...held.map((item) => `${item.title}: ${item.reasons.join(" / ")}`), ...skipped.map((item) => `${item.title}: ${item.message}`)] });
+    } catch (error) {
+      setNotice({ tone: "fail", title: "예약 되돌리기 결과 확인 필요", lines: [String(error)] });
+      await fetchTopics();
     } finally {
+      revertingRef.current = false;
       setReverting(false);
     }
   }
@@ -511,7 +606,7 @@ export default function HomeClient({
     setSelectedScheduledIds((prev) => {
       const next = new Set(prev);
       for (const t of filteredTopics) {
-        if (t.status === "scheduled") next.add(t.id);
+        if (workflowOf(t).canRevert) next.add(t.id);
       }
       return next;
     });
@@ -533,16 +628,9 @@ export default function HomeClient({
   // 화면에서 확인하지 않은 글이 움직인다(섹션 머리글의 개수도 같은 집합을 센다).
   function selectedScheduledTopicIds(): number[] {
     return filteredTopics
-      .filter((t) => t.status === "scheduled" && selectedScheduledIds.has(t.id))
+      .filter((t) => workflowOf(t).canRevert && selectedScheduledIds.has(t.id))
       .map((t) => t.id);
   }
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void fetchClusters();
-    }, 0);
-    return () => window.clearTimeout(timer);
-  }, []);
 
   // 진행 중인 토픽이 1개 이상 있으면 1초 ticker를 돌려 elapsed UI 갱신.
   useEffect(() => {
@@ -552,53 +640,55 @@ export default function HomeClient({
   }, [creatingMap.size]);
 
   function setCreatingFor(topicId: number, next: CreatingState | null) {
-    setCreatingMap((prev) => {
-      const m = new Map(prev);
-      if (next) m.set(topicId, next);
-      else m.delete(topicId);
-      creatingRef.current = m;
-      return m;
-    });
+    const m = new Map(creatingRef.current);
+    if (next) m.set(topicId, next);
+    else m.delete(topicId);
+    creatingRef.current = m;
+    setCreatingMap(m);
   }
 
   async function cancelGeneration(topicId: number) {
     const current = creatingRef.current.get(topicId);
     if (!current) return;
-    // 클라이언트 fetch abort (= SSE 구독만 끊김. job은 영향 ❌)
-    current.abort.abort();
-    // 서버 job을 명시적으로 취소.
-    // drafting 단계: DELETE /api/draft/:topicId → llmStream abort → 토픽 status='queued' 복구.
-    // thumbnailing 단계: 진행 중인 generator를 중단할 깔끔한 경로가 없어 그대로 두고
-    //   끝까지 가게 둠 (썸네일은 이미 비용 지불 — 결과 캐시로 진행). 사용자에겐 즉시 UI만 정리.
-    if (current.phase === "drafting") {
-      fetch(`/api/draft/${topicId}`, { method: "DELETE" }).catch(() => {});
-      setTopics((prev) =>
-        prev.map((t) => (t.id === topicId ? { ...t, status: "queued" } : t))
-      );
-    } else {
-      setTopics((prev) =>
-        prev.map((t) => (t.id === topicId ? { ...t, status: "review" } : t))
-      );
+    if (current.phase === "thumbnailing" || current.canCancel === false) {
+      setNotice({ tone: "warn", title: "서버의 처리 결과를 기다리고 있습니다", lines: ["진행 표시를 닫는 것으로 작업을 취소하지 않습니다. 완료 후 저장된 결과를 확인해주세요."] });
+      return;
     }
-    setCreatingFor(topicId, null);
-    setTimeout(() => {
-      fetchTopics();
-    }, 500);
+    if (current.cancelRequested) return;
+    setCreatingFor(topicId, { ...current, cancelRequested: true, statusText: "취소 요청을 확인하고 있습니다." });
+    try {
+      const response = await fetch(`/api/draft/${topicId}`, { method: "DELETE" });
+      const result = await response.json() as { alreadyDone?: boolean; error?: string };
+      if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+      if (result.alreadyDone) {
+        const latest = creatingRef.current.get(topicId);
+        if (latest?.abort === current.abort) setCreatingFor(topicId, { ...latest, cancelRequested: false });
+        setNotice({ tone: "warn", title: "취소할 작성 작업이 없습니다", lines: ["이미 끝났거나 다음 단계로 이동했습니다. 현재 서버 상태를 다시 확인합니다."] });
+        await fetchTopics();
+      }
+      // 최종 cancelled 이벤트 전에는 토픽 상태를 되돌리거나 완료한 척하지 않는다.
+    } catch (error) {
+      const latest = creatingRef.current.get(topicId);
+      if (latest?.abort === current.abort) setCreatingFor(topicId, { ...latest, cancelRequested: false });
+      setNotice({ tone: "fail", title: "취소 요청 확인 실패", lines: [String(error)] });
+    }
   }
 
-  // 반환: 'done'(초안 성공 — 썸네일만 실패해도 초안은 살아 있으므로 done) | 'failed'(초안 실패)
-  //        | 'skipped'(사용자 취소). 배치가 종류별로 집계해 취소·썸네일실패를 실패로 오분류하지 않게.
-  // opts.silent=true면 실패해도 alert를 띄우지 않는다(배치 중 블로킹 방지).
-  async function generateDraft(topicId: number, opts?: { silent?: boolean }): Promise<"done" | "failed" | "skipped"> {
+  // 관찰 모드는 GET과 현재 상태 조회만 한다. 종료를 확인하지 못한 연결은 성공으로 세지 않는다.
+  async function generateDraft(topicId: number, opts?: {
+    silent?: boolean;
+    observeOnly?: boolean;
+    manualBatch?: { batchId: string; topicIds: number[] };
+  }): Promise<"done" | "failed" | "skipped" | "held"> {
     if (creatingRef.current.has(topicId)) return "skipped";
-    clearNewMark(topicId);
+    if (!opts?.observeOnly) { clearNewMark(topicId); uncertainRef.current.delete(topicId); }
 
     const abort = new AbortController();
     const now0 = nowMs();
     const state: CreatingState = {
       topicId,
       draftId: null,
-      phase: "drafting",
+      phase: "evidence",
       abort,
       startedAt: now0,
       outputTokens: 0,
@@ -610,29 +700,46 @@ export default function HomeClient({
     };
     setCreatingFor(topicId, state);
     setProgressNow(now0);
-    setTopics((prev) =>
-      prev.map((t) => (t.id === topicId ? { ...t, status: "drafting" } : t))
+    if (!opts?.observeOnly) setTopics((prev) =>
+      prev.map((t) => (t.id === topicId ? { ...t, status: "drafting", workflow: undefined } : t))
     );
 
     let draftIdForThumbs: number | null = null;
 
     try {
       const res = await fetch(`/api/draft/${topicId}`, {
-        method: "POST",
+        method: opts?.observeOnly ? "GET" : "POST",
+        headers: {
+          Accept: "text/event-stream",
+          ...(opts?.manualBatch ? {
+            "Content-Type": "application/json",
+            "X-Manual-Draft-Batch-Id": opts.manualBatch.batchId,
+          } : {}),
+        },
+        body: opts?.manualBatch ? JSON.stringify(opts.manualBatch) : undefined,
         signal: abort.signal,
+      }).catch((error) => {
+        if (abort.signal.aborted) throw error;
+        throw new ObservationError("작성 요청의 응답을 받지 못했습니다. 새 작업을 추가하지 않고 현재 상태를 확인합니다.");
       });
+      if (opts?.observeOnly && res.status === 204) return "skipped";
       if (!res.ok || !res.body) {
         const j = await res.json().catch(() => ({}));
         throw new Error(j.error ?? `HTTP ${res.status}`);
       }
 
       let draftCancelled = false;
-      await consumeSseResponse(res, async ({ type, data }) => {
+      let evidenceHold: string[] | null = null;
+      let imagesReady = false;
+      let terminalSeen = false;
+      try { await consumeSseResponse(res, async ({ type, data }) => {
+        if (creatingRef.current.get(topicId)?.abort !== abort) return false;
         if (type === "progress") {
           const progress = data as { outputTokens: number; outputChars?: number; estimatedTotal: number };
           const previous = creatingRef.current.get(topicId) ?? state;
           const next: CreatingState = {
             ...previous,
+            phase: "drafting",
             outputTokens: progress.outputTokens,
             outputChars: progress.outputChars ?? 0,
             estimatedTotal: progress.estimatedTotal,
@@ -640,37 +747,92 @@ export default function HomeClient({
           };
           setCreatingFor(topicId, next);
           setProgressNow(next.lastTokenAt);
+        } else if (type === "notice") {
+          const notice = data as { message?: string; recovery?: boolean; phase?: string };
+          if (notice.message) {
+            const previous = creatingRef.current.get(topicId) ?? state;
+            setCreatingFor(topicId, { ...previous,
+              phase: notice.phase === "title" ? "title" : notice.recovery ? "recovery" : previous.phase,
+              statusText: notice.message, lastTokenAt: nowMs() });
+          }
         } else if (type === "done") {
-          draftIdForThumbs = (data as { draft_id: number }).draft_id;
+          terminalSeen = true;
+          const outcome = data as { draft_id: number; held?: boolean; reasons?: string[]; imagesReady?: boolean };
+          draftIdForThumbs = outcome.draft_id;
+          imagesReady = outcome.imagesReady === true;
+          if (outcome.held) evidenceHold = outcome.reasons ?? ["현재 원고의 확인이 필요합니다."];
           return false;
         } else if (type === "error") {
+          terminalSeen = true;
           throw new Error((data as { message: string }).message);
         } else if (type === "cancelled") {
+          terminalSeen = true;
           draftCancelled = true;
           await fetchTopics();
           return false;
         }
-      });
+      }); } catch (error) {
+        if (!terminalSeen && !abort.signal.aborted) throw new ObservationError("작성 진행 연결이 끊겼습니다. 서버 작업을 다시 조회합니다.");
+        throw error;
+      }
+      if (!terminalSeen) throw new ObservationError("작성 종료 응답을 받지 못했습니다. 서버 작업을 다시 조회합니다.");
       if (draftCancelled) return "skipped";
+      if (evidenceHold) {
+        if (!opts?.silent) setNotice({ tone: "warn", title: "이 글은 확인 보류 상태입니다", lines: evidenceHold });
+        await fetchTopics();
+        return "held";
+      }
+      if (imagesReady) {
+        await fetchTopics();
+        return "done";
+      }
+      if (opts?.observeOnly) { await fetchTopics(); return "done"; }
 
       // ===== 초안 완료 → 썸네일 자동 생성 단계 =====
       if (draftIdForThumbs == null) {
         await fetchTopics();
         return "failed"; // 초안 done을 못 받음 = 초안 생성 실패.
       }
-      // 초안은 성공. 썸네일 단계가 실패해도 초안(review)은 살아 있으므로 'done'으로 보고,
-      // 썸네일 실패만 별도 경고한다(배치에서 '실패'로 오분류하지 않게).
+      // 이미지 실패는 원고를 보존한 채 복구한다. 연결 유실은 실제 실패로 단정해 재생성하지 않는다.
       try {
         await runThumbnailPhase(topicId, draftIdForThumbs, abort);
       } catch (thumbErr) {
         const te = thumbErr as Error;
-        if (te.name !== "AbortError" && !opts?.silent) {
-          // 초안은 살아 있다는 걸 제목에 넣는다 — "실패"만 보이면 처음부터 다시 만들려 한다.
-          setNotice({
-            tone: "warn",
-            title: "이미지 생성 실패 — 초안은 저장되었습니다",
-            lines: [te.message, "카드의 편집 화면에서 이미지만 다시 생성할 수 있습니다."],
-          });
+        if (abort.signal.aborted) { uncertainRef.current.add(topicId); return "held"; }
+        if (te.name === "AbortError") return "skipped";
+        if (thumbErr instanceof ObservationError) {
+          uncertainRef.current.add(topicId);
+          if (!opts?.silent) setNotice({ tone: "warn", title: "이미지 작업 결과 확인 중", lines: [thumbErr.message] });
+          await fetchTopics();
+          return "held";
+        }
+        try {
+          const current = creatingRef.current.get(topicId) ?? state;
+          setCreatingFor(topicId, { ...current, phase: "recovery", canCancel: false, statusText: "이미지 오류 원인별 자동 복구 중" });
+          const saved = await fetch(`/api/drafts/${draftIdForThumbs}`, { cache: "no-store", signal: abort.signal });
+          if (!saved.ok) throw new Error("복구할 원고를 다시 읽지 못했습니다.");
+          const snapshot = await saved.json() as { revision: string };
+          const response = await fetch(`/api/drafts/${draftIdForThumbs}/recovery`, {
+            method: "POST", headers: { "Content-Type": "application/json" }, signal: abort.signal,
+            body: JSON.stringify({ expectedRevision: snapshot.revision }),
+          }).catch(() => { throw new ObservationError("복구 요청의 응답을 받지 못했습니다. 서버 작업의 종료 여부는 확인되지 않았습니다."); });
+          const recovery = await response.json().catch(() => {
+            throw new ObservationError("복구 응답을 읽지 못했습니다. 서버 작업의 종료 여부는 확인되지 않았습니다.");
+          }) as { ready?: boolean; reasons?: string[]; error?: string };
+          if (!recovery || (typeof recovery.ready !== "boolean" && !(typeof recovery.error === "string" && !response.ok))) {
+            throw new ObservationError("복구 결과 형식을 확인하지 못했습니다. 새 작업을 추가하지 않습니다.");
+          }
+          if (!response.ok || !recovery.ready) throw new Error(recovery.reasons?.join(" / ") || recovery.error || "자동 복구 상한 안에서 해결하지 못했습니다.");
+        } catch (recoveryError) {
+          if (abort.signal.aborted || recoveryError instanceof ObservationError) {
+            uncertainRef.current.add(topicId);
+            if (!disposedRef.current && !opts?.silent) setNotice({ tone: "warn", title: "복구 작업 결과 확인 필요", lines: [String(recoveryError)] });
+            await fetchTopics();
+            return "held";
+          }
+          if (!opts?.silent) setNotice({ tone: "warn", title: "자동 복구 후에도 확인이 필요합니다", lines: [String(recoveryError)] });
+          await fetchTopics();
+          return "held";
         }
       }
       await fetchTopics();
@@ -678,14 +840,21 @@ export default function HomeClient({
     } catch (err) {
       const e = err as Error;
       if (e.name === "AbortError") {
-        // 사용자 취소 (이미 UI 정리됨)
+        if (abort.signal.aborted) { uncertainRef.current.add(topicId); return "held"; }
         return "skipped";
+      }
+      if (err instanceof ObservationError) {
+        uncertainRef.current.add(topicId);
+        if (!opts?.silent) setNotice({ tone: "warn", title: "작성 결과 확인 중", lines: [err.message] });
+        await fetchTopics();
+        return "held";
       }
       if (!opts?.silent) setNotice({ tone: "fail", title: "초안 생성 실패", lines: [e.message] });
       await fetchTopics();
       return "failed";
     } finally {
-      setCreatingFor(topicId, null);
+      if (creatingRef.current.get(topicId)?.abort === abort) setCreatingFor(topicId, null);
+      if (opts?.observeOnly && !abort.signal.aborted) void fetchTopics();
     }
   }
 
@@ -694,7 +863,8 @@ export default function HomeClient({
   async function runThumbnailPhase(
     topicId: number,
     draftId: number,
-    abort: AbortController
+    abort: AbortController,
+    observeOnly = false
   ) {
     const now0 = nowMs();
     setCreatingFor(topicId, {
@@ -710,44 +880,80 @@ export default function HomeClient({
       thumbsTotal: 0,
       thumbsDone: 0,
     });
-    setTopics((prev) =>
-      prev.map((t) => (t.id === topicId ? { ...t, status: "thumbnailing" } : t))
+    if (!observeOnly) setTopics((prev) =>
+      prev.map((t) => (t.id === topicId ? { ...t, status: "thumbnailing", workflow: undefined } : t))
     );
 
     const res = await fetch(`/api/drafts/${draftId}/thumbnails`, {
-      method: "POST",
+      method: observeOnly ? "GET" : "POST",
       headers: { Accept: "text/event-stream" },
       signal: abort.signal,
+    }).catch((error) => {
+      if (abort.signal.aborted) throw error;
+      throw new ObservationError("이미지 요청의 응답을 받지 못했습니다. 현재 서버 작업을 확인합니다.");
     });
+    if (observeOnly && res.status === 204) return;
     if (!res.ok || !res.body) {
       const data = (await res.json().catch(() => ({}))) as { error?: string };
-      throw new Error(data.error ?? `썸네일 HTTP ${res.status}`);
+      throw new ObservationError(data.error ?? `이미지 진행 HTTP ${res.status}`);
     }
-    await consumeSseResponse(res, ({ type, data }) => {
+    let terminalSeen = false;
+    let partialMessage: string | null = null;
+    try { await consumeSseResponse(res, ({ type, data }) => {
       const current = creatingRef.current.get(topicId);
-      if (!current) return false;
+      if (!current || current.abort !== abort) return false;
       if (type === "init") {
-        const progress = data as { slots: { key: string }[] };
+        const progress = data as { slots: { sectionIndex: number }[]; images?: { sectionIndex: number; status: string; imageUrl?: string | null }[]; startedAt?: number };
+        const thumbSlots: NonNullable<CreatingState["thumbSlots"]> = {};
+        for (const slot of progress.slots) thumbSlots[slot.sectionIndex] = "pending";
+        for (const image of progress.images ?? []) {
+          thumbSlots[image.sectionIndex] = image.status === "done" && image.imageUrl ? "done" : image.status === "failed" ? "failed" : "pending";
+        }
         setCreatingFor(topicId, {
           ...current,
+          thumbSlots,
           thumbsTotal: progress.slots.length,
+          thumbsDone: Object.values(thumbSlots).filter((status) => status === "done").length,
+          thumbsFailed: Object.values(thumbSlots).filter((status) => status === "failed").length,
+          startedAt: progress.startedAt ?? current.startedAt,
           lastTokenAt: nowMs(),
         });
       } else if (type === "image") {
+        const image = data as { sectionIndex: number; status: string; imageUrl?: string | null };
+        if (!Number.isInteger(image.sectionIndex) || image.sectionIndex < -1) throw new ObservationError("이미지 자리 정보를 읽지 못했습니다.");
+        const thumbSlots = { ...current.thumbSlots,
+          [image.sectionIndex]: image.status === "done" && image.imageUrl ? "done" as const : image.status === "failed" ? "failed" as const : "pending" as const };
         setCreatingFor(topicId, {
           ...current,
-          thumbsDone: current.thumbsDone + 1,
+          thumbSlots,
+          thumbsDone: Object.values(thumbSlots).filter((status) => status === "done").length,
+          thumbsFailed: Object.values(thumbSlots).filter((status) => status === "failed").length,
           lastTokenAt: nowMs(),
         });
         setProgressNow(nowMs());
       } else if (type === "error") {
+        terminalSeen = true;
         throw new Error((data as { message: string }).message);
       } else if (type === "partial") {
-        throw new Error((data as { message?: string }).message ?? "일부 본문 이미지 생성에 실패했습니다.");
-      } else if (type === "done" || type === "cancelled") {
+        partialMessage = (data as { message?: string }).message ?? "일부 본문 이미지 생성에 실패했습니다.";
+      } else if (type === "cancelled") {
+        terminalSeen = true;
+        throw new DOMException("이미지 작업이 취소되었습니다.", "AbortError");
+      } else if (type === "done") {
+        terminalSeen = true;
+        const result = data as { outcome?: string; message?: string };
+        if (result.outcome === "partial" || result.outcome === "error") partialMessage = result.message ?? "이미지 준비가 완료되지 않았습니다.";
+        if (!partialMessage && (current.thumbsTotal <= 0 || current.thumbsDone !== current.thumbsTotal || current.thumbsFailed)) {
+          throw new ObservationError("이미지 종료는 받았지만 전체 준비 상태를 확인하지 못했습니다.");
+        }
         return false;
       }
-    });
+    }); } catch (error) {
+      if (!terminalSeen && !abort.signal.aborted) throw new ObservationError("이미지 진행 연결이 끊겼습니다. 서버 작업을 다시 조회합니다.");
+      throw error;
+    }
+    if (!terminalSeen) throw new ObservationError("이미지 종료 응답을 받지 못했습니다. 서버 작업을 다시 조회합니다.");
+    if (partialMessage) throw new Error(partialMessage);
   }
 
   const categories = useMemo(
@@ -758,13 +964,15 @@ export default function HomeClient({
     () => filterTopics(topics, topicQuery, statusFilter, categoryFilter),
     [topics, topicQuery, statusFilter, categoryFilter]
   );
-  const grouped = useMemo(() => groupBySection(filteredTopics), [filteredTopics]);
-  const selectedQueuedCount = filteredTopics.filter(
-    (t) => t.status === "queued" && selectedQueuedIds.has(t.id)
-  ).length;
-  const visibleQueuedCount = filteredTopics.filter((t) => t.status === "queued").length;
-  const visibleReviewCount = filteredTopics.filter((t) => t.status === "review").length;
   const hasActiveFilters = topicQuery.trim() !== "" || statusFilter !== "all" || categoryFilter !== "all";
+  const grouped = useMemo(() => groupBySection(filteredTopics, { includeEmptyCandidates: !hasActiveFilters }), [filteredTopics, hasActiveFilters]);
+  const selectedQueuedTargets = filteredTopics.filter(
+    (t) => workflowOf(t).state === "queued" && selectedQueuedIds.has(t.id)
+  );
+  const selectedQueuedCount = selectedQueuedTargets.length;
+  const visibleQueuedCount = filteredTopics.filter((t) => workflowOf(t).state === "queued").length;
+  const visibleReviewTargets = filteredTopics.filter((t) => t.status === "review" && !workflowOf(t).active && ["review", "held"].includes(workflowOf(t).state));
+  const visibleReviewCount = visibleReviewTargets.length;
   const dashboardStats = useMemo(() => buildDashboardStats(topics), [topics]);
 
   return (
@@ -852,9 +1060,14 @@ export default function HomeClient({
       </header>
 
       <main className="mx-auto max-w-7xl space-y-8 px-6 py-7">
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-mid">
+          <span>{lastReadAt ? `최근 조회 ${new Date(lastReadAt).toLocaleString("ko-KR")}` : "서버에서 받은 목록 · 최신 상태 확인 중"}</span>
+          <Button variant="outline" size="sm" disabled={refreshing} onClick={() => void refreshHome()}>{refreshing ? "조회 중" : "다시 조회"}</Button>
+          {topicsError && <p className="w-full text-fail-fg" role="alert">{topicsError}</p>}
+          {clustersError && <p className="w-full text-warn-fg" role="alert">{clustersError}</p>}
+        </div>
         <DashboardSummary stats={dashboardStats} />
         <AutoRunPanel />
-        <TopicClusterMap clusters={clusters} />
         {/* 사이드바의 `/#topics`가 도착하는 자리. **`scroll-mt`가 필요하다** — 상태 바가
             `sticky top-0`이라 앵커로 점프하면 섹션 머리글이 그 아래로 숨는다. */}
         <div id="topics" className="scroll-mt-16 space-y-8">
@@ -868,7 +1081,7 @@ export default function HomeClient({
             visibleQueuedCount={visibleQueuedCount}
             visibleReviewCount={visibleReviewCount}
             hasActiveFilters={hasActiveFilters}
-            batchRunning={batchProgress?.running ?? false}
+            batchRunning={(batchProgress?.running ?? false) || completingReviews}
             onQueryChange={setTopicQuery}
             onStatusChange={setStatusFilter}
             onCategoryChange={setCategoryFilter}
@@ -911,6 +1124,10 @@ export default function HomeClient({
             onDelete={(topicId, status) => setConfirmDelete({ topicId, status })}
           />
         </div>
+        <details className="rounded-xl border border-line bg-surface p-4">
+          <summary className="cursor-pointer text-sm font-semibold text-ink">주제별 분포</summary>
+          <div className="mt-4">{clustersLoaded ? <TopicClusterMap clusters={clusters} /> : <p className="text-sm text-ink-mid">{clustersError ? "주제 분포를 조회하지 못했습니다. 다시 조회해주세요." : "주제 분포를 읽고 있습니다."}</p>}</div>
+        </details>
       </main>
 
       {notice && <NoticePanel notice={notice} onClose={() => setNotice(null)} />}
@@ -1005,9 +1222,9 @@ function NoticePanel({ notice, onClose }: { notice: Notice; onClose: () => void 
         "fixed right-4 bottom-[calc(3.5rem+env(safe-area-inset-bottom)+0.5rem)] z-40 w-[min(24rem,calc(100vw-2rem))] rounded-xl border bg-overlay p-3 shadow-lg lg:bottom-4",
         tone.border
       )}
-      // 성공은 스스로 끝난 일이라 `status`, 실패·보류는 사람이 손을 봐야 하므로 `alert`.
-      role={notice.tone === "ok" ? "status" : "alert"}
-      aria-live={notice.tone === "ok" ? "polite" : "assertive"}
+      // 추천의 부분 경고는 재시도 오류가 아니라 결과 보고다. 기존 실패·보류만 즉시 알린다.
+      role={notice.polite || notice.tone === "ok" ? "status" : "alert"}
+      aria-live={notice.polite || notice.tone === "ok" ? "polite" : "assertive"}
     >
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
@@ -1015,7 +1232,7 @@ function NoticePanel({ notice, onClose }: { notice: Notice; onClose: () => void 
           {notice.lines && notice.lines.length > 0 && (
             // 예전 `alert`은 `\n`으로 이어 붙였는데, 목록으로 두면 스크린리더가 항목 단위로
             // 읽고 실패 사유가 긴 경우에도 어디까지가 한 건인지 눈으로 구분된다.
-            <ul className="mt-1.5 space-y-1 text-[11px] leading-snug text-ink-mid">
+            <ul className="mt-1.5 max-h-64 space-y-1 overflow-y-auto text-[11px] leading-snug text-ink-mid">
               {notice.lines.map((line, i) => (
                 <li key={i} className="break-words">
                   · {line}

@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { getAutopilotConfig, getAutopilotPreview, setAutopilotConfig, startAutopilotRunInBackground } from "@/lib/autopilot";
+import { AutopilotConfigError, getAutopilotConfig, getAutopilotPreview, setAutopilotConfig, startAutopilotRunInBackground } from "@/lib/autopilot";
 
 // 자동 운전(autopilot) 설정.
 //   GET   — 현재 설정 조회
-//   PATCH — 설정 변경(부분). setAutopilotConfig가 값 검증(시각 clamp 등) 수행.
+//   PATCH — 설정 변경(부분). 원시 JSON 타입·정수 범위를 검증하며 보정하지 않는다.
 //   POST  — 즉시 1회 수동 실행(테스트/강제). 백그라운드로 시작만 하고 바로 응답.
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,9 +15,18 @@ export async function GET() {
 }
 
 export async function PATCH(req: Request) {
-  const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
-  const config = setAutopilotConfig(body);
-  return NextResponse.json({ ...config, preview: getAutopilotPreview() });
+  let body: unknown;
+  try { body = await req.json(); }
+  catch { return NextResponse.json({ ok: false, code: "INVALID_JSON", error: "올바른 JSON 객체를 보내주세요." }, { status: 400 }); }
+  try {
+    const config = setAutopilotConfig(body);
+    return NextResponse.json({ ...config, preview: getAutopilotPreview() });
+  } catch (error) {
+    if (error instanceof AutopilotConfigError) {
+      return NextResponse.json({ ok: false, code: "INVALID_CONFIG", error: error.message }, { status: 400 });
+    }
+    throw error;
+  }
 }
 
 export async function POST() {

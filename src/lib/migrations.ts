@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
+import { SQL_NOW } from "./kst";
 
-const LATEST_VERSION = 8;
+const LATEST_VERSION = 10;
 
 const VERSION_2_TABLES = new Set(["content_entities", "topic_blueprints"]);
 
@@ -83,6 +84,12 @@ const VERSION_3_SQL_FRAGMENTS: Record<string, string[]> = {
     "json_type(generation_choices) = 'object'",
   ],
 };
+
+// v9의 추천 당시 근거. 기존 숫자 캐시만으로는 원래 응답을 복원할 수 없어 NULL로 남긴다.
+const VERSION_9_COLUMNS = [
+  ["topics", "recommendation_context"],
+  ["keyword_volume_cache", "evidence_json"],
+] as const;
 
 const REQUIRED_COLUMNS: Record<string, string[]> = {
   schema_migrations: ["version", "name", "applied_at"],
@@ -234,6 +241,12 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
     if (recordedVersions.has(8) && [1, 2, 3, 4, 5, 6, 7].some((version) => !recordedVersions.has(version))) {
       throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 8이 있지만 version 1~7 중 빠진 버전이 있습니다.");
     }
+    if (recordedVersions.has(9) && [1, 2, 3, 4, 5, 6, 7, 8].some((version) => !recordedVersions.has(version))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 9가 있지만 version 1~8 중 빠진 버전이 있습니다.");
+    }
+    if (recordedVersions.has(10) && [1, 2, 3, 4, 5, 6, 7, 8, 9].some((version) => !recordedVersions.has(version))) {
+      throw new Error("마이그레이션 버전 간격이 잘못되었습니다: version 10 이전 버전이 빠졌습니다.");
+    }
 
     if (!hasMigrationTable) {
       d.exec(`
@@ -307,6 +320,39 @@ export function migrateDatabase(d: Database.Database, options: MigrationOptions 
       validateForeignKeys(d);
       options.beforeRecordVersion?.(8);
       d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(8, "drop-metrics");
+    }
+
+    if (!versions.some((row) => row.version === 9)) {
+      applyVersion9(d);
+      validateSchema(d, 9);
+      validateForeignKeys(d);
+      options.beforeRecordVersion?.(9);
+      d.prepare("INSERT INTO schema_migrations (version, name) VALUES (?, ?)").run(9, "recommendation-context");
+    }
+
+    if (!versions.some((row) => row.version === 10)) {
+      // 초안 삭제 뒤에도 원문과 소진된 시도는 남아야 하므로 FK를 두지 않는다.
+      d.exec(`CREATE TABLE recovery_sessions (
+        input_key TEXT PRIMARY KEY NOT NULL,
+        draft_id INTEGER NOT NULL,
+        topic_id INTEGER NOT NULL,
+        draft_ids TEXT NOT NULL CHECK (json_valid(draft_ids) AND json_type(draft_ids) = 'array'),
+        original_json TEXT NOT NULL CHECK (json_valid(original_json) AND json_type(original_json) = 'object'),
+        attempts_json TEXT NOT NULL CHECK (json_valid(attempts_json) AND json_type(attempts_json) = 'array'),
+        cache_json TEXT NOT NULL CHECK (json_valid(cache_json) AND json_type(cache_json) = 'object'),
+        status TEXT NOT NULL CHECK (status IN ('running', 'held', 'ready')),
+        reasons_json TEXT NOT NULL CHECK (json_valid(reasons_json) AND json_type(reasons_json) = 'array'),
+        owner_token TEXT,
+        lease_until TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK ((owner_token IS NULL) = (lease_until IS NULL))
+      );
+      CREATE INDEX idx_recovery_sessions_draft ON recovery_sessions(draft_id);
+      CREATE UNIQUE INDEX idx_recovery_sessions_owner ON recovery_sessions(topic_id) WHERE owner_token IS NOT NULL;`);
+      validateSchema(d, 10);
+      options.beforeRecordVersion?.(10);
+      d.prepare(`INSERT INTO schema_migrations (version, name, applied_at) VALUES (10, 'draft-recovery', ${SQL_NOW})`).run();
     }
 
     validateSchema(d, LATEST_VERSION);
@@ -754,6 +800,15 @@ function applyVersion8(d: Database.Database): void {
   d.prepare(`DELETE FROM settings WHERE key IN (${placeholders})`).run(...VERSION_8_DROPPED_SETTINGS);
 }
 
+function applyVersion9(d: Database.Database): void {
+  for (const [table, column] of VERSION_9_COLUMNS) {
+    // 일부 컬럼이 이미 있는 DB는 값을 보존하고, 아래 검증에서 제약까지 확인한다.
+    ensureColumn(d, table, column, `TEXT CHECK (
+      ${column} IS NULL OR (json_valid(${column}) AND json_type(${column}) = 'object')
+    )`);
+  }
+}
+
 function tableExists(d: Database.Database, table: string): boolean {
   return d.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table) != null;
 }
@@ -794,11 +849,61 @@ function validateSchema(d: Database.Database, version: number): void {
   validateForeignKeyDefinitions(d, version);
   if (version >= 2) validateVersion2Contracts(d);
   if (version >= 3) validateVersion3Contracts(d);
+  if (version >= 9) validateVersion9Contracts(d);
+  if (version >= 10) {
+    const columns = d.prepare("PRAGMA table_info(recovery_sessions)").all() as { name: string; notnull: number; pk: number }[];
+    for (const name of ["input_key", "draft_id", "topic_id", "draft_ids", "original_json", "attempts_json", "cache_json", "status", "reasons_json", "created_at", "updated_at"]) {
+      if (!columns.some((column) => column.name === name && column.notnull === 1)) {
+        throw new Error(`마이그레이션 검증 실패: recovery_sessions.${name} 계약 누락`);
+      }
+    }
+    if (!columns.some((column) => column.name === "input_key" && column.pk === 1) ||
+        !columns.some((column) => column.name === "owner_token") || !columns.some((column) => column.name === "lease_until") ||
+        d.prepare("PRAGMA foreign_key_list(recovery_sessions)").all().length) {
+      throw new Error("마이그레이션 검증 실패: 복구 이력 독립 보존 계약 누락");
+    }
+    const index = d.prepare("SELECT sql FROM sqlite_schema WHERE name='idx_recovery_sessions_owner'").get() as { sql: string } | undefined;
+    if (!index?.sql.includes("UNIQUE INDEX") || !index.sql.includes("recovery_sessions(topic_id) WHERE owner_token IS NOT NULL")) {
+      throw new Error("마이그레이션 검증 실패: 복구 동시 실행 잠금 계약 누락");
+    }
+    const table = d.prepare("SELECT sql FROM sqlite_schema WHERE name='recovery_sessions'").get() as { sql: string };
+    const sql = table.sql.replace(/\s+/g, " ").toLowerCase();
+    for (const [column, type] of [["draft_ids", "array"], ["original_json", "object"], ["attempts_json", "array"], ["cache_json", "object"], ["reasons_json", "array"]]) {
+      if (!sql.includes(`check (json_valid(${column}) and json_type(${column}) = '${type}')`)) {
+        throw new Error(`마이그레이션 검증 실패: recovery_sessions.${column} JSON 계약 누락`);
+      }
+    }
+    if (!sql.includes("check ((owner_token is null) = (lease_until is null))") || !sql.includes("check (status in ('running', 'held', 'ready'))")) {
+      throw new Error("마이그레이션 검증 실패: 복구 소유권·상태 계약 누락");
+    }
+  }
   if (version >= 8) {
     for (const table of VERSION_8_DROPPED_TABLES) {
       if (tableExists(d, table)) {
         throw new Error(`마이그레이션 검증 실패: v8에서 지운 표 ${table}이(가) 남아 있습니다.`);
       }
+    }
+  }
+}
+
+function validateVersion9Contracts(d: Database.Database): void {
+  for (const [table, column] of VERSION_9_COLUMNS) {
+    const columns = d.prepare(`PRAGMA table_info("${table}")`).all() as {
+      name: string; type: string; notnull: number; dflt_value: string | null;
+    }[];
+    const actual = columns.find((item) => item.name === column);
+    if (!actual) throw new Error(`마이그레이션 검증 실패: ${table} 필수 컬럼 누락 (${column})`);
+    if (actual.type.toUpperCase() !== "TEXT" || actual.notnull !== 0 ||
+        (actual.dflt_value !== null && actual.dflt_value.toUpperCase() !== "NULL")) {
+      throw new Error(`마이그레이션 검증 실패: ${table}.${column} nullable TEXT 기본값 NULL 계약 누락`);
+    }
+    const row = d.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table) as { sql: string };
+    // 괄호 주변 공백 차이는 허용하되, OR로 무력화된 CHECK는 받아들이지 않는다.
+    const normalizedSql = row.sql.replace(/"/g, "").replace(/\s+/g, " ")
+      .replace(/\s*([()])\s*/g, "$1").toLowerCase();
+    const fragment = `check(${column} is null or(json_valid(${column})and json_type(${column})= 'object'))`;
+    if (!normalizedSql.includes(fragment)) {
+      throw new Error(`마이그레이션 검증 실패: ${table}.${column} CHECK 계약 누락 (${fragment})`);
     }
   }
 }

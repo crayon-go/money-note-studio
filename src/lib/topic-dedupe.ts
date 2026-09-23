@@ -1,3 +1,5 @@
+import type { EditorialBrief } from "./topic-editorial";
+
 // 근접 중복 주제 차단 — 유사문서 필터 방어의 1차 게이트.
 //
 // 배경: 앞선 블로그 감사에서 같은 소재의 근접 중복이 12쌍+ 발행되어 네이버 유사문서
@@ -5,7 +7,7 @@
 // 하드 차단이 없었다. 이 모듈은 제목·키워드의 토큰 겹침으로 근접 중복을 판정해
 // 주제 선정 단계에서 탈락시킨다.
 //
-// 판정 기준(보수적 — 진짜 중복만 자르고 인접 소재는 허용):
+// 브리프가 양쪽에 있으면 독자 질문·답변 범위를 먼저 본다. 구버전 비교 기준은 유지한다:
 //   1) 정규화 키워드 완전 일치 → 중복
 //   2) 제목 소재 토큰(패턴어 제외) 겹침 3개 이상 → 중복 (사실상 같은 제목 수준)
 // 같은 소재라도 각도가 다르면(청약통장 자격 vs 청약통장 해지) 중복이 아니다 —
@@ -38,6 +40,10 @@ export const WEAK_TOKENS = new Set([
 export interface DedupeCandidate {
   title: string;
   keyword: string | null;
+  id?: number;
+  published?: boolean;
+  status?: string;
+  brief?: EditorialBrief | null;
 }
 
 export interface DedupeMatch {
@@ -84,12 +90,66 @@ function strongOverlap(a: string[], b: string[]): number {
   return count;
 }
 
+// 날짜·대상 독자·질문 말투는 새 답변이 아니다. 자주 쓰는 동의어만 맞추는 순수 어휘 근사다.
+function answerTokens(value: string): string[] {
+  const normalized = value.toLowerCase()
+    .replace(/\b\d{4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?\b/g, " ")
+    .replace(/\d+\s*(?:년|월|일|분기|대)/g, " ")
+    .replace(/(?:^|\s)(?:오늘|올해|내년|작년|이번|최근|최신|현재|직장인|사회초년생|초보자|초보|은퇴자|청년|독자)(?=\s|[은는이가을를의에]|$)/g, " ")
+    .replace(/가입\s*(?:조건|자격|요건|대상)|신청\s*(?:조건|자격|요건|대상)|자격|요건|대상/g, " 자격 ")
+    .replace(/중도\s*해지|탈퇴|해약|해지/g, " 해지 ")
+    .replace(/신청\s*(?:방법|절차)|가입\s*(?:방법|절차)/g, " 절차 ")
+    .replace(/필요\s*서류|구비\s*서류|제출\s*서류/g, " 서류 ")
+    .replace(/나이(?=\s|[은는이가을를의]|$)|연령/g, " 연령 ")
+    .replace(/비과세/g, " 면세 ")
+    .replace(/과세|세금/g, " 세금 ")
+    .replace(/어떻게|무엇|어떤|누구|얼마나|얼마|있는가|되는가|인가|할까|될까|하나요|하나(?=\s|[?.]|$)|되나요|있나요|알아보기|살펴보기|관점|중심/g, " ");
+  const filler = new Set(["이것", "그것", "해당", "상품", "통장", "경우", "대한", "위한", "확인", "정리", "기준", "방법", "차이", "가능", "한다", "되는", "하는", "필요"]);
+  return [...new Set(dedupeTokens(normalized).filter((token) => !filler.has(token)))];
+}
+
+function overlapRatio(a: string[], b: string[]): number {
+  if (!a.length || !b.length) return 0;
+  const set = new Set(b);
+  return a.filter((token) => set.has(token)).length / Math.max(a.length, b.length);
+}
+
 // candidate가 existing 중 하나와 근접 중복이면 해당 매치를 반환, 아니면 null.
 export function findNearDuplicate(candidate: DedupeCandidate, existing: DedupeCandidate[]): DedupeMatch | null {
   const candKeyword = candidate.keyword ? normalizeForDedupe(candidate.keyword).replace(/ /g, "") : null;
   const candTokens = dedupeTokens(candidate.title);
 
+  // 모델의 변경 주장·URL은 검증이 아니다. 연결된 발행 글은 별도 갱신 검토로만 보낸다.
+  if (candidate.brief?.followUp) {
+    const previous = existing.find((ex) => ex.id === candidate.brief?.followUp?.previousTopicId &&
+      (ex.published === true || ex.status === "published"));
+    return previous
+      ? { existingTitle: previous.title, reason: "기존 글 갱신/변경 근거 확인 필요" }
+      : { existingTitle: "", reason: "후속 글의 기존 발행 주제 참조가 유효하지 않습니다." };
+  }
+
   for (const ex of existing) {
+    if (candidate.brief && ex.brief) {
+      const question = answerTokens(candidate.brief.question);
+      const previousQuestion = answerTokens(ex.brief.question);
+      const sameKeyword = Boolean(candKeyword && ex.keyword && candKeyword === normalizeForDedupe(ex.keyword).replace(/ /g, ""));
+      const subject = new Set([
+        ...dedupeTokens(candidate.keyword ?? ""), ...dedupeTokens(ex.keyword ?? ""),
+      ].filter((token) => !WEAK_TOKENS.has(token)));
+      const sharedSubject = [...subject].some((token) => question.includes(token) && previousQuestion.includes(token));
+      // 주어·대명사만 바뀐 범위를 놓치지 않도록 소재 이름을 제외한 답변도 비교한다.
+      const scope = answerTokens(candidate.brief.answerScope.join(" ")).filter((token) => !subject.has(token));
+      const previousScope = answerTokens(ex.brief.answerScope.join(" ")).filter((token) => !subject.has(token));
+      const questionOverlap = overlapRatio(question, previousQuestion);
+      const scopeOverlap = overlapRatio(scope, previousScope);
+      if ((sharedSubject && questionOverlap >= 0.5 && scopeOverlap >= 0.6) ||
+          (sameKeyword && (scopeOverlap >= 0.6 || !scope.length || !previousScope.length)) ||
+          (question.length > 0 && question.join(" ") === previousQuestion.join(" "))) {
+        return { existingTitle: ex.title, reason: "독자 질문·답변 범위 중복" };
+      }
+      // 양쪽 계획이 서로 다른 답변이면 키워드 일치만으로 막지 않는다.
+      continue;
+    }
     if (candKeyword && ex.keyword) {
       const exKeyword = normalizeForDedupe(ex.keyword).replace(/ /g, "");
       if (exKeyword && exKeyword === candKeyword) {

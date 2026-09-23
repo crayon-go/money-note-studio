@@ -70,7 +70,7 @@
 
 - **본문·라벨:** Pretendard Variable (`next/font/local`, `public/fonts/PretendardVariable.woff2`)
 - **숫자·로그·시각:** JetBrains Mono (`next/font/google`) — KPI 수치·SSE 로그·예약 시각. 자릿수 정렬이 맞아야 상한을 눈으로 비교할 수 있다
-- `assets/fonts/Pretendard-Black.otf`는 **UI와 무관**하다 — sharp가 썸네일 제목 자막에만 쓴다. 지우지 않는다
+- `assets/fonts/Pretendard-Bold.otf`·`Pretendard-SemiBold.otf`와 `thumbnail-fonts.conf`는 **UI와 별개**다. Sharp/Pango가 대표 이미지와 브랜드 자산의 문구를 실측·합성한다. 배포 시 함께 포함한다.
 
 원래 권고(기록용): Fira Code + Fira Sans, mood = dashboard, data, analytics, code, technical, precise
 

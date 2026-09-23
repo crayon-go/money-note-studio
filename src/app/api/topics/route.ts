@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-import { listTopics } from "@/lib/topics-query";
+import { listTopicsAsync } from "@/lib/topics-query";
 import { SQL_NOW } from "@/lib/kst";
 
 export async function GET() {
-  return NextResponse.json(listTopics());
+  return NextResponse.json(await listTopicsAsync());
 }
 
 export async function POST(req: Request) {

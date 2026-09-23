@@ -88,13 +88,14 @@ function SessionChip({ status }: { status: ShellStatus }) {
 }
 
 function PublishChip({ status }: { status: ShellStatus }) {
-  const { done, total, failed } = status.publishToday;
+  const { done, total, unverified, failed } = status.publishToday;
   return (
     <span className="inline-flex items-center gap-1.5 text-ink-mid">
-      오늘 발행{" "}
+      오늘 등록{" "}
       <span className="tabular font-mono font-semibold text-ink">
         {done}/{total}
       </span>
+      {unverified > 0 && <span className="text-warn-fg">확인 필요 {unverified}</span>}
       {failed > 0 && (
         // 실패는 role="alert"이 아니라 조용한 표시다 — 이미 지난 일이고, 상태 바가
         // 폴링마다 alert을 재발화하면 스크린리더가 30초마다 같은 말을 읽는다.

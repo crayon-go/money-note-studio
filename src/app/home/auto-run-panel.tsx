@@ -21,7 +21,7 @@ export function AutoRunPanel() {
         <div>
           <CardTitle>자동실행 현황</CardTitle>
           <CardDescription>
-            글 발행과 이웃 자동화(하트·댓글·서로이웃 신청) 여섯 개의 켜짐 여부와 오늘 실행 결과입니다. 이웃 쪽
+            글 예약 등록과 이웃 자동화(하트·댓글·서로이웃 신청) 여섯 개의 켜짐 여부와 최근 실행 결과입니다. 등록 완료는 공개 완료가 아닙니다. 이웃 쪽
             시각·개수는{" "}
             <Link href="/neighbors" className="font-semibold text-info-fg underline">
               이웃 관리

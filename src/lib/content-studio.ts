@@ -1,8 +1,10 @@
 import { OVERCLAIM_RE } from "./content-quality";
+import { FABRICATED_EXPERIENCE_RE, IMAGE_POINTING_RE } from "./narrative-archetypes";
 import { INTRO_ARCHETYPES, TITLE_ARCHETYPES } from "./topic-universe";
-// 패턴어 목록. `topic-dedupe.ts`는 import가 없는 순수 모듈이라 클라이언트 번들
+// 패턴어 목록. `topic-dedupe.ts`는 순수 모듈이라 클라이언트 번들
 // 경계(edit/[id]/page.tsx → content-studio.ts)를 넘지 않는다.
 import { WEAK_TOKENS } from "./topic-dedupe";
+import type { EditorialBrief } from "./topic-editorial";
 
 export interface RecentTitleIntroSnapshot {
   title: string;
@@ -15,6 +17,8 @@ export interface StudioTitleCandidate {
   id: string;
   text: string;
   archetype: string;
+  support?: string;
+  supportId?: string;
   score: number;
   reasons: string[];
   rejected: boolean;
@@ -39,6 +43,8 @@ export interface RawStudioTitleCandidate {
   id: string;
   text: string;
   archetype: string;
+  support?: string;
+  supportId?: string;
 }
 
 export interface RawStudioIntroCandidate {
@@ -54,6 +60,8 @@ export interface RawContentStudioCandidates {
 }
 
 export interface ContentStudioContext {
+  brief?: EditorialBrief | null;
+  draft?: { title: string; bodyMd: string };
   primaryQuery: string;
   entity: string | { canonicalName: string; aliases?: readonly string[] };
   intent: string;
@@ -79,17 +87,9 @@ export interface ContentStudioContext {
 
 export interface ContentStudioSelection {
   schemaVersion: 1;
+  appliedContentHash?: string;
   model: string;
-  /**
-   * 모델 후보가 하나도 채택되지 못했다는 표시. **폴백 문구는 없다(2026-09-09).**
-   *
-   * 예전에는 이 플래그가 서면 `buildFallbackStudioCandidates()`의 조립 문장이 제목과 도입
-   * 두 문단을 대신했다 — `○○, 여기까지 온 배경부터 짚어보면` + `○○은 조건과 기준이 자료마다
-   * 다르게 정리돼 있다. 영향 경로는 자료마다 기준이 다르다…`. 발행 75편 중 35편(47%)이 그
-   * 문장으로 시작했고, 제목 꼬리 8개가 블로그 목록에서 반복됐다. 소재와 무관한 문장을
-   * 본문 맨 앞에 박는 경로 자체를 없앴다. 지금은 폴백이면 `selected*`가 전부 null이고
-   * **작가가 쓴 제목·도입이 그대로 남는다.**
-   */
+  /** 제목 미선정 시 작가 원문을 보존한다. 조립 문구로 대체하지 않는다. */
   fallback: boolean;
   fallbackReason: string | null;
   titles: StudioTitleCandidate[];
@@ -110,17 +110,14 @@ export interface SelectedStudioPair {
   score: number;
 }
 
+export interface SelectedStudioTitle {
+  title: StudioTitleCandidate;
+  score: number;
+}
+
 const MAX_XML_BYTES = 30 * 1024;
 
-// 제목·인트로 후보에서 걸러낼 과장 표현.
-//
-// 두 층으로 본다:
-//   ① OVERCLAIM_RE — content-quality.ts와 **공유**한다. 초안 채점(-45)과 후보 심사가 같은
-//      기준이어야 스튜디오가 뽑은 제목이 품질 검사에서 감점되는 모순이 안 생긴다.
-//   ② HYPE_WORDS — 제목에만 적용하는 추가 층. 결합형이 아니어도 제목에 들어가면 안 되는
-//      단어들이다. 본문 전체에 -45를 주기엔 과하지만(문맥에 따라 정상 문장일 수 있다),
-//      후보는 버리고 다른 걸 고르면 되므로 제목 단계에선 엄하게 잡는 게 싸다.
-//      `보장`을 넣은 이유: "원금 보장"이 아니어도 금융 제목의 "보장"은 거의 항상 과장이다.
+// 후보는 완성 원고의 금지 정규식에 더해 과장·낚시 표현도 보수적으로 차단한다.
 const HYPE_WORDS = /(?:무조건|반드시|절대|보장|누구나|최고의?|필수템|인생템|대박|떡상|폭등|초대박)/i;
 
 function isOverclaim(text: string): boolean {
@@ -152,13 +149,17 @@ const INTRO_FORBIDDEN = new RegExp(
 );
 
 function decodeXml(value: string): string {
-  if (/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-f]+;)/i.test(value)) throw new Error("지원하지 않는 XML entity입니다.");
-  return value
-    .replace(/&#(\d+);/g, (_, code: string) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([0-9a-f]+);/gi, (_, code: string) => String.fromCodePoint(Number.parseInt(code, 16)))
-    .replace(/&(amp|lt|gt|quot|apos);/g, (_, entity: string) => ({
-    amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'",
-  })[entity] ?? _);
+  if (value.includes("<") || value.includes("]]>")) throw new Error("XML text의 특수 문자는 escape해야 합니다.");
+  if (/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/.test(value)) throw new Error("지원하지 않는 XML entity입니다.");
+  return value.replace(/&(amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);/g, (_, entity: string) => {
+    if (!entity.startsWith("#")) return ({ amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'" })[entity]!;
+    const code = entity.startsWith("#x") ? Number.parseInt(entity.slice(2), 16) : Number(entity.slice(1));
+    if (![9, 10, 13].includes(code) && !(code >= 0x20 && code <= 0xD7FF) &&
+        !(code >= 0xE000 && code <= 0xFFFD) && !(code >= 0x10000 && code <= 0x10FFFF)) {
+      throw new Error("유효하지 않은 XML 문자입니다.");
+    }
+    return String.fromCodePoint(code);
+  });
 }
 
 function parseAttributes(source: string, allowed: readonly string[]): Record<string, string> {
@@ -171,6 +172,7 @@ function parseAttributes(source: string, allowed: readonly string[]): Record<str
     if (!match) throw new Error("잘못된 XML attribute입니다.");
     const name = match[1];
     if (!allowed.includes(name) || attributes[name] != null) throw new Error(`허용되지 않거나 중복된 attribute: ${name}`);
+    if (match[2].includes("<")) throw new Error("XML attribute의 꺾쇠는 escape해야 합니다.");
     attributes[name] = decodeXml(match[2].slice(1, -1));
     cursor = pattern.lastIndex;
   }
@@ -185,39 +187,6 @@ function assertCandidateText(value: string, label: string): void {
 function normalizedDuplicateKey(value: string): string {
   return value.normalize("NFKC").toLocaleLowerCase("ko-KR").replace(/[\s\p{P}\p{S}]+/gu, "");
 }
-
-// 도입 lead의 문장 수 계약.
-//
-// **줄 수 계약(3~5줄)에서 문장 수 계약(2~4문장)으로 바뀌었다(2026-08-13).** 예전에는
-// 한 줄 = 한 문장 = 한 문단이었는데, 그 모양으로 발행해 보니 문장이 하나씩 떨어진 메모
-// 목록으로 읽혔다(markdown.ts 위쪽 주석). 지금 lead는 **문단 하나**이고 그 안에 2~4문장이
-// 줄바꿈 없이 들어간다(DRAFT_SYSTEM_PROMPT §3과 같은 계약이다).
-//
-// **이 상수가 유일한 출처다.** 이전 버전은 생성 프롬프트가 "정확히 4~6개"라고 말하고
-// 채점기는 4~7을 봤다 — 계약이 어긋난 채로 컴파일과 테스트가 통과했다.
-export const LEAD_SENTENCE_MIN = 2;
-export const LEAD_SENTENCE_MAX = 4;
-
-// 문장 수를 센다. 한국어 종결부호(`.`·`?`·`!`)로만 자른다 — 마지막 문장에 부호가 없어도
-// 한 문장으로 센다(모델이 종결부호를 빼먹는 경우가 있다).
-export function countSentences(text: string): number {
-  return text
-    .split(/(?<=[.!?。])\s*/)
-    .map((sentence) => sentence.trim())
-    .filter(Boolean).length;
-}
-
-// 제목 길이 계약. 벤치마크 240편의 제목 중앙값이 29자다
-// (docs/benchmark-finance-blog.md §2). 가점 구간을 그 중앙값을 감싸는 25~32로 잡고,
-// 탈락 하한·상한은 그보다 넉넉히 둔다(짧은 고유명사형·긴 `(feat …)`형이 둘 다 유효하다).
-//
-// **anthropic.ts:219의 `<title>궁금증을 여는 제목 (25~32자)`와 같은 숫자여야 한다.**
-// 이전에는 프롬프트가 25~32를 요구하고 채점기는 18~30에 가점을 줘서, 프롬프트를 잘 따른
-// 31~32자 제목이 오히려 6점을 못 받았다.
-export const TITLE_PREFERRED_MIN = 25;
-export const TITLE_PREFERRED_MAX = 32;
-export const TITLE_HARD_MIN = 16;
-export const TITLE_HARD_MAX = 42;
 
 // lead를 **한 문단으로 이어 붙인다.** 방향이 예전과 반대다 — 이전 `normalizeLeadLines()`는
 // 줄 수가 부족하면 문장 단위로 쪼개 줄을 늘렸다. 지금은 모델이 줄을 나눠 보내도 공백으로
@@ -240,6 +209,7 @@ function parseIntroBody(body: string): { hook: string; lead: string } {
 
 export function parseContentStudioXml(raw: string): RawContentStudioCandidates {
   if (new TextEncoder().encode(raw).byteLength > MAX_XML_BYTES) throw new Error("candidates XML은 30KB 이하여야 합니다.");
+  if (/[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u.test(raw)) throw new Error("유효하지 않은 XML 문자입니다.");
   if (/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?|<!DOCTYPE/i.test(raw)) {
     throw new Error("주석, CDATA, 선언 및 DOCTYPE은 허용되지 않습니다.");
   }
@@ -265,18 +235,23 @@ export function parseContentStudioXml(raw: string): RawContentStudioCandidates {
     }
     const [whole, tag, attributeSource, body] = match;
     if (match.index !== cursor || !["title", "intro"].includes(tag)) throw new Error(`허용되지 않는 tag 또는 외부 text: ${tag}`);
-    const attrs = parseAttributes(attributeSource, ["id", "archetype"]);
+    const attrs = parseAttributes(attributeSource, tag === "title" ? ["id", "archetype", "support", "supportId"] : ["id", "archetype"]);
     if (!attrs.id || !attrs.archetype) throw new Error(`${tag}에는 id와 archetype이 필요합니다.`);
     if (ids.has(attrs.id)) throw new Error(`중복 candidate id: ${attrs.id}`);
     ids.add(attrs.id);
     if (tag === "title") {
+      if (attrs.supportId !== undefined && (attrs.support !== undefined || !attrs.supportId.trim())) {
+        throw new Error("supportId는 비어 있지 않아야 하며 support와 함께 제출할 수 없습니다.");
+      }
       if (!TITLE_ARCHETYPES.includes(attrs.archetype as typeof TITLE_ARCHETYPES[number])) throw new Error(`지원하지 않는 title archetype: ${attrs.archetype}`);
       const text = decodeXml(body.trim());
       assertCandidateText(text, "title");
       const key = normalizedDuplicateKey(text);
       if (titleTexts.has(key)) throw new Error("정규화 후 중복된 title입니다.");
       titleTexts.add(key);
-      titles.push({ id: attrs.id, text, archetype: attrs.archetype });
+      titles.push({ id: attrs.id, text, archetype: attrs.archetype,
+        ...(attrs.support !== undefined ? { support: attrs.support } : {}),
+        ...(attrs.supportId !== undefined ? { supportId: attrs.supportId } : {}) });
     } else {
       if (!INTRO_ARCHETYPES.includes(attrs.archetype as typeof INTRO_ARCHETYPES[number])) throw new Error(`지원하지 않는 intro archetype: ${attrs.archetype}`);
       const { hook, lead } = parseIntroBody(body);
@@ -287,14 +262,14 @@ export function parseContentStudioXml(raw: string): RawContentStudioCandidates {
     }
     cursor += whole.length;
   }
-  if (titles.length < 8 || titles.length > 12) throw new Error("title candidate는 8~12개여야 합니다.");
-  if (intros.length < 3 || intros.length > 5) throw new Error("intro candidate는 3~5개여야 합니다.");
+  if (titles.length < 1 || titles.length > 12) throw new Error("title candidate는 1~12개여야 합니다.");
+  if (intros.length > 5) throw new Error("intro candidate는 0~5개여야 합니다.");
   return { titles, intros };
 }
 
-// 도입 = 사건 제시(hook) + 도입 문단(lead) **두 덩이.**
+// 도입 = 확인된 답·관련 사건(hook) + 조건·의미를 더하는 문단(lead) **두 덩이.**
 //
-// **인사말 3줄이 앞에서 사라졌다(2026-08-13, brand.ts 참고).** 글은 첫 문장부터 사건이다.
+// **인사말 3줄이 앞에서 사라졌다(2026-08-13, brand.ts 참고).** 첫 문장부터 독자에게 필요한 내용이다.
 // 그래서 `hook`이 글의 맨 앞이고, 대표 이미지도 그 뒤에 들어간다
 // (naver-worker.splitIntroAfterFirstBlock).
 export function assembleCanonicalIntro(hook: string, lead: string): string {
@@ -337,7 +312,7 @@ function introEndLine(lines: readonly string[]): number | null {
 }
 
 /**
- * 본문 앞머리의 도입부. 글 앞에서 **두 덩이**(사건 제시 + 도입 문단)를 돌려준다.
+ * 본문 앞머리의 도입부. 글 앞에서 **두 덩이**(hook + lead)를 돌려준다.
  * 본문이 비었을 때만 null이다 — 이전처럼 "H2가 없으면 null"이 아니다.
  */
 export function extractBodyIntro(bodyMd: string): string | null {
@@ -387,13 +362,7 @@ export function textSimilarity(left: string, right: string): number {
   return Number((tokenScore * 0.45 + trigramScore * 0.55).toFixed(4));
 }
 
-// 제목의 "공식"(어떤 각도로 썼는가)을 지문으로 뽑는다. 최근 제목과 지문이 같으면
-// scoreTitleCandidates가 -12를 준다 — 소재만 갈아끼운 같은 틀의 제목이 반복되는 걸 막는 장치다.
-//
-// ⚠️ **금융 어휘로 매칭되지 않으면 이 감점이 조용히 죽는다.** 모든 제목이 `PLAIN`으로
-// 수렴해 지문이 항상 같아지는 게 아니라(그건 오히려 전부 감점된다) — 실제로는 마커가 하나도
-// 안 붙어 `PLAIN` 대 `PLAIN` 비교가 되면서 **서로 다른 틀의 제목까지 중복으로 몰린다.**
-// 어느 쪽이든 다양성 신호가 망가지므로 어휘를 좁히지 않는다.
+// 기존 기록의 제목 형식 조회용이다. 현재 제목 선정에는 사용하지 않는다.
 export function formulaSignature(value: string): string {
   const text = normalizedText(value);
   const markers = [
@@ -467,11 +436,6 @@ function containsEntity(value: string, context: ContentStudioContext): boolean {
   });
 }
 
-function containsAny(value: string, candidates: readonly string[]): boolean {
-  const normalized = normalizedText(value).replace(/\s/g, "");
-  return candidates.some((candidate) => normalized.includes(normalizedText(candidate).replace(/\s/g, "")));
-}
-
 function keywordCoverage(value: string, query: string): number {
   const valueTokens = new Set(tokens(value));
   const queryTokens = tokens(query);
@@ -489,15 +453,7 @@ function maxSimilarity(value: string, recent: readonly string[]): number {
   return recent.reduce((maximum, item) => Math.max(maximum, textSimilarity(value, item)), 0);
 }
 
-function addReason(reasons: string[], condition: boolean, score: number, label: string): number {
-  if (!condition) return 0;
-  reasons.push(`${label} +${score}`);
-  return score;
-}
-
-// 키는 TopicIntent(topic-strategy.ts) 10개와 같은 집합이어야 한다.
-// export하는 이유는 그 일치를 테스트로 고정하기 위함이다 — 키가 빠지면 예외 없이
-// `[intent]` 폴백으로 새고, 그 의도의 제목 후보만 intent 가점(+5)을 영구히 못 받는다.
+// 기존 의도 분류를 읽는 소비자용이며 제목 선정 가점은 아니다.
 export const INTENT_TERMS: Record<string, string[]> = {
   benefit: ["금리", "혜택", "공제", "환급", "우대"],
   risk: ["위험", "주의", "손실", "리스크", "함정"],
@@ -513,82 +469,212 @@ export const INTENT_TERMS: Record<string, string[]> = {
   general: [],
 };
 
+export function titleSupportParagraphs(draft: ContentStudioContext["draft"]): string[] {
+  if (!draft?.bodyMd.trim()) return [];
+  let fence: string | null = null;
+  let quote = false;
+  let sourceTail = false;
+  const paragraphs: string[] = [];
+  for (const part of draft.bodyMd.split(/\r?\n\s*\r?\n/)) {
+    const paragraph = part.trim();
+    if (!paragraph) continue;
+    let excluded = false;
+    for (const line of part.split(/\r?\n/)) {
+      const marker = line.replace(/^(?:\s*>\s?)+/, "").trim().match(/^(`{3,}|~{3,})(.*)$/);
+      if (marker) {
+        if (!fence) fence = marker[1];
+        else if (marker[1][0] === fence[0] && marker[1].length >= fence.length && !marker[2].trim()) fence = null;
+        excluded = true;
+        continue;
+      }
+      if (fence) { excluded = true; continue; }
+      if (/^\s*:::quote\b/.test(line)) { quote = true; excluded = true; continue; }
+      if (/^\s*:::\s*$/.test(line)) { quote = false; excluded = true; continue; }
+      if (quote) { excluded = true; continue; }
+      const plainLine = line.replace(/[*_`]/g, "");
+      if (/^\s*(?:#{1,6}\s*)?(?:출처|자료\s*출처|참고(?:\s*(?:자료|문헌|링크))?|sources?|references?)\s*(?:[:：]|$)/i.test(plainLine)) sourceTail = true;
+      if (sourceTail || /^(?: {4}|\t)|^\s*(?:#{1,6}\s|>|:::|(?:출처|자료|참고)\s*[:：]|[-*+]\s|\d+[.)]\s|\|)/.test(line) ||
+          /https?:\/\/|!\[|<\/?[a-z]|`/i.test(line)) excluded = true;
+    }
+    // 출처 줄을 잘라낸 나머지를 새 문단으로 인증하지 않는다.
+    if (excluded || !/[가-힣a-z]/i.test(paragraph) ||
+        /^\[?(?:(?:source|excerpt|support|requirement)[_-][\w-]+|p\d+(?:-[\da-f]+)?)\]?(?:\s|$)/i.test(paragraph) ||
+        normalizedDuplicateKey(paragraph) === normalizedDuplicateKey(draft.title)) continue;
+    paragraphs.push(paragraph);
+  }
+  return paragraphs;
+}
+
+function bodySupportPassages(draft: ContentStudioContext["draft"]): Set<string> {
+  const segmenter = new Intl.Segmenter("ko", { granularity: "sentence" });
+  const passages = new Set<string>();
+  for (const original of titleSupportParagraphs(draft)) {
+    const paragraph = original.replace(/\r\n?/g, "\n");
+    passages.add(paragraph);
+    for (const { segment } of segmenter.segment(paragraph)) passages.add(segment.trim());
+  }
+  return passages;
+}
+
+// 수치와 단위를 한 묶음으로 비교한다. %와 %p, 원과 억원, 부호를 서로 바꾸지 않는다.
+const TITLE_QUANTITY = /[+\-−]?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*(?:%\s*(?:p|포인트)|퍼센트포인트|퍼센트|%|[a-z]+|[십백천만억조]+\s*(?:원|달러|명|가구|건|주|배)?|개월|포인트|제곱미터|평|㎡|원|달러|년|월|일|주|명|가구|건|회|개|가지|단계|배|세|시간|분|초))?/gi;
+
+function supportTokens(value: string): string[] {
+  const filler = new Set(["왜", "어떻게", "무엇", "어떤", "얼마", "얼마나", "언제", "어디", "누가", "누구", "할까", "될까", "있는가", "되는가", "인가", "것", "수"]);
+  return [...new Set(tokens(value.replace(TITLE_QUANTITY, " ")).map((token) => {
+    // 어근·부정은 남기고 제한된 서술형/관형형만 맞춘다. 일반 어미 제거는 명사까지 훼손한다.
+    if (/(?:않는|않는다)$/.test(token)) return token.replace(/않(?:는|는다)$/, "않다");
+    if (/(?:받는|받는다)$/.test(token)) return token.replace(/받(?:는|는다)$/, "받다");
+    if (/(?:된|되는|된다)$/.test(token)) return token.replace(/(?:된|되는|된다)$/, "되다");
+    if (token === "아니라" || token === "아니다") return "아니다";
+    if (token.endsWith("한도")) return token;
+    const stem = token.replace(/(?:에서는|으로는|에서|까지|부터|보다|으로|은|는|이|가|을|를|의|에|와|과|도|만|로)$/, "");
+    return stem.length >= 2 ? stem : token;
+  }).map((token) => token === "요건" ? "조건" : token).filter((token) => !filler.has(token)))];
+}
+
+function supportedToken(token: string, passageTokens: readonly string[]): boolean {
+  return passageTokens.some((word) => word === token || (word.startsWith(token) &&
+    /^(?:이다|이다가|이고|이며|인|인지|인가|했다|한다|하는|하면|하며|한|할|하다|됐다|된다|되는|된|될|되다)$/.test(word.slice(token.length))));
+}
+
+// 방향·변경·확정 표현의 명백한 충돌만 잡는다. 주체·시점·인과 전체의 의미 검증은 아니다.
+function titleClaimMismatch(title: string, support: string): boolean {
+  const directions = [
+    /인상|상승|증가|확대|상향|오르|올랐|오른|늘었|늘어|늘어난/,
+    /인하|하락|감소|축소|하향|내렸|내린|내려|낮아|줄었|줄어|줄어든/,
+    /동결|유지|변동\s*없|변화\s*없|그대로/,
+    /변경|개정|전환|바뀌|바뀐|달라/,
+    /폐지|종료|중단/,
+    /신설|도입/,
+    /확정/,
+    /시행/,
+    /적용/,
+  ];
+  const negated = /(?:하지|되지|한\s*것이|된\s*것이)?\s*(?:않|못|아니|없)|불가|미정|미확정/;
+  const tentative = /검토|논의|예정|계획|추진|가능성|전망|예상|미정|미확정/;
+  // 계좌 이체의 조건부 비인출 판정을 조건 없는 결론으로 줄이지 않는다.
+  if (/조건|요건|예외/.test(support) && /인출(?:로|이)?\s*(?:보지\s*않|아니)/.test(title) &&
+      !/조건|요건|예외|여부|확인|개시\s*전|\d+\s*(?:년|월|일|세|개월)\s*(?:이상|이후|이전)/.test(title)) return true;
+  // 대상·지급처럼 방향 동사가 없는 명사형 제목도 본문의 명시적 부정을 지우면 안 된다.
+  if (negated.test(support) && !negated.test(title)) return true;
+  for (const direction of directions) {
+    const titleMatch = direction.exec(title);
+    if (!titleMatch) continue;
+    const supportMatches = [...support.matchAll(new RegExp(direction.source, "g"))];
+    const titleNegative = negated.test(title.slice(titleMatch.index).split(/[,!?。]|(?<!\d)\.(?!\d)|지만|으나/)[0]);
+    if (!supportMatches.some((match) => {
+      const clause = support.slice(match.index).split(/[,!?。]|(?<!\d)\.(?!\d)|지만|으나/)[0];
+      const supportNegative = negated.test(clause);
+      return titleNegative === supportNegative && (tentative.test(title) || !tentative.test(clause));
+    })) return true;
+  }
+  return false;
+}
+
 export function scoreTitleCandidates(
   candidates: readonly RawStudioTitleCandidate[] | readonly StudioTitleCandidate[],
   context: ContentStudioContext
 ): StudioTitleCandidate[] {
-  const queryTokens = tokens(context.primaryQuery);
+  const passages = bodySupportPassages(context.draft);
+  const questionTokens = supportTokens(context.brief?.question || context.primaryQuery);
   return candidates.map((candidate) => {
     const reasons: string[] = [];
     const rejectionReasons: string[] = [];
-    const length = [...candidate.text.trim()].length;
+    // ID 해석은 생성 응답 경계에서만 한다. 직접 채점·재채점으로 미해석 ID를 승인하지 않는다.
+    if (candidate.supportId !== undefined) rejectionReasons.push("supportId는 서버에서 현재 본문의 support로 해석해야 합니다");
     const entityPresent = containsEntity(candidate.text, context);
     const coverage = keywordCoverage(candidate.text, context.primaryQuery);
     const similarity = maxSimilarity(candidate.text, context.recentSnapshots.map((item) => item.title));
-    let score = 28;
-    score += addReason(reasons, entityPresent, 20, "entity");
-    if (coverage > 0) {
-      const keywordScore = Math.round(coverage * 14);
-      score += keywordScore;
-      reasons.push(`keyword token ${keywordScore >= 0 ? "+" : ""}${keywordScore}`);
+    const support = candidate.support?.replace(/\r\n?/g, "\n").trim() ?? "";
+    const grounded = support.length > 0 && passages.has(support) &&
+      normalizedDuplicateKey(support) !== normalizedDuplicateKey(context.draft?.title ?? "");
+    const titleTokens = supportTokens(candidate.text);
+    const passageTokens = grounded ? supportTokens(support) : [];
+    const bodyCoverage = titleTokens.length ? titleTokens.filter((token) => supportedToken(token, passageTokens)).length / titleTokens.length : 0;
+    const questionCoverage = questionTokens.length ? questionTokens.filter((token) => supportedToken(token, titleTokens)).length / questionTokens.length : 0;
+    // 점수는 통과 후보의 순서만 정한다. 근거 미확인을 점수로 상쇄하지 않는다.
+    const score = Math.max(0, Math.round(bodyCoverage * 50 + questionCoverage * 50 - similarity * 20));
+    reasons.push(`본문 어휘 대응 ${Math.round(bodyCoverage * 100)}%`, `질문 어휘 대응 ${Math.round(questionCoverage * 100)}%`, `최근 제목 유사도 ${similarity}`);
+    if (!context.draft?.bodyMd.trim()) rejectionReasons.push("본문이 없어 제목 근거를 확인할 수 없습니다");
+    if (!support) rejectionReasons.push("본문 근거 support가 필요합니다");
+    else if (!grounded) rejectionReasons.push("support는 제목·출처 목록이 아닌 본문의 온전한 문장 또는 문단이어야 합니다");
+    if (!titleTokens.length || bodyCoverage === 0) rejectionReasons.push("제목의 핵심 어휘가 본문 근거와 연결되지 않습니다");
+    const unsupported = titleTokens.filter((token) => !supportedToken(token, passageTokens));
+    if (unsupported.length) rejectionReasons.push(`본문 근거에 없는 제목 어휘: ${unsupported.join(", ")}`);
+    const quantities = (value: string) => [...value.normalize("NFKC").matchAll(TITLE_QUANTITY)].map((match) => match[0].replace(/[\s,]/g, "").toLowerCase());
+    const supportQuantities = new Set(quantities(support));
+    if (quantities(candidate.text).some((quantity) => !supportQuantities.has(quantity))) rejectionReasons.push("제목의 수치·단위가 본문 근거와 일치하지 않습니다");
+    if (quantities(candidate.text).length) {
+      // 단일·반복 수치도 바로 앞 항목명을 맞춘다. 원금의 금액을 이자로 옮겨 쓰면 안 된다.
+      const labeledQuantities = (text: string) => {
+        const normalized = text.normalize("NFKC");
+        const matches = [...normalized.matchAll(TITLE_QUANTITY)];
+        const products = new Set(["예금", "적금", "파킹통장", "대출", "계좌", "상품"]);
+        const labelTokens = (value: string) => tokens(value).flatMap(supportTokens)
+          .filter((token) => !["연", "월", "총", "약", "최대", "최소"].includes(token));
+        const labelOf = (parts: string[]) => {
+          // '원금 합계'와 '이자 합계'를 같은 항목으로 합치지 않는다.
+          while (parts.length > 1 && ["합계", "총액", "금액", "총합"].includes(parts.at(-1)!)) parts.pop();
+          const last = parts.at(-1);
+          const modifier = parts.at(-2);
+          return last && modifier && ["기본", "우대", "세전", "세후"].includes(modifier)
+            ? modifier + last : last;
+        };
+        let previousEnd = 0;
+        return matches.map((match, index) => {
+          // 반복 항목명도 순서대로 남겨 수치에 가장 가까운 이름을 고른다.
+          const prefix = normalized.slice(previousEnd, match.index);
+          let before = labelOf(labelTokens(prefix));
+          // '공제율은 월세액의 15%'만 바로 붙은 비율 술어로 연결한다. 다른 절·항목으로 넓히지 않는다.
+          const ratePredicate = prefix.match(/(?:^|\s)((?:(?:기본|우대|세전|세후)\s*)?(?:세액공제율|공제율|세율|금리|이율))(?:은|는|이|가)\s+[가-힣]+의\s*$/);
+          if (/%$/.test(match[0].trim()) && ratePredicate) before = ratePredicate[1].replace(/\s/g, "");
+          previousEnd = match.index + match[0].length;
+          const after = labelTokens(normalized.slice(previousEnd, matches[index + 1]?.index).split(/[.!?,;]|(?:이다|이고|이며)(?:\s|$)/)[0]);
+          let label = before;
+          if (!before || products.has(before)) {
+            // 수치가 앞선 명사형 제목은 상품명 다음의 첫 항목으로 연결한다.
+            const item = after.findIndex((token) => !products.has(token));
+            if (item >= 0) label = labelOf(after.slice(item, item + (["기본", "우대", "세전", "세후"].includes(after[item]) ? 2 : 1)));
+            else if (!label) label = after[0];
+          }
+          // '근로자 15% 공제'는 뒤의 공제가 비율 항목이다. 앞에 수수료·원금 등 항목이 있으면 바꾸지 않는다.
+          if (/%$/.test(match[0].trim()) && ["공제", "세액공제", "공제율"].includes(after[0] ?? "") &&
+              (!before || products.has(before) || ["근로자", "가입자", "대상자"].includes(before))) label = "공제율";
+          return { label, implicitRate: !!label && products.has(label) && after.every((token) => products.has(token)),
+            quantity: match[0].replace(/[\s,]/g, "").toLowerCase() };
+        });
+      };
+      const sourceItems = labeledQuantities(support);
+      if (labeledQuantities(candidate.text).some((item) =>
+        !sourceItems.some((source) => source.quantity === item.quantity && (source.label === item.label ||
+          (item.implicitRate && /%$/.test(item.quantity) && /^(?:기본|우대|세전|세후)?(?:금리|이율)$/.test(source.label ?? "")))))) {
+        rejectionReasons.push("제목의 수치가 가리키는 항목을 본문에서 확인할 수 없습니다");
+      }
     }
-    score += addReason(reasons, candidate.archetype === context.assignedTitleArchetype, 10, "assigned archetype");
-    score += addReason(reasons, containsAny(candidate.text, INTENT_TERMS[context.intent] ?? [context.intent]), 5, "intent");
-    score += addReason(reasons, containsAny(candidate.text, tokens(context.angle)), 5, "angle");
-    score += addReason(reasons, length >= TITLE_PREFERRED_MIN && length <= TITLE_PREFERRED_MAX, 6, "preferred length");
-    if (similarity >= 0.72) { score -= 26; reasons.push("recent similarity -26"); }
-    else if (similarity >= 0.5) { score -= 14; reasons.push("recent similarity -14"); }
-    const signature = formulaSignature(candidate.text);
-    const formulaRepeated = context.recentSnapshots.some((item) => formulaSignature(item.title) === signature);
-    if (formulaRepeated) { score -= 12; reasons.push("recent formula -12"); }
-    if (/왜\s*좋을까.*찾는\s*이유|\d+대\s*\d+대.*찾는\s*이유/.test(candidate.text)) {
-      score -= 14;
-      reasons.push("generic formula -14");
-    }
-    if (length < TITLE_HARD_MIN || length > TITLE_HARD_MAX) {
-      rejectionReasons.push(`title length must be ${TITLE_HARD_MIN}~${TITLE_HARD_MAX} characters`);
-    }
-    // 실체 이름 **또는** 검색어 토큰 중 하나는 있어야 한다. 예전에는 실체가 없으면 곧바로
-    // 탈락(`entity is required`)이었고, 그게 발행 제목 절반이 폴백 꼬리로 나간 첫째 원인이었다
-    // (실측 2026-09-09: 탈락 사유 대부분이 이 한 줄). 검색어 토큰이 들어간 제목은 소재를
-    // 가리키고 있으므로 실체 표기가 달라도 통과시킨다. 둘 다 없으면 그 글의 제목이 아니다.
+    if (grounded && titleClaimMismatch(candidate.text, support)) rejectionReasons.push("제목의 방향·변경·확정 표현이 본문 근거와 일치하지 않습니다");
+    if (!candidate.text.trim() || /\r|\n/.test(candidate.text)) rejectionReasons.push("title must be nonempty and on one line");
     if (!entityPresent && coverage === 0) rejectionReasons.push("title must contain the entity or keyword tokens");
     if (isOverclaim(candidate.text)) rejectionReasons.push("overclaim");
     if (CLICKBAIT.test(candidate.text)) rejectionReasons.push("clickbait");
+    if (FABRICATED_EXPERIENCE_RE.test(candidate.text)) rejectionReasons.push("fabricated experience");
+    if (IMAGE_POINTING_RE.test(candidate.text)) rejectionReasons.push("image pointing");
     if (MARKUP.test(candidate.text)) rejectionReasons.push("markdown/html");
-    if (!queryTokens.length) reasons.push("empty primary query");
     return {
       id: candidate.id, text: candidate.text, archetype: candidate.archetype,
-      score: Math.max(0, Math.min(100, score)), reasons, rejected: rejectionReasons.length > 0,
+      ...(candidate.support !== undefined ? { support: candidate.support } : {}),
+      ...(candidate.supportId !== undefined ? { supportId: candidate.supportId } : {}),
+      score, reasons, rejected: rejectionReasons.length > 0,
       rejectionReasons, similarity,
     };
   });
 }
 
-// 서술 각도가 실제로 이행됐는지 볼 어휘. `signals`는 본문에 나타나야 하는 표지,
-// `sourceAxes`는 딛어야 하는 근거 축이다(narrative-archetypes.ts).
-//
-// 이전 버전은 같은 값을 `experienceProfile`과 납작하게 펼친 필드 5개로 이중 수신했고,
-// 한쪽만 채워지면 가점이 조용히 0이 됐다. 프로필 하나만 본다.
-function narrativeSignals(context: ContentStudioContext): string[] {
-  return [
-    ...(context.narrativeProfile?.signals ?? []),
-    ...(context.narrativeProfile?.sourceAxes ?? []),
-    context.narrativeProfile?.id,
-    context.narrativeProfile?.stance,
-    context.narrativeArchetype,
-  ].filter((value): value is string => Boolean(value));
-}
-
+// 저장된 도입 후보의 조회·진단용이다. 새 선정 경로에서는 도입을 고르지 않는다.
 export function scoreIntroCandidates(
   candidates: readonly RawStudioIntroCandidate[] | readonly StudioIntroCandidate[],
   context: ContentStudioContext
 ): StudioIntroCandidate[] {
-  const previewCounts = new Map<string, number>();
-  for (const candidate of candidates) {
-    const preview = normalizedText(candidate.hook).split(/\s+/).slice(0, 3).join(" ");
-    previewCounts.set(preview, (previewCounts.get(preview) ?? 0) + 1);
-  }
   return candidates.map((candidate) => {
     const reasons: string[] = [];
     const rejectionReasons: string[] = [];
@@ -599,41 +685,24 @@ export function scoreIntroCandidates(
     const introText = `${candidate.hook}\n${candidate.lead}`;
     const entityPresent = containsEntity(introText, context);
     const coverage = keywordCoverage(introText, context.primaryQuery);
-    const leadSentences = countSentences(candidate.lead);
-    const signalCount = narrativeSignals(context).filter((signal) => containsAny(`${candidate.hook}\n${candidate.lead}`, [signal])).length;
     const similarity = maxSimilarity(
       normalizeIntroForCompare(assembled),
       context.recentSnapshots.map((item) => normalizeIntroForCompare(item.intro))
     );
-    const preview = normalizedText(candidate.hook).split(/\s+/).slice(0, 3).join(" ");
-    let score = 27;
-    score += addReason(reasons, entityPresent, 16, "hook entity");
-    if (coverage > 0) {
-      const keywordScore = Math.round(coverage * 12);
-      score += keywordScore;
-      reasons.push(`hook keyword +${keywordScore}`);
-    }
-    score += addReason(reasons, candidate.archetype === context.assignedIntroArchetype, 10, "assigned archetype");
-    score += addReason(reasons, leadSentences >= LEAD_SENTENCE_MIN && leadSentences <= LEAD_SENTENCE_MAX, 10, "lead sentences");
-    if (signalCount) {
-      const signalScore = Math.min(10, signalCount * 3);
-      score += signalScore;
-      reasons.push(`narrative signal +${signalScore}`);
-    }
-    if ((previewCounts.get(preview) ?? 0) === 1) { score += 4; reasons.push("scroll preview variation +4"); }
-    else { score -= 7; reasons.push("repeated scroll preview -7"); }
-    if (similarity >= 0.72) { score -= 25; reasons.push("recent similarity -25"); }
-    else if (similarity >= 0.5) { score -= 13; reasons.push("recent similarity -13"); }
-    if (!entityPresent || coverage === 0) rejectionReasons.push("hook must contain the entity or keyword tokens");
-    // lead는 **한 문단**이라 줄바꿈이 있으면 계약 위반이다(§3). `normalizeLeadParagraph()`가
-    // 파서 경로에서 이미 합치지만, 테스트가 직접 만든 후보는 그 경로를 안 지난다.
-    if (candidate.lead.includes("\n")) rejectionReasons.push("lead must be a single paragraph without line breaks");
-    if (leadSentences < LEAD_SENTENCE_MIN || leadSentences > LEAD_SENTENCE_MAX) {
-      rejectionReasons.push(`lead must have ${LEAD_SENTENCE_MIN}~${LEAD_SENTENCE_MAX} sentences`);
-    }
+    const score = Math.max(0, Math.round(coverage * 100 - similarity * 20));
+    reasons.push(`검색어 대응 ${Math.round(coverage * 100)}%`, `최근 도입 유사도 ${similarity}`);
+    if (!entityPresent && coverage === 0) rejectionReasons.push("hook must contain the entity or keyword tokens");
+    // lead는 비어 있지 않은 **한 문단**이다. 문장 수·길이는 판정하지 않는다.
+    // 파서를 거치지 않은 후보도 같은 형태를 지킨다.
+    if (!candidate.lead.trim()) rejectionReasons.push("lead must not be empty");
+    if (/\r|\n/.test(candidate.lead)) rejectionReasons.push("lead must be a single paragraph without line breaks");
+    if (!candidate.hook.trim() || /\r|\n/.test(candidate.hook)) rejectionReasons.push("hook must be nonempty and on one line");
     if (INTRO_FORBIDDEN.test(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("intro contains greeting, H2, fence, or image syntax");
     if (isOverclaim(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("overclaim");
     if (CLICKBAIT.test(`${candidate.hook}\n${candidate.lead}`)) rejectionReasons.push("clickbait");
+    if (FABRICATED_EXPERIENCE_RE.test(introText)) rejectionReasons.push("fabricated experience");
+    if (IMAGE_POINTING_RE.test(introText)) rejectionReasons.push("image pointing");
+    if (MARKUP.test(introText)) rejectionReasons.push("markdown/html");
     const avoided = context.narrativeProfile?.avoidPhrases?.filter((phrase) => phrase && `${candidate.hook}\n${candidate.lead}`.includes(phrase)) ?? [];
     if (avoided.length > 0) rejectionReasons.push(`avoided narrative phrase: ${avoided.join(", ")}`);
     return {
@@ -644,52 +713,20 @@ export function scoreIntroCandidates(
   });
 }
 
-function pairCoherence(title: StudioTitleCandidate, intro: StudioIntroCandidate, context: ContentStudioContext): number {
-  const lexical = textSimilarity(title.text, `${intro.hook} ${intro.lead}`) * 6;
-  const assigned = title.archetype === context.assignedTitleArchetype && intro.archetype === context.assignedIntroArchetype ? 4 : 0;
-  return Math.min(10, lexical + assigned);
-}
-
 export function selectContentStudio(
   titleCandidates: readonly RawStudioTitleCandidate[] | readonly StudioTitleCandidate[],
-  introCandidates: readonly RawStudioIntroCandidate[] | readonly StudioIntroCandidate[],
+  _introCandidates: readonly RawStudioIntroCandidate[] | readonly StudioIntroCandidate[],
   context: ContentStudioContext
-): SelectedStudioPair | null {
-  const titles = scoreTitleCandidates(titleCandidates, context).filter((candidate) => !candidate.rejected && candidate.score >= 55);
-  const intros = scoreIntroCandidates(introCandidates, context).filter((candidate) => !candidate.rejected && candidate.score >= 55);
-  const pairs: SelectedStudioPair[] = [];
-  for (const title of titles) for (const intro of intros) {
-    pairs.push({ title, intro, score: title.score * 0.55 + intro.score * 0.35 + pairCoherence(title, intro, context) });
-  }
-  return pairs.sort((left, right) =>
-    right.score - left.score ||
-    (left.title.similarity + left.intro.similarity) - (right.title.similarity + right.intro.similarity) ||
-    left.title.id.localeCompare(right.title.id) || left.intro.id.localeCompare(right.intro.id)
-  )[0] ?? null;
+): SelectedStudioTitle | null {
+  const title = scoreTitleCandidates(titleCandidates, context).filter((candidate) => !candidate.rejected).sort((left, right) =>
+    right.score - left.score || left.similarity - right.similarity || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
+  )[0];
+  return title ? { title, score: title.score } : null;
 }
 
-
-
-/**
- * 모델 후보가 전부 탈락했을 때 왜 그랬는지 한 줄로 요약한다.
- *
- * 점수 미달(rejected는 아닌데 55점을 못 넘김)과 규칙 위반(rejectionReasons)을 구분해서
- * 적는다 — 전자는 프롬프트에 신호를 더 넣어야 하고, 후자는 규칙을 프롬프트에 명시해야
- * 하는 다른 문제다. 최고 점수를 함께 남겨 "얼마나 모자랐나"를 보이게 한다.
- */
-function summarizeRejections(
-  titles: readonly StudioTitleCandidate[],
-  intros: readonly StudioIntroCandidate[]
-): string {
-  const describe = (label: string, candidates: readonly { score: number; rejected: boolean; rejectionReasons: string[] }[]) => {
-    if (candidates.length === 0) return `${label} 후보 없음`;
-    const violations = [...new Set(candidates.flatMap((candidate) => candidate.rejectionReasons))];
-    const best = Math.max(...candidates.map((candidate) => candidate.score));
-    const parts = [`${label} ${candidates.length}개 최고 ${best}점`];
-    if (violations.length > 0) parts.push(`위반: ${violations.join(" / ")}`);
-    return parts.join(" · ");
-  };
-  return `${describe("title", titles)} | ${describe("intro", intros)}`;
+function summarizeRejections(titles: readonly StudioTitleCandidate[]): string {
+  if (!titles.length) return "제목 후보 없음";
+  return [...new Set(titles.flatMap((candidate) => candidate.rejectionReasons))].join(" / ");
 }
 
 export function createContentStudioSelection(
@@ -709,28 +746,21 @@ export function createContentStudioSelection(
       ? "candidate generation unavailable"
       : selected
         ? null
-        : `candidate score threshold not met — ${summarizeRejections(titles, intros)}`);
+        : `검증을 통과한 제목 후보 없음: ${summarizeRejections(titles)}`);
   return {
     schemaVersion: 1, model, fallback: selected == null, fallbackReason: selected ? null : reason,
     titles, intros,
     selectedTitleId: selected?.title.id ?? null,
     selectedTitle: selected?.title.text ?? null,
     selectedTitleArchetype: selected?.title.archetype ?? null,
-    selectedIntroId: selected?.intro.id ?? null,
-    selectedIntro: selected?.intro.assembled ?? null,
-    selectedIntroArchetype: selected?.intro.archetype ?? null,
+    selectedIntroId: null,
+    selectedIntro: null,
+    selectedIntroArchetype: null,
   };
 }
 
-/**
- * 초안의 도입부를 스튜디오가 고른 도입으로 교체한다.
- *
- * **던지지 않는다.** 이전 버전은 `fence가 닫히지 않았습니다`·`fence 밖 H2가 없습니다` 두
- * 예외를 갖고 있었고, 소제목을 안 쓰는 새 골격에서는 후자가 **모든 초안에서** 터져
- * draft-generation.ts:261이 초안을 통째로 버렸다. 도입 경계를 못 잡으면 앞에 붙이는 편이
- * 안전하다 — 도입이 두 번 나오는 초안은 편집 화면에서 눈에 보이지만, 폐기된 초안은
- * "생성 실패"로만 보인다.
- */
+// 기존 저장 도입을 명시적으로 적용하는 소비자용이다. 현재 자동 선정에서는 호출하지 않는다.
+// 빈 본문에는 보존된 도입만 반환해 기존 저장 자료를 잃지 않는다.
 export function replaceBodyIntro(bodyMd: string, assembledIntro: string): string {
   const intro = assembledIntro.replace(/\r\n?/g, "\n");
   const lines = bodyMd.replace(/\r\n?/g, "\n").split("\n");

@@ -2,9 +2,9 @@
 //
 // **인사말 3줄은 제거됐다(2026-08-13).** "안녕하세요 / ○○을 기록하는 / ○○입니다."는
 // 생활건강 블로그에서 물려받은 관례였고, 벤치마크 20편 중 인사말로 시작한 글은 0편이다
-// (docs/benchmark-finance-blog.md §3-4). 글은 첫 문장부터 사건이다.
+// (docs/benchmark-finance-blog.md §3-4). 글은 첫 문장부터 독자의 질문에 필요한 내용이다.
 // 그래서 `GREETING*` 상수도 사라졌다 — 되살리지 않는다. 대표 이미지 삽입 위치는
-// 인사말 대신 **첫 문단 뒤**로 옮겼다(naver-worker.splitIntroAfterFirstBlock).
+// 인사말 대신 **첫 문단 뒤**로 옮겼다(body-presentation.buildBodyPresentation).
 //
 // **이 모듈은 순수 상수만 담는다.** DB나 node:* 를 import하면 안 된다 —
 // edit/[id]/page.tsx("use client") → content-studio → brand 경로로 import되기 때문에,
@@ -34,10 +34,10 @@ const FALLBACK_TAGLINE = "기록을 남기는";
 export const BLOG_NAME = process.env.NEXT_PUBLIC_BLOG_NAME?.trim() || FALLBACK_BLOG_NAME;
 
 /**
- * 블로그 이름 앞에 붙는 한 줄 소개("○○을 기록하는").
+ * 운영자가 정한 브랜드의 한 줄 설명.
  *
- * 인사말이 사라진 뒤로 **본문에는 쓰이지 않는다.** 대시보드 메타데이터에서만 쓴다
- * (layout.tsx의 description). 상수를 남겨 두는 이유는 브랜드 문구가 코드에 박히지
+ * 인사말이 사라진 뒤로 **본문에는 쓰이지 않는다.** 대시보드 메타데이터와 로컬 브랜드
+ * 자산에 쓴다. 상수를 남겨 두는 이유는 브랜드 문구가 코드에 박히지
  * 않도록 env 경로를 유지하는 것이고, `isBrandConfigured()`가 두 값을 함께 본다.
  */
 export const BLOG_TAGLINE = process.env.NEXT_PUBLIC_BLOG_TAGLINE?.trim() || FALLBACK_TAGLINE;

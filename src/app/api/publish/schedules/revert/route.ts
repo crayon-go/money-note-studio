@@ -16,9 +16,10 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "유효한 주제 ID가 없습니다." }, { status: 400 });
   }
 
-  const result = revertScheduledTopics(topicIds);
+  const result = await revertScheduledTopics(topicIds);
   return NextResponse.json({
     reverted: result.reverted.length,
+    restored: result.restored,
     // 건너뛴 건은 사유 문장까지 내려보낸다 — 화면이 사유 표를 또 갖고 있으면
     // lib이 사유를 추가할 때 화면 문구가 조용히 낡는다.
     skipped: result.skipped.map((item) => ({

@@ -109,7 +109,7 @@ function isRestDay(day: Date): boolean {
   return day.getDay() === restDow;
 }
 
-export function planAndPersistSchedules(now: Date = new Date()): ScheduleResult {
+export function planAndPersistSchedules(now: Date = new Date(), readyDraftIds?: readonly number[]): ScheduleResult {
   const conn = db();
   const settings = readScheduleSettings();
 
@@ -119,10 +119,19 @@ export function planAndPersistSchedules(now: Date = new Date()): ScheduleResult 
       `SELECT d.id as draft_id, d.topic_id, t.category
        FROM drafts d
        JOIN topics t ON t.id = d.topic_id
-       WHERE t.status = 'review_done'
+        WHERE t.status = 'review_done'
+          AND d.id = (SELECT MAX(current.id) FROM drafts current WHERE current.topic_id = t.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM publish_schedules ps JOIN drafts registered ON registered.id = ps.draft_id
+            WHERE registered.topic_id = t.id AND ps.status IN ('pending', 'processing', 'submitted', 'submitted_unverified')
+          )
        ORDER BY d.id ASC`
     )
     .all() as DraftToSchedule[];
+  if (readyDraftIds !== undefined) {
+    const allowed = new Set(readyDraftIds);
+    drafts.splice(0, drafts.length, ...drafts.filter((draft) => allowed.has(draft.draft_id)));
+  }
 
   if (drafts.length === 0) {
     return { scheduled: 0, remaining: 0, startedFrom: now.toISOString() };
@@ -145,7 +154,7 @@ export function planAndPersistSchedules(now: Date = new Date()): ScheduleResult 
   const deleteOldPending = conn.prepare(
     `DELETE FROM publish_schedules
      WHERE draft_id = ?
-       AND status IN ('pending', 'processing', 'failed', 'submitted_unverified')`
+        AND status = 'failed'`
   );
   const insertSchedule = conn.prepare(
     // `created_at`을 명시한다 — 생략하면 예약 행만 UTC가 되어 "언제 잡힌 예약인가"가
@@ -182,7 +191,7 @@ export function planAndPersistSchedules(now: Date = new Date()): ScheduleResult 
   };
 }
 
-export function previewSchedules(now: Date = new Date()): SchedulePreviewResult {
+export function previewSchedules(now: Date = new Date(), readyDraftIds?: readonly number[]): SchedulePreviewResult {
   const conn = db();
   const settings = readScheduleSettings();
   const drafts = conn
@@ -190,10 +199,19 @@ export function previewSchedules(now: Date = new Date()): SchedulePreviewResult 
       `SELECT d.id as draft_id, d.topic_id, d.title, t.category
        FROM drafts d
        JOIN topics t ON t.id = d.topic_id
-       WHERE t.status = 'review_done'
+        WHERE t.status = 'review_done'
+          AND d.id = (SELECT MAX(current.id) FROM drafts current WHERE current.topic_id = t.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM publish_schedules ps JOIN drafts registered ON registered.id = ps.draft_id
+            WHERE registered.topic_id = t.id AND ps.status IN ('pending', 'processing', 'submitted', 'submitted_unverified')
+          )
        ORDER BY d.id ASC`
     )
     .all() as DraftToPreview[];
+  if (readyDraftIds !== undefined) {
+    const allowed = new Set(readyDraftIds);
+    drafts.splice(0, drafts.length, ...drafts.filter((draft) => allowed.has(draft.draft_id)));
+  }
 
   if (drafts.length === 0) {
     return { scheduled: [], remaining: 0, startedFrom: now.toISOString() };
@@ -467,4 +485,3 @@ function dayIntervalHash(day: Date, intervalIndex: number): number {
   );
   return Math.abs(ordinal * 2_654_435_761 + intervalIndex * 40_503) % 100_003;
 }
-

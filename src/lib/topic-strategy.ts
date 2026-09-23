@@ -71,8 +71,9 @@ export interface TopicStrategyResult {
 export type TopicStrategyKind = "trend" | "longtail" | "evergreen" | "experiment";
 
 export interface TopicCompetitionSignal {
-  opportunityScore: number;
+  opportunityScore: number | null;
   summary: string;
+  status?: "assessed" | "insufficient" | "unavailable";
 }
 
 // 성과확장형이 갖던 15%는 트렌드·롱테일이 나눠 받았다 — 성과 키워드는 결국 "이미 반응이 있던
@@ -143,11 +144,9 @@ export function inferTopicIntent(title: string, keyword: string | null | undefin
 }
 
 export function inferTopicCluster(title: string, keyword: string | null | undefined): string {
-  let base = (keyword?.trim() || title.trim()).replace(/[,.!?~·]/g, " ").replace(/\s+/g, " ");
-  for (const word of CLUSTER_STOPWORDS) {
-    base = base.replaceAll(word, " ");
-  }
-  base = base.replace(/\s+/g, " ").trim();
+  // 복합명사 내부의 '금리'·'공제'까지 지우면 기준금리와 인적공제가 다른 소재로 잘린다.
+  const base = (keyword?.trim() || title.trim()).replace(/[,.!?~·]/g, " ")
+    .split(/\s+/).filter((word) => !CLUSTER_STOPWORDS.includes(word)).join(" ").trim();
   return base.split(" ").slice(0, 3).join(" ") || title.trim().split(/\s+/).slice(0, 2).join(" ");
 }
 
@@ -155,6 +154,15 @@ function includesSignal(haystack: string, needle: string): boolean {
   const h = haystack.replace(/\s+/g, "").toLowerCase();
   const n = needle.replace(/\s+/g, "").toLowerCase();
   return n.length >= 2 && (h.includes(n) || n.includes(h));
+}
+
+// 채택 점수와 저장할 발견 단서가 서로 다른 검색어를 보지 않게 같은 매칭을 사용한다.
+export function matchedTopicSignals(input: { title: string; keyword: string | null; trends: TopicSignal[]; longtails: string[] }) {
+  const haystack = `${input.title} ${input.keyword ?? ""}`;
+  return {
+    discoveries: input.trends.filter((item) => includesSignal(haystack, item.text)),
+    autocompleteHit: input.longtails.find((keyword) => includesSignal(haystack, keyword)),
+  };
 }
 
 function clampScore(n: number): number {
@@ -173,19 +181,19 @@ export function scoreTopicSuggestion(input: {
 }): TopicStrategyResult {
   const intent = inferTopicIntent(input.title, input.keyword);
   const cluster = inferTopicCluster(input.title, input.keyword);
-  const haystack = `${input.title} ${input.keyword ?? ""}`;
-
-  const trendHit = input.trends.find((t) => includesSignal(haystack, t.text));
-  const autocompleteHit = input.longtails.find((k) => includesSignal(haystack, k));
+  const { discoveries, autocompleteHit } = matchedTopicSignals(input);
+  const trendHit = discoveries.find((t) => t.source === "naver-news" ||
+    ((t.source === "datalab-trend" || t.source === "google") && t.meta?.includes("급상승")));
 
   let score = 50;
   const sources: string[] = [];
   const reasons: string[] = [];
 
-  if (trendHit) {
-    score += trendHit.meta?.includes("급상승") ? 18 : 12;
-    sources.push(trendHit.source ?? "trend");
-    reasons.push(trendHit.meta ? `트렌드: ${trendHit.text} (${trendHit.meta})` : `트렌드: ${trendHit.text}`);
+  if (trendHit) score += trendHit.source === "naver-news" ? 12 : 18;
+  for (const hit of discoveries.filter((item, index) => discoveries.findIndex((other) => other.source === item.source) === index)) {
+    sources.push(hit.source ?? "trend");
+    const label = hit.source === "naver-news" ? "뉴스 소재 연관" : hit.source === "searchad" ? "검색광고 연관어" : "검색 추이·연관어";
+    reasons.push(`${label}: ${hit.text}${hit.meta ? ` (${hit.meta})` : ""}`);
   }
   if (autocompleteHit) {
     score += 12;
@@ -195,7 +203,7 @@ export function scoreTopicSuggestion(input: {
   if (intent !== "general") score += 8;
   if (input.rationale?.trim()) score += 4;
 
-  if (input.competition) {
+  if (input.competition?.status === "assessed" && input.competition.opportunityScore !== null) {
     score += Math.round((input.competition.opportunityScore - 50) * 0.35);
     reasons.push(input.competition.summary);
   }
@@ -230,7 +238,7 @@ function classifyTopicStrategy(input: {
   intent: TopicIntent;
   competition: TopicCompetitionSignal | null;
 }): TopicStrategyKind {
-  if (input.trend && (input.competition?.opportunityScore ?? 50) >= 35) return "trend";
+  if (input.trend) return "trend";
   if (input.autocomplete && input.intent !== "general") return "longtail";
   if (input.intent === "outlook" || input.intent === "impact") return "experiment";
   return "evergreen";
@@ -243,6 +251,39 @@ export type PerCategoryLimit = number | Readonly<Record<string, number>>;
 export function resolveCategoryLimit(limit: PerCategoryLimit, category: string): number {
   const raw = typeof limit === "number" ? limit : limit[category] ?? 0;
   return Math.max(0, Math.floor(raw));
+}
+
+// 카테고리별 선별 순위는 유지하고 한 바퀴에 한 건씩 채택한다. 같은 차례라면 최근 추천이
+// 적은 카테고리부터 고른다. 전체 상한이 1이어도 매번 입력의 첫 카테고리만 뽑지 않는다.
+export function limitTopicPortfolio<T extends { category: string }>(
+  items: readonly T[],
+  totalLimit?: number,
+  recentCounts: Readonly<Record<string, number>> = {}
+): T[] {
+  if (totalLimit === undefined) return [...items];
+  if (!Number.isSafeInteger(totalLimit) || totalLimit < 0) throw new Error("추천 전체 상한이 올바르지 않습니다.");
+  const buckets = new Map<string, T[]>();
+  for (const item of items) {
+    const bucket = buckets.get(item.category) ?? [];
+    bucket.push(item);
+    buckets.set(item.category, bucket);
+  }
+  const categories = [...buckets.keys()].sort((a, b) =>
+    (recentCounts[a] ?? 0) - (recentCounts[b] ?? 0) || a.localeCompare(b)
+  );
+  const selected: T[] = [];
+  for (let round = 0; selected.length < totalLimit; round++) {
+    let added = false;
+    for (const category of categories) {
+      const item = buckets.get(category)![round];
+      if (!item) continue;
+      selected.push(item);
+      added = true;
+      if (selected.length === totalLimit) break;
+    }
+    if (!added) break;
+  }
+  return selected;
 }
 
 export function selectTopicPortfolio<T extends { category: string; strategy: TopicStrategyKind; score: number }>(

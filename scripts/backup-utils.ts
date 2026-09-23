@@ -9,6 +9,10 @@ import { localServerPort } from "../src/lib/local-server";
 const DATABASE_PATH = "data/studio.db";
 const ASSET_PATHS = [
   "data/thumbnails",
+  "data/content-repairs",
+  "data/content-recoveries",
+  "data/acceptance-reviews",
+  "data/brand",
   "data/naver-category-map.json",
   ".playwright-session/naver.json",
 ] as const;
@@ -61,7 +65,24 @@ export async function createProjectBackup(options: {
       }
       const destination = path.join(backupDir, relative);
       await fs.mkdir(path.dirname(destination), { recursive: true });
-      await fs.cp(source, destination, { recursive: true, force: true, errorOnExist: false });
+      if (relative === "data/brand") {
+        // 최신 포인터를 먼저 고정한다. 복사 중 새 내보내기가 끝나도 불변 묶음과 짝이 어긋나지 않는다.
+        const pointer = await readBrandPointer(source);
+        await fs.cp(source, destination, {
+          recursive: true, force: true, errorOnExist: false,
+          filter: (entry) => entry !== path.join(source, "latest.json")
+            && !(path.dirname(entry) === source && path.basename(entry).startsWith(".export-")),
+        });
+        if (pointer) {
+          await fs.cp(path.join(source, pointer.directory), path.join(destination, pointer.directory), {
+            recursive: true, force: true, errorOnExist: false,
+          });
+          await fs.writeFile(path.join(destination, "latest.json"), pointer.bytes);
+        }
+        await verifyBrandBackup(destination);
+      } else {
+        await fs.cp(source, destination, { recursive: true, force: true, errorOnExist: false });
+      }
     }
 
     const manifest: BackupManifest = {
@@ -110,6 +131,7 @@ export async function verifyProjectBackup(backupDir: string): Promise<BackupMani
   const databasePath = path.join(backupDir, DATABASE_PATH);
   if (!(await exists(databasePath))) throw new Error("백업에 data/studio.db가 없습니다.");
   assertDatabaseIntegrity(databasePath);
+  await verifyBrandBackup(path.join(backupDir, "data", "brand"));
   return manifest;
 }
 
@@ -263,16 +285,53 @@ async function describeFiles(root: string): Promise<ManifestFile[]> {
   return files;
 }
 
-async function listFiles(root: string): Promise<string[]> {
+async function listFiles(root: string, manifestRoot = root): Promise<string[]> {
   const result: string[] = [];
   const entries = await fs.readdir(root, { withFileTypes: true });
   for (const entry of entries) {
-    if (entry.name === "manifest.json") continue;
+    if (root === manifestRoot && entry.name === "manifest.json") continue;
     const target = path.join(root, entry.name);
-    if (entry.isDirectory()) result.push(...await listFiles(target));
+    if (entry.isDirectory()) result.push(...await listFiles(target, manifestRoot));
     else if (entry.isFile()) result.push(target);
   }
   return result.sort();
+}
+
+async function readBrandPointer(root: string): Promise<{ bytes: Buffer; id: string; directory: string } | null> {
+  const bytes = await fs.readFile(path.join(root, "latest.json")).catch((error: NodeJS.ErrnoException) => {
+    // 포인터가 없던 구버전 브랜드 루트는 기존 파일만 그대로 보관한다.
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (bytes === null) return null;
+  const pointer = JSON.parse(bytes.toString("utf8")) as { schemaVersion?: number; id?: string; directory?: string } | null;
+  if (pointer?.schemaVersion !== 1 || typeof pointer.id !== "string" || pointer.id.length !== 36
+    || !/^[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}$/i.test(pointer.id)
+    || pointer.directory !== `exports/${pointer.id}`) {
+    throw new Error("브랜드 최신 포인터의 내보내기 경로가 올바르지 않습니다.");
+  }
+  return { bytes, id: pointer.id, directory: pointer.directory };
+}
+
+async function verifyBrandBackup(root: string): Promise<void> {
+  const pointer = await readBrandPointer(root);
+  if (!pointer) return;
+  const directory = path.join(root, pointer.directory);
+  const manifest = JSON.parse(await fs.readFile(path.join(directory, "manifest.json"), "utf8")) as {
+    schemaVersion?: number; id?: string; files?: Record<string, { size?: number; sha256?: string }>;
+  } | null;
+  if (manifest?.schemaVersion !== 1 || manifest.id !== pointer.id || !manifest.files) {
+    throw new Error("브랜드 최신 포인터와 내보내기 manifest가 일치하지 않습니다.");
+  }
+  for (const name of ["profile.png", "title-pc.png", "cover-mobile.png", "profile-intro.txt"]) {
+    const file = manifest.files[name];
+    const filePath = path.join(directory, name);
+    const stat = await fs.stat(filePath).catch(() => null);
+    if (!stat?.isFile() || stat.size === 0 || !file || stat.size !== file.size
+      || (await sha256(filePath)) !== file.sha256) {
+      throw new Error(`브랜드 내보내기 파일이 없거나 checksum이 일치하지 않습니다: ${name}`);
+    }
+  }
 }
 
 async function sha256(filePath: string): Promise<string> {

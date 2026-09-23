@@ -1,14 +1,10 @@
 import { inferTopicIntent } from "./topic-strategy";
 import { DESKTOP_UA_FALLBACK } from "./browser-ua";
+import { MIN_BLOG_TITLE_SAMPLE, type BlogCompetitionResult } from "./recommendation-signals";
+
+export type { BlogCompetitionResult } from "./recommendation-signals";
 
 const SEARCH_TIMEOUT = 5_000;
-
-export interface BlogCompetitionResult {
-  query: string;
-  titles: string[];
-  opportunityScore: number; // 높을수록 경쟁이 덜하거나 각도 차별화 여지가 큼
-  summary: string;
-}
 
 function stripTags(s: string): string {
   return s
@@ -54,20 +50,24 @@ export function scoreBlogCompetition(input: {
   title: string;
   keyword: string | null;
   titles: string[];
+  fetchedAt?: string | null;
 }): BlogCompetitionResult {
-  if (input.titles.length === 0) {
+  const topTitles = [...new Set(input.titles.map((title) => title.trim()).filter(Boolean))].slice(0, 10);
+  if (topTitles.length < MIN_BLOG_TITLE_SAMPLE) {
     return {
       query: input.query,
-      titles: [],
-      opportunityScore: 50,
-      summary: "경쟁 확인 실패: 검색 결과 제목을 읽지 못함",
+      titles: topTitles,
+      opportunityScore: null,
+      summary: `블로그 제목 표본 부족: ${topTitles.length}개 추출, 중복 정도를 판단하지 않음`,
+      status: "insufficient",
+      sampleCount: topTitles.length,
+      fetchedAt: input.fetchedAt ?? null,
     };
   }
 
   const queryNorm = normalize(input.query);
   const titleNorm = normalize(input.title);
   const intent = inferTopicIntent(input.title, input.keyword);
-  const topTitles = input.titles.slice(0, 10);
 
   let exactKeywordMatches = 0;
   let sameIntentMatches = 0;
@@ -76,13 +76,12 @@ export function scoreBlogCompetition(input: {
   for (const title of topTitles) {
     const n = normalize(title);
     if (queryNorm && n.includes(queryNorm)) exactKeywordMatches++;
-    if (inferTopicIntent(title, input.query) === intent) sameIntentMatches++;
+    // 조회어를 제목마다 붙이면 결과에 없는 의도까지 같은 것으로 세게 된다.
+    if (intent !== "general" && inferTopicIntent(title, null) === intent) sameIntentMatches++;
     if (titleNorm && (n.includes(titleNorm) || titleNorm.includes(n))) nearTitleMatches++;
   }
 
   let score = 58;
-  if (topTitles.length <= 3) score += 18;
-  else if (topTitles.length <= 6) score += 8;
   score -= Math.min(24, exactKeywordMatches * 4);
   score -= Math.min(20, sameIntentMatches * 3);
   score -= Math.min(18, nearTitleMatches * 9);
@@ -93,13 +92,21 @@ export function scoreBlogCompetition(input: {
     query: input.query,
     titles: topTitles,
     opportunityScore,
-    summary: `경쟁 ${level}: 상위 ${topTitles.length}개 중 키워드일치 ${exactKeywordMatches}, 의도일치 ${sameIntentMatches}`,
+    summary: `블로그 제목 중복 참고 ${level}: 추출 ${topTitles.length}개 중 키워드일치 ${exactKeywordMatches}, 의도일치 ${sameIntentMatches} (검색 경쟁도 아님)`,
+    status: "assessed",
+    sampleCount: topTitles.length,
+    fetchedAt: input.fetchedAt ?? null,
   };
 }
 
-export async function fetchBlogCompetition(query: string, title: string, keyword: string | null): Promise<BlogCompetitionResult | null> {
+export async function fetchBlogCompetition(query: string, title: string, keyword: string | null): Promise<BlogCompetitionResult> {
   const q = query.trim();
-  if (!q) return null;
+  const fetchedAt = q ? new Date().toISOString() : null;
+  const unavailable = (detail: string): BlogCompetitionResult => ({
+    query: q, titles: [], opportunityScore: null, summary: `블로그 제목 확인 불가: ${detail}`,
+    status: "unavailable", sampleCount: 0, fetchedAt,
+  });
+  if (!q) return unavailable("검색어 없음");
   try {
     const url = `https://search.naver.com/search.naver?where=blog&sm=tab_jum&query=${encodeURIComponent(q)}`;
     const res = await fetch(url, {
@@ -109,11 +116,11 @@ export async function fetchBlogCompetition(query: string, title: string, keyword
       },
       signal: AbortSignal.timeout(SEARCH_TIMEOUT),
     });
-    if (!res.ok) return null;
+    if (!res.ok) return unavailable(`HTTP ${res.status}`);
     const html = await res.text();
     const titles = extractBlogSearchTitles(html);
-    return scoreBlogCompetition({ query: q, title, keyword, titles });
+    return scoreBlogCompetition({ query: q, title, keyword, titles, fetchedAt });
   } catch {
-    return null;
+    return unavailable("요청 또는 응답 처리 실패");
   }
 }

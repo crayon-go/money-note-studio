@@ -1,4 +1,4 @@
-// 서술 각도 프로필. 같은 소재를 매번 다른 각도로 붙잡게 만드는 로테이션 어휘다.
+// 서술 각도 프로필. 편집 참고와 기존 청사진 기록에 쓰며 작가의 필수 목차는 아니다.
 //
 // 이 파일은 `experience-archetypes.ts`를 대체한다. 이전 버전은 **필자가 겪은 경험 유형**
 // (`첫시도`·`실패후조정`·`가족반응`)을 지시하고 초안에 1인칭 경험 장면을 요구했다. 생활건강
@@ -7,7 +7,7 @@
 //
 // 그래서 프로필의 내용이 뒤집혔다: "무엇을 겪었다고 쓸까"가 아니라 **"무엇을 근거로 무엇을
 // 설명할까"**다. 1인칭을 요구하는 항목은 전부 사라졌고, 대신 `sourceAxes`(어떤 공식 자료를
-// 딛는가)와 `commentDirection`(한줄 코멘트에서 어디까지 말하는가)이 들어왔다.
+// 딛는가)와 `commentDirection`(해석의 범위)이 들어왔다. 저장된 도입·결말 지시는 작가에게 강제하지 않는다.
 //
 // DB 컬럼 이름은 여전히 `experience_archetype`이다 — v2 마이그레이션이 NOT NULL + CHECK로
 // 고정하고 세 개의 validator가 이름으로 참조하므로 개명에 v4 마이그레이션이 필요하다.
@@ -17,7 +17,7 @@ import type { TopicIntent } from "./topic-strategy";
 
 export type NarrativeArchetypeId = typeof NARRATIVE_ARCHETYPES[number];
 
-// 글이 끝날 때 독자가 들고 가는 것. 한줄 코멘트의 어법을 여기가 정한다.
+// 자료를 해석하는 관점의 분류. 특정 결말이나 어법을 강제하지 않는다.
 export type NarrativeStance =
   | "확정" // 발표·시행으로 사실이 정해진 사안
   | "해석" // 사실은 확정, 의미는 갈리는 사안
@@ -187,21 +187,16 @@ export function resolveNarrativePlan(input: {
 // `targetChars`는 이제 분량 계약이 아니라 본문 이미지 장수 산정용 기준값이라
 // (`topic-universe.ts` 위쪽 주석) 프롬프트에 들어갈 이유가 없다. 인자에서 아예
 // 지운 이유는, 남겨두면 다음 사람이 "받아놓고 안 쓰네"라며 줄을 되살리기 때문이다.
-export function buildNarrativePrompt(plan: NarrativePlan, contract: { totalImages: number }): string {
+export function buildNarrativePrompt(plan: NarrativePlan): string {
   return [
-    "[서술 각도 필수 계약]",
+    "[서술 각도 참고]",
     `서술 각도: ${plan.profile.label} (${plan.archetype})`,
-    `도입: ${plan.profile.introDirection}`,
-    `본문 논지 1: ${plan.profile.bodyAngles[0]}`,
-    `본문 논지 2: ${plan.profile.bodyAngles[1]}`,
+    "배정된 각도는 선택지이지 목차가 아닙니다. 독자 질문과 확보한 원문에 맞지 않으면 사용하지 않습니다.",
     // 이 문장이 이 파일에서 가장 하중을 받는다. 이전 버전은 여기서 정확히 반대로
     // ("반드시 화자의 직접 경험 장면을 포함한다") 지시했고, 그 결과가 지어낸 수치였다.
     "화자 규칙(필수): 필자는 관찰자·해설자입니다. `저는`·`제가`·`직접 해보니`·`가입해봤습니다` 같은 1인칭 경험 서술을 쓰지 않습니다. 겪지 않은 일을 겪은 것처럼 쓰면 초안을 폐기합니다.",
-    `근거 축(필수): ${plan.profile.sourceAxes.join(", ")} — 각 항목을 본문에서 실제 자료 이름·기관·시점과 함께 밝힙니다.`,
-    `한줄 코멘트: ${plan.profile.commentDirection}`,
-    `견해 위치: 판단은 "한줄 코멘트." 한 문장에만 담습니다. 본문은 사실과 근거로만 갑니다. 태도는 "${plan.stance}"입니다.`,
+    `확인 관점 참고: ${plan.profile.sourceAxes.join(", ")} — 질문에 필요한 항목만 사용하며 필수 근거는 원문 근거 계약이 정합니다.`,
     `쓰지 않을 표현: ${plan.profile.avoidPhrases.join(" / ")}`,
-    `이미지 계약: 발행 단계에서 분량에 맞춰 총 ${contract.totalImages}장(대표 1장 + 본문)이 자동으로 붙습니다. 본문에는 이미지 문법도, 이미지를 가리키는 표현도 쓰지 않습니다.`,
   ].join("\n");
 }
 
@@ -241,9 +236,8 @@ export function buildNarrativeMetadata(plan: NarrativePlan, structure: Structure
 // `겪었`·`겪어`는 어미만으로 잡지 않는다 — "2008년 위기를 겪었던 투자자들", "외환위기를
 // 겪어 온 세대"는 `과거사례` 각도의 정상 문장이고 오히려 권장하는 서술이다. `겪어봤`처럼
 // 경험 어미가 붙은 형태만 센다.
-// export하는 이유: `content-quality.ts`가 Blueprint 없는 초안을 채점할 때 같은 규칙을 써야
-// 한다. 예전에는 그쪽이 축약본을 따로 갖고 있었고, 그래서 **같은 본문이 경로에 따라 다른
-// 판정**을 받았다(축약본에는 경계 가드가 없어 오탐까지 달랐다).
+// export하는 이유: `content-prohibitions.ts`가 검토 완료·발행 전 완성 원고를 같은 규칙으로
+// 검사한다. 경로별 축약본을 만들지 않고 명확한 독자 안내와 일반 서술만 문맥으로 구분한다.
 export const FABRICATED_EXPERIENCE_RE = new RegExp(
   [
     // 1인칭 주어·소유격: 앞이 한글이 아니어야 한다(합성어 내부 오탐 차단)
@@ -272,4 +266,4 @@ export const IMAGE_POINTING_RE =
 // **채점이 아니라 금지**다 — 지어낸 1인칭 경험과 없는 이미지를 가리키는 표현은 허위
 // 정보이고(이번 리셋의 출발점), 프롬프트가 같은 규칙을 명시한다(`anthropic.ts` §
 // "1인칭 경험을 쓰지 않는다"). 테스트가 프로필 문구·프롬프트 자체에 이 표현이 섞여
-// 들어가지 않는지 확인하는 데 쓴다.
+// 들어가지 않는지 확인하며, `content-prohibitions.ts`는 완성 원고의 발행도 막는다.

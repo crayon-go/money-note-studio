@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 export interface ShellStatus {
   session: "none" | "stale" | "present";
   sessionAgeDays: number | null;
-  publishToday: { total: number; done: number; failed: number };
+  publishToday: { total: number; done: number; unverified: number; failed: number };
   reviewDoneCount: number;
   neighbor: { today: number; cap: number };
   autopilotEnabled: boolean;

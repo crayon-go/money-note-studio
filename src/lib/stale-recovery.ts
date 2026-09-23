@@ -1,8 +1,8 @@
 // 서버 기동 시 멈춘 작업 상태 자동 복구.
 // 과거에는 대시보드 '복구' 버튼(/api/recovery/stale)으로 수동 실행했으나,
 // 버튼 제거 후 instrumentation.ts에서 기동 1회 자동 실행으로 이전했다.
-// 기동 직후에는 job registry가 비어 있으므로 drafting/thumbnailing/processing
-// 상태는 전부 orphan이다 — 살아있는 job 확인 없이 되돌려도 안전하다.
+// 글 생성 상태와 달리 발행 processing은 원격 등록 여부를 모른다.
+// CLI가 별도 프로세스에서 실행 중일 수도 있으므로 자동 재등록 대기로 되돌리지 않는다.
 import { db } from "./db";
 import { logOperation } from "./operation-log";
 
@@ -60,7 +60,7 @@ export function recoverStaleStateOnBoot(): { recoveredTopics: number; recoveredS
 
   const updateSchedule = conn.prepare(
     `UPDATE publish_schedules
-     SET status = 'pending', error_message = NULL
+     SET status = 'submitted_unverified', error_message = '실행 중단 또는 별도 실행 중입니다. 네이버 등록 여부를 직접 확인해주세요.'
      WHERE id = ? AND status = 'processing'`
   );
   for (const item of schedules) {
@@ -68,10 +68,10 @@ export function recoverStaleStateOnBoot(): { recoveredTopics: number; recoveredS
     logOperation({
       kind: "publish",
       status: "warn",
-      message: `서버 기동: stale 발행 processing 상태 자동 복구: ${item.title}`,
+      message: `서버 기동: 발행 등록 여부 직접 확인 필요: ${item.title}`,
       draftId: item.draft_id,
       scheduleId: item.id,
-      detail: { from: "processing", to: "pending", scheduledAt: item.scheduled_at },
+      detail: { from: "processing", to: "submitted_unverified", scheduledAt: item.scheduled_at },
     });
   }
 

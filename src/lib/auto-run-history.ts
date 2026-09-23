@@ -12,7 +12,7 @@
 
 import { db } from "./db";
 import type { JobEvent, NeighborJobKind } from "./job-registry";
-import { SQL_JULIAN_NOW, SQL_NOW } from "./kst";
+import { kstDateKey, kstStamp, SQL_JULIAN_NOW, SQL_NOW } from "./kst";
 
 /**
  * 이력에 남는 자동실행 종류. 이웃 job 종류 + 글 발행이다.
@@ -123,8 +123,7 @@ function parseLog(raw: string | null): AutoRunLogLine[] {
 }
 
 export function todayRunDate(): string {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return kstDateKey();
 }
 
 /** 예정 시각이 된 자동실행을 대기열에 넣는다. 반환값은 행 id. */
@@ -214,9 +213,22 @@ export function updateRunProgress(id: number, counts: Partial<AutoRunCounts>): v
  * 만든다) 끝날 때까지 기다리면 한 시간 넘게 "진행 중"만 보인다.
  */
 export function setRunLog(id: number, lines: AutoRunLogLine[]): void {
-  db()
-    .prepare("UPDATE auto_run_history SET log = ? WHERE id = ?")
-    .run(lines.length > 0 ? JSON.stringify(lines.slice(-KEY_LOG_LIMIT)) : null, id);
+  // 명시적인 스냅샷 교체다. 여러 작성자가 이어 쓰는 실행은 appendRunLog를 사용한다.
+  const bounded = lines.slice(-KEY_LOG_LIMIT).map((line) => ({ ...line, message: line.message.slice(0, 1000) }));
+  db().prepare("UPDATE auto_run_history SET log = ? WHERE id = ?")
+    .run(bounded.length ? JSON.stringify(bounded) : null, id);
+}
+
+/** SE3 세부 조작 대신 등록·복구·대기·중단의 주요 안내만 호출부에서 보낸다. */
+export function appendRunLog(id: number, message: string): void {
+  if (!message.trim()) return;
+  const conn = db();
+  conn.transaction(() => {
+    const row = conn.prepare("SELECT log FROM auto_run_history WHERE id = ?").get(id) as { log: string | null } | undefined;
+    const lines = parseLog(row?.log ?? null);
+    lines.push({ at: kstStamp(), message: message.trim() });
+    setRunLog(id, lines);
+  })();
 }
 
 /**
@@ -246,35 +258,30 @@ export function finishRun(
     status: Exclude<AutoRunRecordStatus, "queued" | "running">;
     counts?: AutoRunCounts;
     message?: string | null;
-    log?: AutoRunLogLine[];
+    log?: AutoRunLogLine[] | null;
   }
 ): void {
   const counts = input.counts ?? { target: null, visited: null, done: null };
-  db()
-    .prepare(
-      `UPDATE auto_run_history
-       SET status = ?,
-           finished_at = ${SQL_NOW},
-           duration_sec = CASE
-             WHEN started_at IS NULL THEN NULL
-             ELSE CAST(round((${SQL_JULIAN_NOW} - julianday(started_at)) * 86400) AS INTEGER)
-           END,
-           target_count = COALESCE(?, target_count),
-           visited_count = COALESCE(?, visited_count),
-           done_count = COALESCE(?, done_count),
-           message = ?,
-           log = ?
-       WHERE id = ?`
-    )
-    .run(
-      input.status,
-      counts.target,
-      counts.visited,
-      counts.done,
-      input.message ?? null,
-      input.log && input.log.length > 0 ? JSON.stringify(input.log) : null,
-      id
-    );
+  const conn = db();
+  conn.transaction(() => {
+    if (input.log !== undefined) setRunLog(id, input.log ?? []);
+    conn
+      .prepare(
+        `UPDATE auto_run_history
+         SET status = ?,
+             finished_at = ${SQL_NOW},
+             duration_sec = CASE
+               WHEN started_at IS NULL THEN NULL
+               ELSE CAST(round((${SQL_JULIAN_NOW} - julianday(started_at)) * 86400) AS INTEGER)
+             END,
+             target_count = COALESCE(?, target_count),
+             visited_count = COALESCE(?, visited_count),
+             done_count = COALESCE(?, done_count),
+             message = ?
+         WHERE id = ?`
+      )
+      .run(input.status, counts.target, counts.visited, counts.done, input.message ?? null, id);
+  })();
 }
 
 /**

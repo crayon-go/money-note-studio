@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, CircleSlash, Clock, Hourglass } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
@@ -32,21 +32,33 @@ export interface AutoRunStatusHook {
 export function useAutoRunStatus(): AutoRunStatusHook {
   const [status, setStatus] = useState<AutoRunStatusPayload | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mounted = useRef(false);
+  const requestId = useRef(0);
 
   const refresh = useCallback(() => {
+    if (!mounted.current) return;
+    const request = ++requestId.current;
     fetch("/api/neighbors/auto-run", { cache: "no-store" })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`현황을 불러오지 못했습니다 (${res.status})`))))
       .then((data: AutoRunStatusPayload) => {
+        if (!mounted.current || request !== requestId.current) return;
         setStatus(data);
         setError(null);
+        window.dispatchEvent(new CustomEvent("studio:auto-run-status", { detail: data }));
       })
-      .catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+      .catch((err: unknown) => {
+        if (mounted.current && request === requestId.current) setError(err instanceof Error ? err.message : String(err));
+      });
   }, []);
 
   useEffect(() => {
+    mounted.current = true;
     refresh();
     const timer = window.setInterval(refresh, POLL_MS);
-    return () => window.clearInterval(timer);
+    return () => {
+      mounted.current = false;
+      window.clearInterval(timer);
+    };
   }, [refresh]);
 
   return { status, error, refresh };
@@ -63,11 +75,12 @@ export function findAutoRun(
 // 표기 규칙 (두 화면 공통)
 // ---------------------------------------------------------------------
 
-/** DB의 "YYYY-MM-DD HH:MM:SS"에서 시:분만. 오늘 것만 보므로 날짜는 군더더기다. */
-export function clockLabel(value: string | null): string {
+/** 오늘 날짜가 명시된 경우에만 날짜를 생략한다. 과거·자정 넘긴 실행을 오늘로 보이지 않게 한다. */
+export function clockLabel(value: string | null, today?: string): string {
   if (!value) return "-";
   const match = /(\d{2}):(\d{2})/.exec(value);
-  return match ? `${match[1]}:${match[2]}` : value;
+  const date = /^(\d{4}-\d{2}-\d{2})/.exec(value)?.[1];
+  return match ? `${date && date !== today ? `${date} ` : ""}${match[1]}:${match[2]}` : value;
 }
 
 export function durationLabel(seconds: number | null): string {
@@ -91,8 +104,8 @@ const RUN_BADGE: Record<AutoRunRunView["status"], { label: string; tone: "ok" | 
   queued: { label: "대기", tone: "warn" },
   running: { label: "진행 중", tone: "info" },
   success: { label: "완료", tone: "ok" },
-  // 글 발행처럼 단계가 여러 개인 자동화에서 "글은 나갔는데 한 단계가 어긋난" 실행.
-  warn: { label: "일부 실패", tone: "warn" },
+  // 보류·확인 필요도 포함하므로 구체적인 원인은 이력의 message로 보여준다.
+  warn: { label: "확인 필요", tone: "warn" },
   failed: { label: "실패", tone: "fail" },
   cancelled: { label: "취소", tone: "warn" },
 };
@@ -163,7 +176,7 @@ export function AutoRunBoard({
         <Badge tone={enabledCount > 0 ? "ok" : "neutral"}>자동실행 {enabledCount}/{shown.length}개 켜짐</Badge>
         {runningCount > 0 && <Badge tone="info">진행 중 {runningCount}개</Badge>}
         {queuedCount > 0 && <Badge tone="warn">대기 {queuedCount}개</Badge>}
-        <Badge tone="neutral">오늘 완료 {doneToday}개</Badge>
+        <Badge tone="neutral">오늘 종료한 자동화 {doneToday}개</Badge>
         {status.busyLabel && <span>지금 네이버 작업: {status.busyLabel}</span>}
       </div>
 
@@ -182,19 +195,19 @@ export function AutoRunBoard({
 
             {run.live ? (
               <p className="tabular mt-1 text-[11px] text-info-fg">
-                {run.live.startedAt} 시작 · {durationLabel(run.live.elapsedSec)} 경과 ·{" "}
+                {clockLabel(run.live.startedAt, status.today)} 시작 · {durationLabel(run.live.elapsedSec)} 경과 ·{" "}
                 {run.countNoun} {run.live.done}
                 {run.live.target != null ? `/${run.live.target}` : ""}개
                 {run.live.visited != null ? ` · 확인 ${run.live.visited}개` : ""}
               </p>
             ) : run.state === "queued" ? (
               <p className="tabular mt-1 text-[11px] text-warn-fg">
-                {clockLabel(run.queuedAt)} 대기열 등록 — 앞 작업이 끝나면 시작합니다.
+                {clockLabel(run.queuedAt, status.today)} 대기열 등록 — 앞 작업이 끝나면 시작합니다.
               </p>
             ) : run.last ? (
               <p className="tabular mt-1 text-[11px] text-ink-mid">
                 <span className="font-semibold text-ink">{RUN_BADGE[run.last.status].label}</span>{" "}
-                {clockLabel(run.last.startedAt)} → {clockLabel(run.last.finishedAt)} (
+                실행일 {run.last.runDate} · {clockLabel(run.last.startedAt, status.today)} → {clockLabel(run.last.finishedAt, status.today)} (
                 {durationLabel(run.last.durationSec)}) · {countText(run.last, run.countNoun) || "결과 없음"}
                 {run.last.trigger === "manual" ? " · 직접 실행" : ""}
               </p>
@@ -202,8 +215,8 @@ export function AutoRunBoard({
               <p className="mt-1 text-[11px] text-ink-mid">아직 실행 기록이 없습니다.</p>
             )}
 
-            {run.last?.message && run.last.status !== "success" && (
-              <p className={cn("mt-1 text-[11px]", run.last.status === "failed" ? "text-fail-fg" : "text-warn-fg")}>
+            {run.last?.message && !run.live && run.state !== "queued" && (
+              <p className={cn("mt-1 text-[11px]", run.last.status === "failed" ? "text-fail-fg" : run.last.status === "success" ? "text-ink-mid" : "text-warn-fg")}>
                 {run.last.message}
               </p>
             )}
@@ -238,7 +251,7 @@ export function AutoRunHistory({ run }: { run: AutoRunKindStatus | undefined }) 
     <div className="mt-2 grid gap-2">
       {run.live && (
         <p className="tabular text-[11px] text-info-fg">
-          진행 중 · {run.live.startedAt} 시작 · {durationLabel(run.live.elapsedSec)} 경과 · {run.countNoun}{" "}
+          진행 중 · {clockLabel(run.live.startedAt)} 시작 · {durationLabel(run.live.elapsedSec)} 경과 · {run.countNoun}{" "}
           {run.live.done}
           {run.live.target != null ? `/${run.live.target}` : ""}개
         </p>
@@ -255,13 +268,13 @@ export function AutoRunHistory({ run }: { run: AutoRunKindStatus | undefined }) 
               {item.trigger === "auto" ? `자동 ${item.scheduledAt ?? ""}` : "직접 실행"}
             </span>
             <span>
-              {clockLabel(item.startedAt)} → {clockLabel(item.finishedAt)}
+              실행일 {item.runDate} · {clockLabel(item.startedAt)} → {clockLabel(item.finishedAt)}
             </span>
             <span>({durationLabel(item.durationSec)})</span>
             {countText(item, run.countNoun) && <span>{countText(item, run.countNoun)}</span>}
             {item.keyword && <span>키워드 {item.keyword}</span>}
-            {item.message && item.status !== "success" && (
-              <span className={item.status === "failed" ? "text-fail-fg" : "text-warn-fg"}>{item.message}</span>
+            {item.message && (
+              <span className={item.status === "failed" ? "text-fail-fg" : item.status === "success" ? "text-ink-mid" : "text-warn-fg"}>{item.message}</span>
             )}
           </li>
         ))}

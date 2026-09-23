@@ -19,15 +19,20 @@
 
 import { db } from "./db";
 import { logOperation } from "./operation-log";
+import { draftImageIntegrityIssues, reviewCompletionIssues } from "./topic-state";
+import { currentDraftImageOperation } from "./draft-image-lock";
+import { getJob, jobKey } from "./job-registry";
+import { SQL_JULIAN_NOW } from "./kst";
 
 /** 되돌리지 못한 이유. 화면이 그대로 보여주므로 사용자가 읽을 문장은 아래 표에 둔다. */
-export type RevertSkipReason = "not-found" | "not-scheduled" | "registered" | "in-flight";
+export type RevertSkipReason = "not-found" | "not-scheduled" | "registered" | "in-flight" | "unknown-status";
 
 export const REVERT_SKIP_LABELS: Readonly<Record<RevertSkipReason, string>> = {
   "not-found": "주제를 찾을 수 없습니다.",
-  "not-scheduled": "예약 등록됨 상태가 아닙니다.",
+  "not-scheduled": "예약 상태가 아닙니다.",
   registered: "네이버에 등록된 예약입니다. 되돌리면 같은 글이 두 번 발행됩니다.",
-  "in-flight": "지금 네이버에 등록하는 중입니다.",
+  "in-flight": "현재 등록·작성·이미지·복구 작업이 실행 중입니다. 작업이 끝난 뒤 다시 확인해 주세요.",
+  "unknown-status": "예약 상태를 확인할 수 없어 되돌리지 않았습니다.",
 };
 
 export interface RevertSkip {
@@ -40,6 +45,7 @@ export interface RevertScheduledResult {
   /** 되돌린 토픽 id. 화면은 이 길이만 세면 된다. */
   reverted: number[];
   skipped: RevertSkip[];
+  restored: { id: number; title: string; status: "review" | "review_done"; reasons: string[] }[];
 }
 
 interface TopicRow {
@@ -61,11 +67,21 @@ interface TopicRow {
  * 되돌리기가 규칙을 따로 갖지 않게 하려는 것이고, 그래서 트랜잭션도 한 번이다(일부만
  * 되돌아간 중간 상태가 남지 않는다).
  */
-export function revertScheduledTopics(topicIds: readonly number[]): RevertScheduledResult {
+export async function revertScheduledTopics(topicIds: readonly number[]): Promise<RevertScheduledResult> {
   const conn = db();
   const ids = [...new Set(topicIds)].filter((id) => Number.isSafeInteger(id) && id > 0);
-  const result: RevertScheduledResult = { reverted: [], skipped: [] };
+  const result: RevertScheduledResult = { reverted: [], skipped: [], restored: [] };
   if (ids.length === 0) return result;
+
+  const imageChecks = new Map<number, { snapshot: string; reasons: string[] }>();
+  const imageSnapshot = (id: number) => conn.prepare(`SELECT d.*, dbi.payload FROM drafts d
+    LEFT JOIN draft_body_images dbi ON dbi.draft_id=d.id WHERE d.topic_id=? ORDER BY d.id DESC LIMIT 1`)
+    .get(id) as { id: number } | undefined;
+  for (const id of ids) {
+    const draft = imageSnapshot(id);
+    imageChecks.set(id, { snapshot: JSON.stringify(draft) ?? "",
+      reasons: draft ? await draftImageIntegrityIssues(draft.id) : ["초안이 없습니다."] });
+  }
 
   const selectTopic = conn.prepare(
     `SELECT t.id, t.title, t.status,
@@ -80,7 +96,8 @@ export function revertScheduledTopics(topicIds: readonly number[]): RevertSchedu
     `DELETE FROM publish_schedules
       WHERE draft_id IN (SELECT id FROM drafts WHERE topic_id = ?)`
   );
-  const updateTopic = conn.prepare(`UPDATE topics SET status = 'review_done' WHERE id = ?`);
+  const updateTopic = conn.prepare(`UPDATE topics SET status = ? WHERE id = ?`);
+  const contentHolds: { topicId: number; reasons: string[] }[] = [];
 
   const targets: number[] = [];
   for (const id of ids) {
@@ -98,8 +115,16 @@ export function revertScheduledTopics(topicIds: readonly number[]): RevertSchedu
       result.skipped.push({ topicId: id, title: row.title, reason: "registered" });
       continue;
     }
-    if (statuses.includes("processing")) {
+    const draftIds = conn.prepare("SELECT id FROM drafts WHERE topic_id=?").all(id) as { id: number }[];
+    const activeRecovery = conn.prepare(`SELECT 1 FROM recovery_sessions WHERE topic_id=? AND owner_token IS NOT NULL
+      AND status='running' AND julianday(lease_until) > ${SQL_JULIAN_NOW} LIMIT 1`).get(id);
+    if (statuses.includes("processing") || getJob(jobKey("draft", id))?.status === "running" || activeRecovery ||
+        draftIds.some((draft) => currentDraftImageOperation(draft.id) || getJob(jobKey("thumbnails", draft.id))?.status === "running")) {
       result.skipped.push({ topicId: id, title: row.title, reason: "in-flight" });
+      continue;
+    }
+    if (statuses.length === 0 || statuses.some((status) => status !== "pending" && status !== "failed")) {
+      result.skipped.push({ topicId: id, title: row.title, reason: "unknown-status" });
       continue;
     }
     targets.push(id);
@@ -109,7 +134,16 @@ export function revertScheduledTopics(topicIds: readonly number[]): RevertSchedu
     conn.transaction((list: number[]) => {
       for (const id of list) {
         deleteSchedules.run(id);
-        updateTopic.run(id);
+        // 예약 시각을 걷어낸 현재 원고를 같은 검토 게이트로 확인한다. 이미지도 빠뜨리지 않는다.
+        const checked = imageChecks.get(id)!;
+        const reasons = [...new Set([...reviewCompletionIssues(id), ...checked.reasons,
+          ...((JSON.stringify(imageSnapshot(id)) ?? "") === checked.snapshot ? [] :
+            ["검사 중 원고·이미지가 바뀌었습니다. 다시 확인해 주세요."])])];
+        const status = reasons.length > 0 ? "review" : "review_done";
+        updateTopic.run(status, id);
+        const row = selectTopic.get(id) as TopicRow;
+        result.restored.push({ id, title: row.title, status, reasons });
+        if (reasons.length > 0) contentHolds.push({ topicId: id, reasons });
       }
     })(targets);
     result.reverted = targets;
@@ -120,12 +154,14 @@ export function revertScheduledTopics(topicIds: readonly number[]): RevertSchedu
       kind: "publish",
       // 되돌리기는 사람이 예약을 취소한 것이라 실패가 아니다. 건너뛴 게 섞이면 `warn`으로
       // 남겨 나중에 "왜 그 글은 안 내려갔나"를 이 줄에서 찾을 수 있게 한다.
-      status: result.skipped.length > 0 ? "warn" : "success",
-      message: `예약 등록됨 → 예약 대기 되돌리기: ${result.reverted.length}건${
+      status: result.skipped.length > 0 || contentHolds.length > 0 ? "warn" : "success",
+      message: `예약 되돌리기: ${result.reverted.length}건${
         result.skipped.length > 0 ? `, 건너뜀 ${result.skipped.length}건` : ""
-      }`,
+      }${contentHolds.length > 0 ? `, 확인 보류 ${contentHolds.length}건은 검토 중으로 이동` : ""}`,
       detail: {
         reverted: result.reverted,
+        restored: result.restored,
+        contentHolds,
         skipped: result.skipped.map((s) => ({ topicId: s.topicId, reason: s.reason })),
       },
     });

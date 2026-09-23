@@ -15,7 +15,8 @@
 // 새로고침마다 getTrends(false)를 부르므로 체감 차이가 크다 — Playwright를 다시 들이지 말 것.
 
 import { db } from "./db";
-import { fetchKeywordVolumes, searchAdConfigured } from "./naver-searchad";
+import { fetchKeywordVolumeEvidence, searchAdConfigured } from "./naver-searchad";
+import { isKeywordVolumeEvidence, type KeywordVolumeEvidence } from "./recommendation-signals";
 import { intSetting, stringSetting } from "./settings";
 import { SQL_NOW, kstDateKey, sqlSince } from "./kst";
 import {
@@ -43,7 +44,8 @@ export interface TrendsBundle {
   errors: { source: string; message: string }[];
 }
 
-const CACHE_KEY = "trends:bundle:finance";
+// 이전 캐시의 추정 검색량·급상승 오표시를 새 근거로 재사용하지 않는다.
+const CACHE_KEY = "trends:bundle:finance:v2";
 
 // TTL은 설정(`trend_cache_ttl_min`)에서 읽는다. 새로고침(force) 시에만 갱신.
 export async function getTrends(force: boolean): Promise<TrendsBundle> {
@@ -66,7 +68,7 @@ export async function getTrends(force: boolean): Promise<TrendsBundle> {
   const results = await Promise.allSettled([
     fetchNaverFinanceTrend(),
     fetchNaverNews(),
-    fetchSearchAdVolumes(),
+    fetchSearchAdVolumes(errors),
     fetchGoogleRelated(),
   ]);
   const sources = ["datalab-trend", "naver-news", "searchad", "google-related"] as const;
@@ -139,7 +141,7 @@ async function fetchNaverFinanceTrend(): Promise<TrendItem[]> {
     signal: AbortSignal.timeout(FETCH_TIMEOUT),
   });
 
-  if (!res.ok) throw new Error(`네이버 데이터랩 ${res.status}: ${await res.text()}`);
+  if (!res.ok) throw new Error(`네이버 데이터랩 HTTP ${res.status}`);
 
   const data = (await res.json()) as {
     results?: { title: string; data: { period: string; ratio: number }[] }[];
@@ -616,17 +618,19 @@ function stripHtml(value: string): string {
 // 3) 네이버 검색광고 키워드 도구 — 카테고리 대표어의 월간 검색량(실수요)
 // =====================================================================
 // 쇼핑인사이트가 주던 "순위" 신호의 대체물이면서 그보다 낫다 — 상품 판매 순위가 아니라
-// 실제 검색량이다. 주제 선정에서 "검색량은 있고 경쟁은 낮은" 구간을 고르는 근거가 된다.
+// 일치 키워드의 측정 검색량이다. 광고 경쟁을 블로그 검색 경쟁으로 해석하지 않는다.
 //
 // 시드는 12개 카테고리의 테마 대표어에서 뽑는다(CATEGORY_THEMES). 카테고리를 늘리면
 // 여기도 자동으로 늘어난다 — 별도 목록을 두면 카테고리 추가 시 조용히 어긋난다.
 const SEARCHAD_SEEDS_PER_THEME = 2;
 const SEARCHAD_MAX_SEEDS = 60; // 5개/콜 → 12콜. 300ms 간격이라 ~4초.
 
-async function fetchSearchAdVolumes(): Promise<TrendItem[]> {
-  // 키가 없으면 던지지 않고 강등한다. 검색광고 키는 발급 절차가 별개라
-  // 없는 상태로 운영할 수 있어야 하고, 그때 errors에 매번 쌓이는 건 소음이다.
-  if (!searchAdConfigured()) return [];
+async function fetchSearchAdVolumes(errors: TrendsBundle["errors"]): Promise<TrendItem[]> {
+  // 설정 없이도 다른 소스로 추천할 수 있지만, 검색량 확인 성공으로 보이면 안 된다.
+  if (!searchAdConfigured()) {
+    errors.push({ source: "searchad", message: "검색광고 미설정: 월간 검색량을 확인하지 못함" });
+    return [];
+  }
 
   // 동적 import — anthropic.ts는 프롬프트 상수 덩어리라 모듈 최상위 import로 끌어오면
   // 트렌드 경로가 쓰지 않는 코드까지 로드된다.
@@ -640,15 +644,22 @@ async function fetchSearchAdVolumes(): Promise<TrendItem[]> {
     }
   }
 
-  const volumes = await fetchKeywordVolumes([...seeds]);
-  return [...volumes.values()]
-    // 검색량 0은 신호가 아니다(집계 미만이거나 오타). 풀에 넣으면 가중치 계산만 흐린다.
-    .filter((v) => v.monthlyTotal > 0)
+  const evidence = [...(await fetchKeywordVolumeEvidence([...seeds])).values()];
+  const unavailable = evidence.filter((item) => item.status === "unavailable" || item.status === "legacy").length;
+  if (unavailable) errors.push({ source: "searchad", message: `월간 검색량 확인 불가: ${unavailable}/${evidence.length}개 키워드` });
+  return searchAdTrendItems(evidence);
+}
+
+export function searchAdTrendItems(evidence: KeywordVolumeEvidence[]): TrendItem[] {
+  return evidence
+    // 집계 경계·미반환·실패는 숫자 가중 풀에 넣지 않는다. 명시적 0도 수요 가중치는 없다.
+    .filter((v): v is KeywordVolumeEvidence & { monthlyTotal: number } =>
+      isKeywordVolumeEvidence(v) && v.status === "measured" && v.monthlyTotal !== null && v.monthlyTotal > 0)
     .sort((a, b) => b.monthlyTotal - a.monthlyTotal)
     .map((v) => ({
       source: "searchad" as const,
-      text: v.keyword,
-      meta: `월 검색 ${v.monthlyTotal.toLocaleString("ko-KR")}${v.compIdx ? ` · 경쟁 ${v.compIdx}` : ""}`,
+      text: v.query,
+      meta: `월 검색 ${v.monthlyTotal.toLocaleString("ko-KR")}${v.adCompetition ? ` · 광고 경쟁 ${v.adCompetition}` : ""}`,
     }));
 }
 
@@ -672,20 +683,10 @@ async function fetchGoogleRelated(): Promise<TrendItem[]> {
   for (const seed of seeds) {
     try {
       const raw = await relatedQueries({ keyword: seed, geo: "KR" });
-      const data = JSON.parse(raw) as {
-        default?: {
-          rankedList?: { rankedKeyword?: { query?: string; value?: number }[] }[];
-        };
-      };
-      // rankedList[1] = rising(급상승). 없으면 [0] = top.
-      const lists = data.default?.rankedList ?? [];
-      const rising = lists[1]?.rankedKeyword ?? lists[0]?.rankedKeyword ?? [];
-      for (const k of rising.slice(0, 8)) {
-        if (k.query) out.push({ source: "google", text: k.query, meta: `"${seed}" 연관 급상승` });
-      }
-    } catch (err) {
+      out.push(...googleRelatedItems(seed, JSON.parse(raw)));
+    } catch {
       // seed 하나 실패는 무시한다(비공식 API라 개별 실패가 흔하다).
-      failures.push(err instanceof Error ? err.message : String(err));
+      failures.push("요청 또는 응답 처리 실패");
     }
   }
 
@@ -699,4 +700,21 @@ async function fetchGoogleRelated(): Promise<TrendItem[]> {
     throw new Error(`Google Trends 전부 실패(스로틀 의심): ${failures[0]?.slice(0, 80)}`);
   }
   return out;
+}
+
+export function googleRelatedItems(seed: string, data: unknown): TrendItem[] {
+  if (!data || typeof data !== "object" || !("default" in data) || !data.default ||
+      typeof data.default !== "object" || !("rankedList" in data.default) || !Array.isArray(data.default.rankedList)) {
+    throw new Error("Google Trends 응답 형식 불일치");
+  }
+  const lists = data.default.rankedList as { rankedKeyword?: unknown }[];
+  // 급상승 목록이 없을 때 인기 연관어를 대신 쓰되, 상승 관측으로 표시하지 않는다.
+  const rising = lists[1]?.rankedKeyword;
+  const selected = rising ?? lists[0]?.rankedKeyword ?? (lists.length === 0 ? [] : null);
+  if (!Array.isArray(selected) || !selected.every((item) => item && typeof item === "object" && typeof item.query === "string" && item.query.trim())) {
+    throw new Error("Google Trends 연관어 형식 불일치");
+  }
+  return selected.slice(0, 8).map((item) => ({
+    source: "google", text: item.query, meta: `"${seed}" ${rising != null ? "연관 급상승" : "인기 연관어"}`,
+  }));
 }

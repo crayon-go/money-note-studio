@@ -14,6 +14,7 @@ export interface NaverOperation {
   owner: string;
   label: string;
   startedAt: number;
+  lastProgressAt?: number;
 }
 
 // 락이 영구히 붙는 것을 막는 안전장치.
@@ -46,10 +47,22 @@ export function currentNaverOperation(): NaverOperation | undefined {
   return globalThis.__naverOperation__;
 }
 
+// 이미 시작한 요청의 결과는 보존하되, 회수된 소유자는 새 계정 작업을 시작하지 못한다.
+export function hasLostNaverOperation(): boolean {
+  const active = context.getStore();
+  return !!active && globalThis.__naverOperation__ !== active;
+}
+
+// 실제 단계가 진행될 때만 갱신한다. 단순 타이머로 멈춘 작업을 영원히 살려 두지 않는다.
+export function touchNaverOperation(): void {
+  const active = context.getStore();
+  if (active && globalThis.__naverOperation__ === active) active.lastProgressAt = Date.now();
+}
+
 // 죽은 락(STALE_AFTER_MS 초과) 회수. 회수하면 회수된 작업을 돌려준다(로깅용).
 function reclaimStaleOperation(nowMs: number): NaverOperation | null {
   const active = globalThis.__naverOperation__;
-  if (!active || nowMs - active.startedAt < STALE_AFTER_MS) return null;
+  if (!active || nowMs - (active.lastProgressAt ?? active.startedAt) < STALE_AFTER_MS) return null;
   globalThis.__naverOperation__ = undefined;
   console.warn(
     `[naver-lock] 멈춘 작업 락 회수: ${active.label}(${active.owner}), ` +

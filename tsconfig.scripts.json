@@ -7,5 +7,5 @@
     "noEmit": false,
     "isolatedModules": false
   },
-  "include": ["scripts/**/*.ts", "src/lib/**/*.ts"]
+  "include": ["scripts/**/*.ts", "src/lib/**/*.ts", "src/types/**/*.d.ts"]
 }

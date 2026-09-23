@@ -1,4 +1,11 @@
 import type { Section, Status, TopicRow } from "./types";
+import { projectTopicWorkflow } from "@/lib/topic-workflow";
+
+// 구버전 응답에는 현재 검사 결과가 없으므로 준비 완료로 추정하지 않는다.
+export function workflowOf(topic: TopicRow) {
+  return topic.workflow ?? projectTopicWorkflow({ status: topic.status, draftId: topic.draft_id,
+    scheduleStatus: topic.schedule_status });
+}
 
 // `anchorId`는 사이드바 해시 링크(`nav-items.ts`)의 도착지다. 섹션 키를 그대로 쓰지 않는
 // 이유는 내비 라벨("발행 큐")과 섹션 제목("예약 대기")이 다르고, 링크 주소는 내비를 따라야
@@ -7,8 +14,9 @@ import type { Section, Status, TopicRow } from "./types";
 export const SECTIONS: { key: Section; title: string; defaultExpanded: boolean; anchorId?: string }[] = [
   { key: "candidates", title: "발행 후보", defaultExpanded: true },
   { key: "review_done", title: "예약 대기", defaultExpanded: true, anchorId: "queue" },
-  { key: "scheduled", title: "예약 등록됨", defaultExpanded: true },
+  { key: "scheduled", title: "예약 현황", defaultExpanded: true },
   { key: "published", title: "발행 완료", defaultExpanded: false },
+  { key: "archived", title: "보관됨", defaultExpanded: true },
 ];
 
 // src/lib/anthropic.ts의 CATEGORY_THEMES(=SUGGEST_CATEGORIES)와 순서까지 일치해야 한다.
@@ -40,18 +48,21 @@ export function sectionOf(status: Status): Section | null {
   if (status === "published") return "published";
   if (status === "scheduled") return "scheduled";
   if (status === "review_done") return "review_done";
+  if (status === "archived") return "archived";
   if (ACTIVE_STATUSES.has(status)) return "candidates";
-  return null; // archived
+  return null;
 }
 
 export function groupBySection(
-  topics: TopicRow[]
+  topics: TopicRow[],
+  options: { includeEmptyCandidates?: boolean } = {}
 ): Record<Section, { category: string; items: TopicRow[] }[]> {
   const order: Record<Section, Map<string, TopicRow[]>> = {
     candidates: new Map(),
     review_done: new Map(),
     scheduled: new Map(),
     published: new Map(),
+    archived: new Map(),
   };
   for (const t of topics) {
     const sec = sectionOf(t.status);
@@ -60,7 +71,7 @@ export function groupBySection(
     if (!map.has(t.category)) map.set(t.category, []);
     map.get(t.category)!.push(t);
   }
-  for (const category of SUGGEST_CATEGORIES) {
+  for (const category of options.includeEmptyCandidates === false ? [] : SUGGEST_CATEGORIES) {
     if (!order.candidates.has(category)) order.candidates.set(category, []);
   }
   // 섹션 안에서도 status 우선순위로 정렬: review > thumbnailing > drafting > queued
@@ -79,6 +90,7 @@ export function groupBySection(
     review_done: [],
     scheduled: [],
     published: [],
+    archived: [],
   };
   for (const sec of Object.keys(order) as Section[]) {
     for (const [category, items] of order[sec]) {

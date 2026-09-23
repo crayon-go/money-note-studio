@@ -5,9 +5,13 @@ import { Button, buttonClass } from "@/components/ui/button";
 import { cn, DIFFICULTY_LABELS } from "@/lib/utils";
 // 의도 라벨은 topic-strategy.ts가 유일한 출처다(TopicIntent와 같은 키 집합을 타입으로 강제).
 import { intentLabel } from "@/lib/topic-strategy";
+import { parseRecommendationContext } from "@/lib/topic-editorial";
+import type { KeywordVolumeEvidence, SearchCount } from "@/lib/recommendation-signals";
+import { volumeEvidenceReasonLabel } from "@/lib/recommendation-signals";
+import { RECOVERY_CAUSE_LABELS, type RecoveryAction, type RecoverySummary } from "@/lib/recovery-model";
 import { categoryStyle } from "./category-style";
 import { publishStepLabel } from "./publish-progress";
-import { formatScheduledAt } from "./topic-utils";
+import { formatScheduledAt, workflowOf } from "./topic-utils";
 import type { CreatingState, PublishCardProgress, TopicRow } from "./types";
 
 const STRATEGY_LABELS: Record<string, string> = {
@@ -17,11 +21,41 @@ const STRATEGY_LABELS: Record<string, string> = {
   experiment: "실험형",
 };
 
+export const RECOVERY_ACTION_LABELS: Record<RecoveryAction, string> = {
+  collect: "원문 수집", write: "원고 재작성", images: "이미지 보완",
+};
+
+export function recoveryStatusLabel(summary: RecoverySummary): string {
+  if (summary.status === "running") return "복구 실행 중";
+  if (summary.status === "ready") return "복구 완료 · 준비됨";
+  if (summary.disabled) return "자동 복구 꺼짐";
+  if (summary.exhausted) return "복구 시도 소진";
+  return "복구 보류";
+}
+
+function TopicRecovery({ summary }: { summary?: RecoverySummary }) {
+  if (!summary) return null;
+  const last = summary.attempts.at(-1);
+  return <details className="mt-3 space-y-1 border-t border-line-soft pt-2 text-[11px] text-ink-mid">
+    <summary className="cursor-pointer rounded py-1 font-semibold hover:bg-ink/5 focus-visible:outline-2 focus-visible:outline-accent">최근 복구 결과 · {summary.status === "ready" ? "복구 완료" : recoveryStatusLabel(summary)}</summary>
+    {last && <p>{RECOVERY_CAUSE_LABELS[last.cause]} · 마지막 조치: {RECOVERY_ACTION_LABELS[last.action]}</p>}
+    <p>{(Object.keys(RECOVERY_ACTION_LABELS) as RecoveryAction[]).map((phase) =>
+      `${RECOVERY_ACTION_LABELS[phase]} ${summary.attempts.filter((attempt) => attempt.phase === phase).length}회 사용 / ${summary.remaining[phase]}회 남음`).join(" · ")}</p>
+    {summary.reasons.length > 0 && <p className="break-words text-warn-fg">{summary.reasons.join(" / ")}</p>}
+    <p>이전 실행 기록입니다. 현재 준비 여부는 카드의 현재 상태를 확인해 주세요.</p>
+  </details>;
+}
+
 function sourceLabel(source: string | null): string {
-  if (!source) return "추천";
-  if (source.includes("autocomplete")) return "자동완성";
-  if (source.includes("trend") || source.includes("datalab") || source.includes("google")) return "트렌드";
-  return "추천";
+  if (!source) return "출처 미기록";
+  if (source.includes("autocomplete")) return "네이버 자동완성";
+  if (source.includes("naver-news")) return "네이버 뉴스";
+  if (source.includes("searchad")) return "네이버 검색광고";
+  if (source.includes("datalab")) return "네이버 데이터랩";
+  if (source.includes("google")) return "구글 트렌드";
+  if (source === "suggestion") return "추천 후보";
+  // 새 출처도 원래 식별자를 남겨 알 수 없는 자료를 검증된 출처처럼 숨기지 않는다.
+  return source;
 }
 
 /**
@@ -46,11 +80,97 @@ function strategyBadgeClass(strategy: string | null): string {
   }
 }
 
-function competitionLabel(score: number | null): string | null {
-  if (score == null) return null;
-  if (score >= 65) return `기회 좋음 ${score}`;
-  if (score >= 45) return `기회 보통 ${score}`;
-  return `경쟁 높음 ${score}`;
+function searchCountLabel(count: SearchCount | null): string {
+  if (!count) return "확인 불가";
+  return `${count.kind === "less-than" ? "<" : ""}${count.value.toLocaleString("ko-KR")}회`;
+}
+
+function volumeLabel(volume: KeywordVolumeEvidence): string {
+  switch (volume.status) {
+    case "measured": return `월간 검색량 ${volume.monthlyTotal!.toLocaleString("ko-KR")}회`;
+    case "bounded": return `월간 검색량 PC ${searchCountLabel(volume.pc)} · 모바일 ${searchCountLabel(volume.mobile)} (합계 미산출)`;
+    case "not_returned": return "월간 검색량: 일치 키워드 집계 없음";
+    case "unavailable": return "월간 검색량: 확인 불가";
+    case "legacy": return "월간 검색량: 과거 집계 정확도 미확인";
+  }
+}
+
+function EvidenceTime({ value }: { value: string | null }) {
+  return value ? (
+    <time dateTime={value}>{new Date(value).toLocaleString("ko-KR", { timeZone: "Asia/Seoul", hour12: false })} (한국시간)</time>
+  ) : <>조회 시각 미기록</>;
+}
+
+function TopicRecommendation({ topic }: { topic: TopicRow }) {
+  let context;
+  try {
+    context = parseRecommendationContext(topic.recommendation_context);
+  } catch {
+    // 손상된 근거만 숨기고 카드의 기존 편집·생성 조작은 유지한다. 구버전과는 구분한다.
+    return <p className="mt-2 text-[11px] text-warn-fg">추천 근거 확인 불가</p>;
+  }
+  if (!context) return <p className="mt-2 text-[11px] text-ink-mid">추천 근거 미기록</p>;
+  const { brief, volume, blogTitles, sources } = context;
+  return (
+    <div className="mt-2 space-y-2 text-xs leading-relaxed">
+      <p className="font-medium text-ink"><span className="mr-1 text-ink-mid">독자 질문</span>{brief.question}</p>
+      <div className="text-ink-mid">
+        <span className="font-medium">답변 범위</span>
+        <ul className="list-disc space-y-0.5 pl-4">
+          {brief.answerScope.map((scope, i) => <li key={i}>{scope}</li>)}
+        </ul>
+      </div>
+      <details className="border-t border-line-soft pt-1 text-[11px] text-ink-mid">
+        <summary className="cursor-pointer rounded py-1 font-medium hover:bg-ink/5 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">추천 근거 상세</summary>
+        <div className="mt-1 space-y-2 break-words">
+          <p>{brief.kind === "search" ? "검색 질문형" : "뉴스 해설형"} · 독자: {brief.reader}</p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {topic.topic_strategy && <span className={cn("rounded px-1.5 py-0.5", strategyBadgeClass(topic.topic_strategy))}>{STRATEGY_LABELS[topic.topic_strategy] ?? topic.topic_strategy}</span>}
+            {topic.topic_intent && <span>{intentLabel(topic.topic_intent)}</span>}
+            {topic.topic_cluster && <span>{topic.topic_cluster}</span>}
+          </div>
+          <div>
+            <p className="font-medium text-ink">{volumeLabel(volume)}</p>
+            {volume.status === "measured" && <p>PC {searchCountLabel(volume.pc)} · 모바일 {searchCountLabel(volume.mobile)}</p>}
+            <p>광고 경쟁: {volume.adCompetition ?? "확인 불가"} (블로그 경쟁 아님)</p>
+            <p>출처: 네이버 검색광고 · 조회어: {volume.query || "미기록"}</p>
+            {volume.matchedKeyword && <p>일치 키워드: {volume.matchedKeyword}</p>}
+            <p>조회 시각: <EvidenceTime value={volume.fetchedAt} /></p>
+            {volume.reason && <p>{volumeEvidenceReasonLabel(volume.reason)}</p>}
+          </div>
+          <div>
+            <p className="font-medium text-ink">{blogTitles.status === "assessed"
+              ? `표본 ${blogTitles.sampleCount}개 제목 중복 참고`
+              : blogTitles.status === "insufficient"
+                ? `제목 표본 부족 (${blogTitles.sampleCount}개): 중복 판단 보류`
+                : "블로그 제목 표본 확인 불가"}</p>
+            <p>{blogTitles.summary}</p>
+            <p>자연검색 경쟁이나 노출 가능성을 뜻하지 않습니다.</p>
+            <p>출처: 네이버 블로그 검색 · 조회어: {blogTitles.query || "미기록"}</p>
+            <p>조회 시각: <EvidenceTime value={blogTitles.fetchedAt} /></p>
+            {blogTitles.titles.length > 0 && <ul className="list-disc pl-4">{blogTitles.titles.map((title, i) => <li key={i}>{title}</li>)}</ul>}
+          </div>
+          <div>
+            <p className="font-medium text-ink">소재 발견 단서</p>
+            <p>소재를 찾은 단서이며 사실 확인을 마친 자료가 아닙니다.</p>
+            {sources.length > 0 ? <ul className="list-disc pl-4">{sources.map((source, i) => (
+              <li key={i}>{sourceLabel(source.source)}: {source.text}{source.detail && ` · ${source.detail}`}</li>
+            ))}</ul> : <p>기록된 단서 없음</p>}
+          </div>
+          <div>
+            <p className="font-medium text-ink">작성 전 확인할 자료</p>
+            <ul className="list-disc pl-4">{brief.evidenceNeeded.map((item, i) => <li key={i}>{item}</li>)}</ul>
+          </div>
+          {brief.exclude.length > 0 && <p>다루지 않을 범위: {brief.exclude.join(" · ")}</p>}
+          {brief.followUp && <div>
+            <p>후속 글 대상: 주제 #{brief.followUp.previousTopicId}</p>
+            <p>달라진 답변 (확인 전 주장): {brief.followUp.changedAnswer}</p>
+            {brief.followUp.sourceUrl && <p>확인할 원문: {brief.followUp.sourceUrl}</p>}
+          </div>}
+        </div>
+      </details>
+    </div>
+  );
 }
 
 function difficultyTooltip(d: number): string {
@@ -111,6 +231,12 @@ export function TopicCard({
   onDelete?: () => void;
 }) {
   const style = categoryStyle(topic.category);
+  const workflow = workflowOf(topic);
+  const selectable = !!onToggleSelected && !creating && !workflow.active &&
+    (topic.status === "scheduled" ? workflow.canRevert : workflow.state === "queued");
+  const currentLabel = creating ? creating.cancelRequested ? "취소 요청 중"
+    : creating.phase === "thumbnailing" ? "이미지 준비 중" : creating.phase === "title" ? "제목 선정 중"
+       : creating.phase === "recovery" ? "자동 복구 중" : creating.phase === "evidence" ? "원문 확인 중" : "초안 작성 중" : workflow.label;
   return (
     <div
       className={cn(
@@ -118,7 +244,7 @@ export function TopicCard({
         style.cardBorder
       )}
     >
-      {onDelete && !creating && (
+      {onDelete && !creating && workflow.canDelete && (
         // 호버로만 나타나지만 `focus:opacity-100`이 함께 있어야 **키보드로도 닿는다** —
         // 이게 없으면 Tab으로 포커스는 가는데 화면에 안 보이는 버튼이 된다.
         <Button
@@ -131,7 +257,7 @@ export function TopicCard({
           <X className="h-3.5 w-3.5" aria-hidden="true" />
         </Button>
       )}
-      {onToggleSelected && !creating && (
+      {selectable && (
         <label
           className="absolute top-1 left-1 cursor-pointer rounded-md p-1 hover:bg-raised"
           title={selectLabel}
@@ -145,7 +271,7 @@ export function TopicCard({
           />
         </label>
       )}
-      <div className="flex items-start justify-between gap-2 pr-5">
+      <div className={cn("flex items-start justify-between gap-2 pr-5", selectable && "pl-5")}>
         <h3 className="text-[15px] leading-snug font-semibold text-ink">
           {isNew && (
             // NEW는 `accent`를 칠한다 — 9px 글씨는 대비 기준이 큰 글씨로 완화되지 않으므로
@@ -158,33 +284,18 @@ export function TopicCard({
         </h3>
         <DifficultyBadge difficulty={topic.difficulty} />
       </div>
+      <div className="mt-2 space-y-1 text-xs" aria-label="현재 상태">
+        <Badge tone={creating ? "info" : workflow.tone}>{currentLabel}</Badge>
+        {!creating && workflow.reasons[0] && <p className="break-words text-ink-mid">{workflow.reasons[0]}</p>}
+      </div>
+      <TopicRecommendation topic={topic} />
+      <TopicRecovery summary={topic.recoverySummary} />
       {topic.keyword && (
         <div className="mt-2 flex items-center gap-1 text-[11px] text-ink-mid">
           {/* 이모지 🔍 대신 lucide 아이콘. `aria-hidden`으로 스크린리더에서 뺀다 —
               옆 텍스트가 이미 키워드를 읽어준다. */}
           <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
           <span className="truncate">{topic.keyword}</span>
-        </div>
-      )}
-      {(topic.suggestion_score || topic.topic_intent || topic.topic_source || topic.topic_strategy) && (
-        <div
-          className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-mid"
-          title={topic.suggestion_reason ?? topic.competition_summary ?? undefined}
-        >
-          {topic.suggestion_score != null && (
-            <span className="tabular rounded bg-accent/15 px-1.5 py-0.5 font-mono font-semibold text-ok-fg">
-              추천 {topic.suggestion_score}
-            </span>
-          )}
-          {topic.topic_strategy && (
-            <span className={cn("rounded px-1.5 py-0.5 font-semibold", strategyBadgeClass(topic.topic_strategy))}>
-              {STRATEGY_LABELS[topic.topic_strategy] ?? topic.topic_strategy}
-            </span>
-          )}
-          {topic.topic_intent && <span>{intentLabel(topic.topic_intent)}</span>}
-          {topic.topic_source && <span>· {sourceLabel(topic.topic_source)}</span>}
-          {topic.competition_score != null && <span>· {competitionLabel(topic.competition_score)}</span>}
-          {topic.topic_cluster && <span className="truncate">· {topic.topic_cluster}</span>}
         </div>
       )}
       {topic.scheduled_at && (
@@ -234,107 +345,51 @@ export function TopicCard({
  * 거짓말이 된다. 대신 퍼센트만 쓰고 아래에 실측(경과 초·토큰·tps)을 병기한다.
  */
 function DraftProgressBar({ creating, now }: { creating: CreatingState; now: number }) {
-  const elapsed = (now - creating.startedAt) / 1000;
-  const sinceLastToken = (now - creating.lastTokenAt) / 1000;
+  const elapsed = Math.max(0, (now - creating.startedAt) / 1000);
+  const sinceLastToken = Math.max(0, (now - creating.lastTokenAt) / 1000);
+
+  if (creating.phase === "evidence" || creating.phase === "title" || creating.phase === "recovery") {
+    return <p className="mt-3 text-[11px] text-info-fg" role="status">{creating.statusText ?? (creating.phase === "title" ? "본문에 맞는 제목 선정 중" : creating.phase === "recovery" ? "자동 복구 중" : "공식 원문 확인·작성 준비 중")} · {elapsed.toFixed(0)}초</p>;
+  }
 
   if (creating.phase === "thumbnailing") {
-    const total = creating.thumbsTotal || 6;
+    const total = creating.thumbsTotal > 0 ? creating.thumbsTotal : undefined;
     const done = creating.thumbsDone;
-    const ratio = total === 0 ? 0 : Math.min(0.99, done / total);
+    const failed = creating.thumbsFailed ?? 0;
+    const ratio = total === undefined ? undefined : Math.min(1, (done + failed) / total);
     return (
       <div className="mt-3 space-y-1">
         <div className="tabular flex items-center justify-between gap-2 font-mono text-[10px] text-ink-mid">
           <span>
-            썸네일 {done}/{total} · {elapsed.toFixed(0)}초
+            이미지 준비 {done}장 · 실패 {failed}장 · {total === undefined ? "전체 장수 확인 중" : `전체 ${total}장`} · {elapsed.toFixed(0)}초
           </span>
-          <span>{Math.floor(ratio * 100)}%</span>
+          {ratio !== undefined && <span>처리 {Math.floor(ratio * 100)}%</span>}
         </div>
         <div
-          className="h-1 w-full overflow-hidden rounded-full bg-line-soft"
+          className="h-1 w-full overflow-hidden rounded-full bg-line-strong"
           role="progressbar"
-          aria-label="썸네일 생성 진행률"
-          aria-valuenow={done}
+          aria-label="이미지 처리 진행률"
+          aria-valuenow={total === undefined ? undefined : done + failed}
           aria-valuemin={0}
           aria-valuemax={total}
-          aria-valuetext={`${done} / ${total}`}
+          aria-valuetext={`준비 ${done}장 · 실패 ${failed}장 · ${total === undefined ? "전체 장수 확인 중" : `전체 ${total}장`}`}
         >
           {/* 이미지 생성은 시장·상태와 무관한 작업이라 차트 계열 색을 쓴다. */}
           <div
-            className="h-full bg-chart-1 transition-[width] duration-300 ease-out-expo"
-            style={{ width: `${ratio * 100}%` }}
+            className="h-full bg-chart-1 transition-[width] duration-300 ease-out-expo motion-reduce:transition-none"
+            style={{ width: ratio === undefined ? "0%" : `${ratio * 100}%` }}
           />
         </div>
-        <p className="text-[10px] text-ink-mid">gpt-image-2는 최대 10분 걸릴 수 있어요.</p>
+        <p className="text-[10px] text-ink-mid">처리 개수와 준비된 사진은 다릅니다. 실패한 사진은 완료로 세지 않습니다.</p>
       </div>
     );
   }
 
-  // 진척도 계산:
-  // - 실제 토큰 기반이 가장 정확. estimatedTotal=5000 기준.
-  // - 토큰이 아직 안 흘러왔을 때만 시간 기반(0~50초 → 0~30%)으로 살짝 채움.
-  const tokenRatio = creating.outputTokens / creating.estimatedTotal;
-  const initialTimeRatio = creating.outputTokens === 0 ? Math.min(0.3, elapsed / 50) : 0;
-  // 실측 토큰 비율을 우선시. 95% 이상은 토큰이 진짜 도달했을 때만.
-  const displayRatio = Math.min(0.99, Math.max(initialTimeRatio, tokenRatio));
-
-  // 토큰/초 — 정상 30~50, 10 미만이면 stalled
-  const tokensPerSecond = elapsed > 1 ? creating.outputTokens / elapsed : 0;
-
-  // stall 감지: 마지막 토큰 이후 15초 이상 침묵 OR 30초+에 토큰 0
-  const stalled =
-    (creating.outputTokens > 0 && sinceLastToken > 15) ||
-    (creating.outputTokens === 0 && elapsed > 30);
-
-  // 매우 느림: tps < 10 (보통 30~50)
-  const verySlow = creating.outputTokens > 100 && tokensPerSecond < 10 && elapsed > 20;
-
+  // 작성 분량을 알 수 없으므로 토큰 목표나 경과 시간으로 완료율을 만들지 않는다.
   return (
     <div className="mt-3 space-y-1">
-      <div className="tabular flex items-center justify-between gap-2 font-mono text-[10px] text-ink-mid">
-        <span>
-          {elapsed.toFixed(0)}초
-          {creating.outputTokens > 0 && (
-            <>
-              {" · "}
-              {creating.outputTokens.toLocaleString()}토큰
-              {tokensPerSecond > 0 && <span className="ml-1">({tokensPerSecond.toFixed(0)} tps)</span>}
-            </>
-          )}
-        </span>
-        <span>{Math.floor(displayRatio * 100)}%</span>
-      </div>
-      <div
-        className="h-1 w-full overflow-hidden rounded-full bg-line-soft"
-        role="progressbar"
-        aria-label="초안 생성 진행률"
-        aria-valuenow={Math.floor(displayRatio * 100)}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuetext={`${Math.floor(displayRatio * 100)}% · ${elapsed.toFixed(0)}초 경과`}
-      >
-        {/* 막대 색이 **상태를 나른다**: 정상은 차트 계열, 느림은 warn, 멈춤은 fail.
-            아래 경고 문구가 같은 정보를 글로도 주므로 색에만 의존하지 않는다. */}
-        <div
-          className={cn(
-            "h-full transition-[width] duration-300 ease-out-expo",
-            stalled ? "bg-fail" : verySlow ? "bg-warn" : "bg-chart-3"
-          )}
-          style={{ width: `${displayRatio * 100}%` }}
-        />
-      </div>
-      {(stalled || verySlow) && (
-        // 멈춘 건 사용자가 조치해야 하는 상황이라 `role="alert"`로 알린다. 느린 것은
-        // 기다리면 끝나므로 `status`(공손한 알림)로 둔다 — alert는 진행 중 화면에서
-        // 반복 발화하면 방해가 된다.
-        <p
-          className={cn("text-[10px]", stalled ? "text-fail-fg" : "text-warn-fg")}
-          role={stalled ? "alert" : "status"}
-        >
-          {stalled
-            ? `응답이 ${sinceLastToken.toFixed(0)}초간 멈췄어요. Bedrock 부하 가능성. 취소 후 재시도하거나 좀 더 기다려보세요.`
-            : "Bedrock 응답이 평소보다 느립니다 (정상 30~50 tps). 그대로 기다려도 되고 취소 후 재시도해도 됩니다."}
-        </p>
-      )}
+      <p className="text-[11px] text-info-fg" role="status">작성 중 · 받은 본문 {creating.outputChars.toLocaleString()}자 · {elapsed.toFixed(0)}초 경과</p>
+      <p className="text-[10px] text-ink-mid">최근 진행 정보 {Math.max(0, sinceLastToken).toFixed(0)}초 전 · 완료 응답을 기다립니다.</p>
     </div>
   );
 }
@@ -380,13 +435,18 @@ function CardAction({
   onCancel: () => void;
   onRevertScheduled: () => void;
 }) {
+  const workflow = workflowOf(topic);
   // 생성 중 상태 — 같은 자리에서 [취소] 버튼으로 변신
   const isWorking =
-    creating !== null || topic.status === "drafting" || topic.status === "thumbnailing";
+    creating !== null || workflow.active;
   if (isWorking) {
-    const phase: "drafting" | "thumbnailing" =
+    const phase: CreatingState["phase"] =
       creating?.phase ?? (topic.status === "thumbnailing" ? "thumbnailing" : "drafting");
-    const label = phase === "thumbnailing" ? "썸네일 생성 중…" : "초안 작성 중…";
+    const label = phase === "thumbnailing" ? "이미지 준비 중" : phase === "title" ? "제목 선정 중" : phase === "recovery" ? "자동 복구 중" : phase === "evidence" ? "원문 확인 중" : workflow.label;
+    if (creating?.canCancel === false || phase === "thumbnailing" || workflow.state === "images" || workflow.state === "recovering" || workflow.state === "processing") {
+      return <span className="text-xs text-info-fg" role="status">{workflow.active ? workflow.label : label}</span>;
+    }
+    if (!creating) return <span className="text-xs text-info-fg" role="status">{workflow.label}</span>;
     return (
       // 진행 중 버튼은 `secondary`로 두고 **호버에서만 fail 색으로 바꾼다.** 평상시에도
       // 빨강이면 "이미 실패한 작업"으로 읽힌다(같은 함정을 neighbors/RunButton에서
@@ -394,18 +454,18 @@ function CardAction({
       <Button
         variant="secondary"
         onClick={onCancel}
+        disabled={creating.cancelRequested}
         className="group/cancel hover:bg-fail/15 hover:text-fail-fg"
-        title="클릭하면 취소"
+        title={creating.cancelRequested ? "서버의 취소 완료를 기다립니다." : "초안 작업 취소 요청"}
       >
         <Sparkles className="h-3 w-3 animate-pulse group-hover/cancel:hidden" aria-hidden="true" />
         <Square className="hidden h-3 w-3 group-hover/cancel:block" aria-hidden="true" />
-        <span className="group-hover/cancel:hidden">{label}</span>
-        <span className="hidden group-hover/cancel:inline">취소</span>
+        <span>{creating.cancelRequested ? "취소 요청 중" : `${label} · 취소 요청`}</span>
       </Button>
     );
   }
 
-  if (topic.status === "queued") {
+  if (workflow.state === "queued") {
     return (
       <Button onClick={onGenerate}>
         <Sparkles className="h-3 w-3" aria-hidden="true" /> 초안 생성
@@ -417,8 +477,8 @@ function CardAction({
     return (
       // `<Link>`를 버튼처럼 보이게 한다 — `buttonClass()`를 쓰는 이유는 button.tsx 주석
       // 참고(Cmd+클릭·새 탭·prefetch가 그대로 살아 있어야 한다).
-      <Link href={`/edit/${topic.draft_id}`} className={buttonClass()}>
-        <Pencil className="h-3 w-3" aria-hidden="true" /> 검토하기
+      <Link href={workflow.nextAction?.href ?? `/edit/${topic.draft_id}`} className={buttonClass()}>
+        <Pencil className="h-3 w-3" aria-hidden="true" /> {workflow.nextAction?.label ?? "검토하기"}
       </Link>
     );
   }
@@ -429,8 +489,8 @@ function CardAction({
         {topic.schedule_status === "failed" && (
           <Badge tone="fail">예약 등록 재시도 필요</Badge>
         )}
-        <Link href={`/edit/${topic.draft_id}`} className={buttonClass("success")}>
-          <Pencil className="h-3 w-3" aria-hidden="true" /> 다시 검토
+        <Link href={workflow.nextAction?.href ?? `/edit/${topic.draft_id}`} className={buttonClass("secondary")}>
+          <Pencil className="h-3 w-3" aria-hidden="true" /> {workflow.nextAction?.label ?? "다시 검토"}
         </Link>
       </div>
     );
@@ -438,15 +498,15 @@ function CardAction({
 
   if (topic.status === "scheduled" && topic.draft_id) {
     return (
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {/* 되돌리기는 예약을 취소하는 되돌리기 어려운 동작이지만 `danger`를 쓰지 않는다
             — 이 카드에서 빨강은 이미 "예약 실패"를 뜻한다(위 배지). `outline`으로 두고
             문구가 동작을 설명하게 한다. */}
-        <Button variant="outline" onClick={onRevertScheduled}>
-          검토 완료로 되돌리기
-        </Button>
-        <Link href={`/edit/${topic.draft_id}`} className={buttonClass("ghost")}>
-          <ExternalLink className="h-3 w-3" aria-hidden="true" /> 초안 보기
+        {workflow.canRevert && <Button variant="outline" onClick={onRevertScheduled}>
+          예약 되돌리기
+        </Button>}
+        <Link href={workflow.nextAction?.href ?? `/edit/${topic.draft_id}`} className={buttonClass("ghost")}>
+          <ExternalLink className="h-3 w-3" aria-hidden="true" /> {workflow.nextAction?.label ?? "초안 보기"}
         </Link>
       </div>
     );
@@ -472,5 +532,7 @@ function CardAction({
     );
   }
 
-  return null;
+  return workflow.nextAction ? <Link href={workflow.nextAction.href} className={buttonClass("ghost")}>
+    <Pencil className="h-3 w-3" aria-hidden="true" /> {workflow.nextAction.label}
+  </Link> : null;
 }

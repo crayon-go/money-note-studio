@@ -9,7 +9,7 @@ const STATUS_FILTERS: { value: Status | "all"; label: string }[] = [
   { value: "thumbnailing", label: "이미지 생성 중" },
   { value: "review", label: "검토 필요" },
   { value: "review_done", label: "검토 완료" },
-  { value: "scheduled", label: "예약 등록됨" },
+  { value: "scheduled", label: "예약 현황" },
   { value: "published", label: "발행 완료" },
   { value: "archived", label: "보관됨" },
 ];
@@ -106,7 +106,7 @@ export function TopicFilterBar({
           size="md"
           onClick={onCompleteReviews}
           disabled={visibleReviewCount === 0}
-          title="현재 필터 결과의 검토 필요 카드를 모두 검토 완료로 변경"
+          title="현재 필터 결과 중 현재 검사를 통과한 초안만 검토 완료로 변경하며, 나머지는 이유와 함께 보류합니다."
         >
           보이는 초안 검토 완료 ({visibleReviewCount})
         </Button>

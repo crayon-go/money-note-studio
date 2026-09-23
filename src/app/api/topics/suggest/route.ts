@@ -12,22 +12,23 @@ import {
   categoryWeeklyCap,
 } from "@/lib/anthropic";
 import { getTrends, filterTrends, type TrendItem } from "@/lib/trends";
-import { expandSeeds, sampleRandom } from "@/lib/naver-autocomplete";
+import { expandSeedsWithDiagnostics, sampleRandom } from "@/lib/naver-autocomplete";
 import { financeCalendarPromptLines, financeCalendarSeeds } from "@/lib/finance-calendar";
-import { findReplacementChars } from "@/lib/markdown";
-import { backfillPostUrls } from "@/lib/post-url-backfill";
-import { runningPublishJob } from "@/lib/publish-job";
-import { runningNeighborJob } from "@/lib/neighbor-job";
 import {
   TOPIC_STRATEGY_PORTFOLIO,
   scoreTopicSuggestion,
+  matchedTopicSignals,
   selectTopicPortfolio,
+  limitTopicPortfolio,
   type TopicStrategyResult,
 } from "@/lib/topic-strategy";
 import { fetchBlogCompetition } from "@/lib/naver-blog-competition";
 import { explorationSeeds, underexploredGroups } from "@/lib/theme-coverage";
-import { findNearDuplicate } from "@/lib/topic-dedupe";
-import { fetchKeywordVolumes, normalizeAdKeyword } from "@/lib/naver-searchad";
+import { findNearDuplicate, type DedupeCandidate } from "@/lib/topic-dedupe";
+import { fetchKeywordVolumeEvidence, normalizeAdKeyword } from "@/lib/naver-searchad";
+import { editorialBriefStaticIssues, parseRecommendationContext, parseTopicSuggestions, EDITORIAL_BRIEF_OUTPUT, type TopicSuggestion, type RecommendationContext } from "@/lib/topic-editorial";
+import { insertTopicRecommendation } from "@/lib/topic-recommendation-store";
+import { contentProhibitionIssues } from "@/lib/content-prohibitions";
 import {
   buildTopicBlueprint,
   candidatePoolTarget,
@@ -40,11 +41,14 @@ import {
   blueprintToDiversitySnapshot,
   calculateGenerationTarget,
   selectDiverseTopicPortfolio,
+  scoreCandidateDiversity,
+  summarizeDiversityDistribution,
+  type RecentDiversityProfile,
 } from "@/lib/topic-diversity";
 import { loadRecentDiversityProfile } from "@/lib/topic-diversity-store";
 import { SQL_NOW, SQL_SINCE } from "@/lib/kst";
 
-// 데이터랩(Playwright) + 자동완성 + LLM이라 넉넉히.
+// 공개 검색 신호 수집 + 자동완성 + LLM이라 넉넉히. 추천은 네이버 계정 브라우저를 열지 않는다.
 export const maxDuration = 180;
 
 interface SuggestRequest {
@@ -52,27 +56,34 @@ interface SuggestRequest {
   category?: string;
   // 추천 개수 (기본: 카테고리당 5개, 전체 시 카테고리당 3개)
   count?: number;
+  // 탐색 후보 수와 별개인 최종 저장 상한. 생략하면 기존 수동 추천 수량을 유지한다.
+  totalLimit?: number;
 }
 
-interface Suggestion {
-  title: string;
-  keyword: string;
-  category: string;
-  difficulty: 1 | 2 | 3;
-  rationale?: string;
-}
+type Suggestion = TopicSuggestion;
+type ExistingSuggestion = DedupeCandidate & { id: number; category: string; published: boolean };
 
 export async function POST(req: Request) {
-  const { category, count }: SuggestRequest = await req.json().catch(() => ({}));
+  const body = await req.json().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return NextResponse.json({ error: "추천 요청 형식을 확인해주세요." }, { status: 400 });
+  }
+  const { category, count, totalLimit }: SuggestRequest = body;
   if (count !== undefined && (!Number.isInteger(count) || count < 1 || count > 10)) {
     return NextResponse.json({ error: "count는 1~10 사이 정수여야 합니다." }, { status: 400 });
   }
+  if (totalLimit !== undefined && (!Number.isSafeInteger(totalLimit) || totalLimit < 0)) {
+    return NextResponse.json({ error: "totalLimit는 0 이상의 안전한 정수여야 합니다." }, { status: 400 });
+  }
+  if (category !== undefined && (typeof category !== "string" || !SUGGEST_CATEGORIES.includes(category))) {
+    return NextResponse.json({ error: "현재 추천 가능한 카테고리를 선택해주세요." }, { status: 400 });
+  }
+  if (totalLimit === 0) return NextResponse.json({ added: 0, ids: [] });
 
   // 자동 추천 대상은 SUGGEST_CATEGORIES. 단일 요청이면 그 카테고리만.
   const requestedCategories = category ? [category] : [...SUGGEST_CATEGORIES];
   const perCategory = count ?? (category ? 5 : 3);
-  // 성과 기반 차등 배분 — 균등 배분은 저성과 카테고리에 발행 자원을 계속 쏟는 구조였다.
-  // 가중치는 CATEGORY_SUGGEST_WEIGHTS(최근 45일 평균 조회수 실측 기반).
+  // 기존 카테고리 배분과 사용자가 정한 제작량은 유지한다. 검색 유입 성과로 계산한 값이 아니다.
   const allocation = allocateCategoryCounts(requestedCategories, perCategory);
   // 주간 상한이 걸린 카테고리(예: 대출·신용관리 주 2건)는 최근 7일 신규 토픽 수를 빼서 남은 몫만 추천한다.
   const weeklyCounts = recentTopicCountsByCategory(7);
@@ -100,15 +111,13 @@ export async function POST(req: Request) {
   const maxAllocation = Math.max(...targetCategories.map((cat) => allocation[cat] ?? 0));
   const generationPerCategory = calculateGenerationTarget(maxAllocation);
 
-  // 예약 발행 글의 URL을 채운다(관련글 후보 확보). 발행/이웃 자동화 중이면 세션 충돌을 피해 건너뛴다.
-  // 대상이 0개면 backfill 내부에서 브라우저를 안 띄우므로 비용이 없다.
-  if (!runningPublishJob() && !runningNeighborJob()) {
-    await backfillPostUrls().catch(() => {});
-  }
-
   // 1. 컨텍스트 수집
-  const existing = collectExistingTopics();
+  const warnings: string[] = [];
+  const existing = collectExistingTopics(warnings);
   const trends = await getTrends(false).catch(() => null);
+  if (!trends) warnings.push("트렌드 자료를 확인하지 못했습니다. 확인된 다른 신호만 사용합니다.");
+  else if (trends.errors.length) warnings.push(`일부 소재 발견 신호 확인 불가: ${[...new Set(trends.errors.map((item) => item.source))].join(", ")}`);
+  let unavailableAutocomplete = 0;
 
   // 커버리지 로테이션 — 최근 안 다룬 소재 분류를 카테고리별로 뽑아
   // ① 프롬프트 "우선 분류" 지시 ② 자동완성 탐험 시드에 쓴다.
@@ -132,11 +141,13 @@ export async function POST(req: Request) {
         // 일정 시드는 트렌드 소스가 구조적으로 못 보는 선행 소재다(연말정산을 11월에).
         ...financeCalendarSeeds(cat, month),
       ];
-      const expanded = seeds.length ? await expandSeeds(seeds, 8) : [];
+      const expanded = seeds.length ? await expandSeedsWithDiagnostics(seeds, 8) : { keywords: [], unavailableSeeds: [] };
+      unavailableAutocomplete += expanded.unavailableSeeds.length;
       // 다양성: 매번 다른 조합이 나오도록 랜덤 샘플.
-      longtailByCategory[cat] = sampleRandom(expanded, 30);
+      longtailByCategory[cat] = sampleRandom(expanded.keywords, 30);
     })
   );
+  if (unavailableAutocomplete) warnings.push(`자동완성 시드 ${unavailableAutocomplete}개를 확인하지 못했습니다.`);
 
   // 전략 신호는 외부 트렌드만이다. 예전에는 내 블로그 성과(공감·댓글이 붙은 키워드, Creator
   // Advisor 유입검색어)도 섞었는데 2026-09-06에 성과 수집을 걷어냈다 — 한 달 돌린 결과가
@@ -169,55 +180,65 @@ export async function POST(req: Request) {
     const text = message.content.find((b) => b.type === "text");
     if (!text || text.type !== "text") throw new Error("응답 텍스트 없음");
 
-    const suggestions = parseSuggestions(text.text);
-    if (suggestions.length === 0) {
-      throw new Error(`추천 결과 파싱 실패. raw: ${text.text.slice(0, 300)}`);
-    }
+    const parsed = parseTopicSuggestions(text.text);
+    const suggestions = parsed.suggestions;
 
     // 근접 중복 하드 차단 — 사실상 같은 제목/키워드의 재발행이 유사문서 필터를 부른다.
     // 기존 전체 토픽 + 이번 배치 내 상호 중복을 모두 검사한다.
-    const dedupePool: { title: string; keyword: string | null }[] = existing.map((t) => ({ title: t.title, keyword: t.keyword }));
+    const dedupePool: DedupeCandidate[] = [...existing];
     const deduped: Suggestion[] = [];
-    const rejected: { title: string; against: string; reason: string }[] = [];
+    const rejected: { title: string; against: string; reason: string }[] = parsed.rejected.map((item) => ({ ...item, against: "(추천 계획)" }));
     for (const s of suggestions) {
-      const match = findNearDuplicate({ title: s.title, keyword: s.keyword || null }, dedupePool);
+      if (!targetCategories.includes(s.category)) {
+        rejected.push({ title: s.title, against: "(카테고리)", reason: "요청한 카테고리에 속하지 않는 후보입니다." });
+        continue;
+      }
+      const titleIssues = contentProhibitionIssues(s.title, null);
+      if (titleIssues.length) {
+        rejected.push({ title: s.title, against: "(제목)", reason: titleIssues.join(" / ") });
+        continue;
+      }
+      const briefIssues = editorialBriefStaticIssues(s.brief);
+      if (briefIssues.length) {
+        rejected.push({ title: s.title, against: "(확인 자료)", reason: briefIssues.join(" / ") });
+        continue;
+      }
+      const match = findNearDuplicate({ title: s.title, keyword: s.keyword, brief: s.brief }, dedupePool);
       if (match) {
         rejected.push({ title: s.title, against: match.existingTitle, reason: match.reason });
         continue;
       }
       deduped.push(s);
-      dedupePool.push({ title: s.title, keyword: s.keyword || null });
+      dedupePool.push({ title: s.title, keyword: s.keyword, brief: s.brief });
     }
 
-    // 경쟁도+검색량 게이트 — 포트폴리오 선별 "이전"에 전 후보를 검사한다.
-    // 과거에는 선별 후 조회라 기록용일 뿐이었다(저경쟁 선정 0건 실측, 2026-07 감사).
-    //   탈락 A: 블로그탭 경쟁도 opportunityScore < 40 (트렌드 전략은 시의성이 무기라 예외)
-    //   탈락 B: 월간 검색량 10 미만 (검색광고 API 설정 시에만 — 아무도 안 찾는 키워드)
-    // fetch 실패(null)는 중립 취급해 통과시킨다 — 게이트가 데이터 장애로 전멸하는 것 방지.
-    const competitionByTitle = new Map<string, Awaited<ReturnType<typeof fetchBlogCompetition>>>();
-    const volumes = await fetchKeywordVolumes(deduped.map((s) => s.keyword || s.title));
+    // 검색량이 실제로 확인된 경우에만 기존 하한을 적용한다. 제목 표본 겹침은 순위 참고일 뿐
+    // 새로운 답변의 가치를 판단할 수 없으므로 경쟁 점수만으로 좋은 질문을 탈락시키지 않는다.
+    const competitionBySuggestion = new Map<Suggestion, Awaited<ReturnType<typeof fetchBlogCompetition>>>();
+    const volumes = await fetchKeywordVolumeEvidence(deduped.map((s) => s.keyword));
     await Promise.all(
       deduped.map(async (s) => {
         const query = s.keyword || s.title;
         const competition = await fetchBlogCompetition(query, s.title, s.keyword || null);
-        competitionByTitle.set(s.title, competition);
+        competitionBySuggestion.set(s, competition);
       })
     );
     const gated: Suggestion[] = [];
     for (const s of deduped) {
-      const competition = competitionByTitle.get(s.title);
       const volume = volumes.get(normalizeAdKeyword(s.keyword || s.title));
-      const isTrend = hasMatchedTrendSignal(s, targetCategories, strategySignals, longtailByCategory, existing);
-      if (competition && competition.opportunityScore < 40 && !isTrend) {
-        rejected.push({ title: s.title, against: "(경쟁도)", reason: `경쟁 과열 ${competition.opportunityScore}점: ${competition.summary}` });
-        continue;
-      }
-      if (volume && volume.monthlyTotal < 10) {
-        rejected.push({ title: s.title, against: "(검색량)", reason: `월간 검색량 ${volume.monthlyTotal}건 — 수요 없음` });
+      if (volume?.status === "measured" && volume.monthlyTotal !== null && volume.monthlyTotal < 10) {
+        rejected.push({ title: s.title, against: "(검색량)", reason: `일치 키워드 월간 집계 ${volume.monthlyTotal}회: 현재 추천 하한 미만` });
         continue;
       }
       gated.push(s);
     }
+    const unknownVolumes = [...volumes.values()].filter((item) => ["unavailable", "not_returned", "legacy"].includes(item.status)).length;
+    const unknownTitles = [...competitionBySuggestion.values()].filter((item) => item?.status !== "assessed").length;
+    if (unknownVolumes) warnings.push(`후보 ${unknownVolumes}개의 일치 키워드 검색량이 미확인입니다. 수요가 없다는 뜻은 아닙니다.`);
+    if (unknownTitles) warnings.push(`후보 ${unknownTitles}개의 검색 제목 표본이 부족하거나 확인되지 않았습니다.`);
+    if (parsed.rejected.length) warnings.push(`독자 질문·답변 범위를 읽을 수 없는 후보 ${parsed.rejected.length}개를 제외했습니다.`);
+    if (!gated.length) return NextResponse.json({ added: 0, ids: [], warnings, dedupeRejected: rejected,
+      skipped: "질문 계획·중복·집계 조건을 통과한 후보가 없습니다. 자동 재시도하지 않습니다." });
 
     const preliminary = gated.map((s) => enrichSuggestion(
       s,
@@ -225,18 +246,19 @@ export async function POST(req: Request) {
       strategySignals,
       longtailByCategory,
       existing,
-      competitionByTitle.get(s.title)
+      competitionBySuggestion.get(s)
     ));
     const baselinePicked = selectTopicPortfolio(preliminary, allocation);
     const conn = db();
     const dailyPublishCount = intSetting("daily_publish_count");
     let picked = baselinePicked;
     let diversitySelection: ReturnType<typeof selectDiverseTopicPortfolio<EnrichedSuggestion>> | null = null;
+    let recentProfile: RecentDiversityProfile | null = null;
     const blueprintBySuggestion = new Map<Suggestion, ReturnType<typeof buildTopicBlueprint>>();
     let recentArchetypes: string[] = [];
     try {
       recentArchetypes = loadRecentArchetypes(conn);
-      const recentProfile = loadRecentDiversityProfile(conn, dailyPublishCount);
+      recentProfile = loadRecentDiversityProfile(conn, dailyPublishCount);
       const diversityCandidates = preliminary.map((item, originalIndex) => {
         let blueprint: ReturnType<typeof buildTopicBlueprint> | null = null;
         try {
@@ -269,13 +291,17 @@ export async function POST(req: Request) {
       diversitySelection = null;
     }
 
+    // 폴백도 같은 전체 상한을 지난다. 탐색 중 탈락한 후보를 저장했다가 지우지 않는다.
+    picked = limitTopicPortfolio(picked, totalLimit, weeklyCounts);
+    const acceptedBaseline = limitTopicPortfolio(baselinePicked, totalLimit, weeklyCounts);
+
     const enriched = picked.map(({ suggestion: s }) => enrichSuggestion(
       s,
       targetCategories,
       strategySignals,
       longtailByCategory,
       existing,
-      competitionByTitle.get(s.title)
+      competitionBySuggestion.get(s)
     ));
 
     const blueprints = enriched.map((item) => {
@@ -296,6 +322,27 @@ export async function POST(req: Request) {
       }
     });
     const validBlueprints = blueprints.filter((blueprint) => blueprint !== null);
+    // 전체 배치에서 제외된 후보가 통계·감점에 남지 않도록 실제 채택 순서로 다시 계산한다.
+    const acceptedCandidates = picked.map((item, originalIndex) => ({
+      item,
+      category: item.category,
+      strategy: item.strategy,
+      baselineScore: item.score,
+      blueprint: blueprints[originalIndex] ? blueprintToDiversitySnapshot(item.category, blueprints[originalIndex]) : null,
+      originalIndex,
+    }));
+    const acceptedDiagnostics = diversitySelection && recentProfile
+      ? acceptedCandidates.map((candidate, index) => {
+          const diversity = scoreCandidateDiversity(candidate, recentProfile!, acceptedCandidates.slice(0, index));
+          return {
+            title: candidate.item.suggestion.title,
+            baseline: candidate.baselineScore,
+            adjustment: diversity.adjustment,
+            adjusted: candidate.baselineScore + diversity.adjustment,
+            reasons: diversity.reasons,
+          };
+        })
+      : [];
     const discoverySignals: TopicSignalInput[] = [
       ...(trends?.items ?? []).map((item) => ({
         text: item.text,
@@ -336,34 +383,20 @@ export async function POST(req: Request) {
       let sort = lastSort.s + 1;
 
       for (const [index, { suggestion: s, category: cat, strategyResult }] of enriched.entries()) {
-        const r = conn
-          .prepare(
-            // `created_at`을 명시한다 — 표의 DEFAULT가 `CURRENT_TIMESTAMP`(UTC)라
-            // 생략하면 추천된 주제만 9시간 어긋난다.
-            `INSERT INTO topics (
-               title, keyword, category, difficulty, status, sort_order,
-               topic_source, topic_intent, topic_cluster, topic_strategy,
-               suggestion_score, suggestion_reason, competition_score, competition_summary,
-               created_at
-             )
-             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ${SQL_NOW})`
-          )
-          .run(
-            s.title,
-            s.keyword || null,
-            cat,
-            s.difficulty,
-            sort++,
-            strategyResult.source,
-            strategyResult.intent,
-            strategyResult.cluster,
-            strategyResult.strategy,
-            strategyResult.score,
-            strategyResult.reason,
-            competitionByTitle.get(s.title)?.opportunityScore ?? null,
-            competitionByTitle.get(s.title)?.summary ?? null
-          );
-        const topicId = Number(r.lastInsertRowid);
+        const volume = volumes.get(normalizeAdKeyword(s.keyword));
+        const blogTitles = competitionBySuggestion.get(s);
+        if (!volume || !blogTitles) throw new Error("추천 후보의 검색 신호 상태가 누락되었습니다.");
+        const { discoveries, autocompleteHit } = matchedTopicSignals({ title: s.title, keyword: s.keyword,
+          trends: strategySignals, longtails: longtailByCategory[cat] ?? [] });
+        const context: RecommendationContext = {
+          version: 1, createdAt: new Date().toISOString(),
+          topic: { title: s.title, keyword: s.keyword, category: cat }, brief: s.brief, volume, blogTitles,
+          sources: [
+            ...discoveries.map((signal) => ({ source: signal.source ?? "unknown", text: signal.text, ...(signal.meta ? { detail: signal.meta } : {}) })),
+            ...(autocompleteHit ? [{ source: "autocomplete", text: autocompleteHit }] : []),
+          ],
+        };
+        const topicId = insertTopicRecommendation(conn, { suggestion: s, category: cat, strategyResult, context }, sort++);
         insertedIds.push(topicId);
         const blueprint = blueprints[index];
         if (blueprint) {
@@ -381,6 +414,7 @@ export async function POST(req: Request) {
     return NextResponse.json({
       added: insertedIds.length,
       ids: insertedIds,
+      warnings,
       dedupeRejected: rejected,
       portfolio: summarizePortfolio(enriched),
       sources: {
@@ -398,15 +432,9 @@ export async function POST(req: Request) {
         diversity: summarizeBlueprintDiversity(validBlueprints),
         selection: diversitySelection ? {
           applied: true,
-          changedFromBaseline: diversitySelection.selected.filter((item, index) => item !== baselinePicked[index]).length,
-          summary: diversitySelection.summary,
-          diagnostics: diversitySelection.diagnostics.map((item) => ({
-            title: item.item.suggestion.title,
-            baseline: item.baseline,
-            adjustment: item.adjustment,
-            adjusted: item.adjusted,
-            reasons: item.reasons,
-          })),
+          changedFromBaseline: picked.filter((item, index) => item !== acceptedBaseline[index]).length,
+          summary: summarizeDiversityDistribution(acceptedCandidates),
+          diagnostics: acceptedDiagnostics,
         } : { applied: false, changedFromBaseline: 0 },
       },
     });
@@ -418,25 +446,6 @@ export async function POST(req: Request) {
   }
 }
 
-function hasMatchedTrendSignal(
-  suggestion: Suggestion,
-  targetCategories: string[],
-  trends: TrendItem[],
-  longtailByCategory: Record<string, string[]>,
-  existing: { title: string; category: string; keyword: string | null }[]
-): boolean {
-  const result = enrichSuggestion(
-    suggestion,
-    targetCategories,
-    trends,
-    longtailByCategory,
-    existing
-  ).strategyResult;
-  return result.source
-    .split(",")
-    .some((source) => !["autocomplete", "llm"].includes(source));
-}
-
 interface EnrichedSuggestion {
   suggestion: Suggestion;
   category: string;
@@ -446,7 +455,8 @@ interface EnrichedSuggestion {
 }
 
 export function validCategory(category: string, targetCategories: string[]): string {
-  return targetCategories.includes(category) ? category : targetCategories[0];
+  if (!targetCategories.includes(category)) throw new Error("요청한 카테고리에 속하지 않는 후보입니다.");
+  return category;
 }
 
 function enrichSuggestion(
@@ -493,68 +503,64 @@ function recentTopicCountsByCategory(days: number): Record<string, number> {
   return out;
 }
 
-// 기존 활성 토픽 — 중복 차단이 아니라 "최근 다룬 소재/각도" 컨텍스트로만 사용한다.
-// 같은 소재라도 의도와 각도가 다르면 추천될 수 있어야 한다.
-function collectExistingTopics(): { title: string; category: string; keyword: string | null }[] {
-  return db()
+// 보관했어도 이미 네이버에 등록한 글은 중복 비교에서 빠지지 않는다.
+function collectExistingTopics(warnings: string[]): ExistingSuggestion[] {
+  const rows = db()
     .prepare(
-      `SELECT title, category, keyword FROM topics
-       WHERE status IN ('queued','drafting','thumbnailing','review','review_done','scheduled','published')
-       ORDER BY id DESC`
+      `SELECT t.id, t.title, t.category, t.keyword, t.status, t.recommendation_context,
+         (t.status = 'published' OR EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+           WHERE d.topic_id=t.id AND ps.status='submitted' AND ps.scheduled_at <= ${SQL_NOW})) AS published
+       FROM topics t
+       WHERE t.status != 'archived' OR EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+         WHERE d.topic_id=t.id AND ps.status IN ('submitted','submitted_unverified'))
+       ORDER BY t.id DESC`
     )
-    .all() as { title: string; category: string; keyword: string | null }[];
+    .all() as { id: number; title: string; category: string; keyword: string | null; status: string; recommendation_context: string | null; published: number }[];
+  return rows.map((row) => {
+    let brief = null;
+    try { brief = parseRecommendationContext(row.recommendation_context)?.brief ?? null; }
+    catch { warnings.push(`기존 주제 #${row.id}의 질문 계획을 읽지 못해 제목·키워드로 보수적으로 중복 확인합니다.`); }
+    return { ...row, published: Boolean(row.published), brief };
+  });
 }
 
-const SUGGESTION_SYSTEM = `당신은 한국어 경제·금융 블로그 "${BLOG_NAME}"의 콘텐츠 전략 담당자입니다.
-독자는 **사회초년생~40대 직장인**으로 자산을 모으는 중입니다. 금리·예적금·청약·연말정산·ETF·대출을 검색해서 들어오고,
-"내 경우엔 어떻게 되는지"를 빠르게 확인하고 싶어 합니다.
+const SUGGESTION_SYSTEM = `당신은 한국어 경제·금융 블로그 "${BLOG_NAME}"의 편집자입니다.
+독자는 예금·대출·세금·투자·주거의 구체적인 문제로 검색한 일반 개인입니다.
 
-## 임무
-제공되는 1) 카테고리별 소재 분류, 2) 실시간 인기검색어·검색 추이, 3) 실제 검색 자동완성 키워드, 4) 최근 다룬 소재를 종합해
-**다음에 발행할 신규 주제 후보**를 추천합니다.
+## 추천 순서
+독자의 상황과 질문을 먼저 정하고, 답할 범위와 확인할 자료를 정한 뒤 제목을 씁니다.
+키워드가 겹친다는 이유만으로 관련 없는 사건을 붙이지 않습니다. 입주 전 점검 질문을 보험사의 활동 실적으로 바꾸는 식의 추천은 제외합니다.
+search는 조건·비교·계산·절차처럼 검색자의 문제를 해결하는 글입니다. 관련 뉴스가 없어도 됩니다.
+news는 실제 변화가 독자의 생활·금융 판단에 주는 영향을 설명하는 글입니다. 근거 없는 발표·통계·시행일을 만들어 붙이지 않습니다.
+answerScope에는 독자가 읽고 알게 될 내용을, exclude에는 옆길로 새지 않을 범위를 적습니다.
+evidenceNeeded의 각 항목에는 공식 기관명과 식별 가능한 문서명·문서 종류를 하나씩 적습니다. 한 항목에 여러 기관이나 문서를 '및'·'·'·'와'·'과'로 묶거나, 이름 없이 '해당 기관'·'해당 공고'라고 쓰지 않습니다.
+evidenceNeeded는 자료 탐색 우선순위일 뿐 그 자료의 사실이 확보됐다는 뜻이 아닙니다. 편집 계획은 사실검증 완료가 아닙니다.
 
-## 주제 발굴 원칙 (가장 중요)
-1. **소재 분류 안에서 매번 다른 구체 소재를 떠올린다.** 고정 목록에 갇히지 말 것.
-   - 예: "예적금·파킹통장 > 적금" 분류 → 자유적립적금·26주 적금·청년 적금·풍차돌리기… 무엇이든 가능.
-   - 제공된 인기검색어·자동완성을 적극 활용해 **지금 검색되는 구체 소재**를 고른다.
-2. **자산 형성기 관심사 우선**: 금리 변동·파킹통장 조건·청약 자격·전세대출 한도·DSR·연말정산 공제·ISA·연금저축처럼 실제로 검색되는 주제.
-3. **다양성 (필수)**: 한 번 추천에 같은 소재군이 몰리지 않게. 금리 얘기만 5개 ❌. 상품/제도/세금/지표/실수사례로 **골고루**.
-4. **시의성·일정성**: 금통위·FOMC·세법 시행일·연말정산(1월)·종합소득세(5월)·종부세(12월)처럼 **날짜가 정해진 소재**를 우선 반영.
-   경제 소재는 시간이 지나면 틀린 글이 되므로, 기준일을 붙일 수 있는 주제로 잡습니다.
-5. **검색 수요 중심**: 막연한 주제("돈 모으는 법") ❌. 구체적("파킹통장 한도 넘으면 금리 어떻게 되나") ⭕. 자동완성 키워드가 좋은 힌트.
+## 신호 해석
+뉴스는 소재 발견 단서이지 검색량이 아닙니다. 자동완성은 반환된 연관 검색어이지 인기 순위가 아닙니다.
+데이터랩은 묶음의 상대 추이, 검색광고는 일치 키워드의 월간 집계입니다. 광고 경쟁과 블로그 경쟁은 다릅니다.
+자료가 없거나 미확인이라고 명시된 신호를 인기·확정·급상승으로 꾸미지 않습니다. 캘린더는 관심 시기의 힌트이지 해당 연도 시행일의 근거가 아닙니다.
 
-## 중복은 허용하되 각도를 바꾼다 (중요)
-최근 다룬 소재와 **겹쳐도 됩니다.** 단 똑같은 글은 ❌ — 관점/대상/질문을 바꿉니다.
-   - "청약 가점 계산" 최근에 다룸 → "무주택 기간 어디부터 세나", "특별공급 조건 비교"는 ⭕
-   - 같은 소재라도 대상(사회초년생/신혼부부/무주택자/1주택자/프리랜서)·각도(조건/한도/계산/비교/주의)를 달리하면 새 글.
+## 중복과 후속
+날짜·대상 독자·문체·서술 각도만 바꾼 같은 답변은 새 글이 아닙니다.
+같은 키워드라도 질문과 답할 내용이 실제로 다를 때만 별도 후보로 제안합니다.
+같은 질문의 답이 바뀌었다면 기존 발행 주제 ID와 달라진 답·확인할 원문을 followUp에 적습니다. 이런 후보는 자동 신규 저장이 아니라 갱신 검토로 안내됩니다.
 
-## 금융 정보 안전 (반드시 지킴)
-- 개별 종목 매수·매도 권유, 목표가·수익률 예측 ❌. "지금 사야 할 종목", "○○ 목표가" 류 제목 금지.
-- "원금 보장", "확실한 수익", "무조건", "급등 확정" 류 단정 ❌ (유사투자자문 소지).
-- 특정 금융사·상품을 단정적으로 추천하는 제목 ❌. 조건·구조·차이를 설명하는 제목 ⭕.
-- 대출은 **구조와 한도 계산**을 다룹니다. 알선·"무직자 가능" 류는 ❌.
+## 금융 안전
+개별 종목 매수·매도 권유, 목표가·수익률 예측, 원금·수익·승인 보장, 대출 알선은 금지합니다.
+검색 친화적인 제목을 쓰되, 내용에 없는 변화나 결과를 약속하지 않습니다. 총정리·관건 같은 꼬리를 기계적으로 붙이지 않습니다.
+난이도는 제도·계산의 복잡도에 따라 입문 1, 중급 2, 심화 3으로 표시합니다.
 
-## 난이도
-입문(1) 70%, 중급(2) 25%, 심화(3) 5%. (난이도는 "제도·계산의 복잡도" 정도)
-
-## 출력 형식
-반드시 아래 형식 그대로. 각 주제를 \`<topic>\` 태그로 묶음. 외부 텍스트 ❌.
-
-<topic>
-  <title>18~30자 검색 친화 제목 (조건/금리/한도/신청방법/비교/전망/총정리 등 활용). 대표 이미지 자막으로 쓰이므로 18~30자 권장. 제목에 중간점(·) 사용 금지. 병렬 단어는 쉼표나 띄어쓰기로 자연스럽게 작성.</title>
-  <keyword>핵심 검색 키워드 1개</keyword>
-  <category>카테고리 정확히 하나 (사용자가 제공한 옵션 중)</category>
-  <difficulty>1 또는 2 또는 3</difficulty>
-  <rationale>추천 근거 1줄 (어떤 소재 분류·인기검색어·각도에서 왔는지)</rationale>
-</topic>
-<topic>...</topic>`;
+## 출력
+아래는 형식 예시입니다. 예시 소재·카테고리를 복사하지 말고 제공된 카테고리 전체 이름을 정확히 사용합니다.
+${EDITORIAL_BRIEF_OUTPUT}`;
 
 interface PromptInput {
   targetCategories: string[];
   perCategory: number;
-  // 카테고리별 최종 저장 수량(성과 기반 차등 배분).
+  // 카테고리별 선별 상한. 최종 전체 상한은 별도로 적용한다.
   finalPerCategory: Record<string, number>;
-  existing: { title: string; category: string; keyword: string | null }[];
+  existing: ExistingSuggestion[];
   trends: { items: TrendItem[] } | null;
   longtailByCategory: Record<string, string[]>;
   priorityGroupsByCategory: Record<string, string[]>;
@@ -590,11 +596,16 @@ export function trendSourcesForCategory(cat: string): TrendItem["source"][] {
 
 function trendLinesForCategory(cat: string, trends: PromptInput["trends"]): string[] {
   if (!trends) return [];
-  const allowed = new Set<TrendItem["source"]>(trendSourcesForCategory(cat));
-  return (trends.items as TrendItem[])
-    .filter((t) => allowed.has(t.source))
-    .slice(0, 20)
-    .map((t) => `- ${t.text}${t.meta ? ` (${t.meta})` : ""}`);
+  const groups = trendSourcesForCategory(cat).map((source) => trends.items.filter((item) => item.source === source));
+  const selected: TrendItem[] = [];
+  // 앞에 합쳐진 뉴스가 모든 자리를 차지하지 않게 소스별로 번갈아 넣는다.
+  for (let round = 0; round < 20 && selected.length < 20; round++) {
+    for (const group of groups) {
+      if (group[round]) selected.push(group[round]);
+      if (selected.length === 20) break;
+    }
+  }
+  return selected.map((t) => `- [${t.source}] ${t.text}${t.meta ? ` (${t.meta})` : ""}`);
 }
 
 function buildPrompt(input: PromptInput): string {
@@ -605,7 +616,7 @@ function buildPrompt(input: PromptInput): string {
   if (multi) {
     lines.push(
       `아래 ${input.targetCategories.length}개 카테고리 각각에 신규 후보를 **카테고리당 ${input.perCategory}개씩** 넉넉히 추천하세요.`,
-      `최종 저장 수량은 카테고리마다 다릅니다(성과 기반 차등) — 아래 카테고리별 항목의 "최종 저장" 수를 참고하세요.`
+      `카테고리별 선별 상한은 아래 "최종 저장" 수를 참고하세요. 전체 상한과 질문·중복 검사로 실제 저장은 더 적을 수 있습니다.`
     );
   } else {
     const cat = input.targetCategories[0];
@@ -619,7 +630,7 @@ function buildPrompt(input: PromptInput): string {
   for (const item of TOPIC_STRATEGY_PORTFOLIO) {
     lines.push(`- ${item.label}: 약 ${Math.round(item.weight * 100)}%`);
   }
-  lines.push("- 같은 소재라도 조건/한도/계산/비교/주의처럼 검색 의도가 다르면 별도 후보로 허용합니다.");
+  lines.push("- 유형 비율보다 독자 질문과 답변의 차이가 우선입니다. 같은 답에 다른 각도만 붙이지 않습니다.");
 
   // 카테고리마다: 소재 분류 + 강조 축 + 실데이터 인기검색어 + 자동완성 롱테일 + 가이드
   for (const cat of input.targetCategories) {
@@ -634,7 +645,7 @@ function buildPrompt(input: PromptInput): string {
     const priorityGroups = input.priorityGroupsByCategory[cat] ?? [];
     if (priorityGroups.length) {
       lines.push(
-        `**이번에 우선할 분류(최근에 거의 안 다룸 — 추천의 절반 이상을 여기서):** ${priorityGroups.join(" / ")}`
+        `**덜 다룬 분류(참고용, 독자 질문과 자료 확인 가능성이 우선):** ${priorityGroups.join(" / ")}`
       );
     }
     const guide = categoryGuide(cat);
@@ -642,7 +653,7 @@ function buildPrompt(input: PromptInput): string {
 
     const trendLines = trendLinesForCategory(cat, input.trends);
     if (trendLines.length) {
-      lines.push("", "**지금 검색되는 키워드(실시간 인기검색어·추이):**");
+      lines.push("", "**출처별 소재 발견 단서(검색 수요·사실 확인과 구분):**");
       lines.push(...trendLines);
     }
     // 일정 기반 선행 소재. 트렌드 소스는 전부 "이미 일어난 일"을 보므로 이건 관측이 아니라
@@ -650,7 +661,7 @@ function buildPrompt(input: PromptInput): string {
     // "12월 15일까지 납부하세요" 같은 단정이 그대로 본문에 들어간다.
     const calendarLines = financeCalendarPromptLines(cat, input.month);
     if (calendarLines.length) {
-      lines.push("", `**이번 달(${input.month}월) 전후로 검색이 몰리는 일정 소재:**`);
+      lines.push("", `**이번 달(${input.month}월) 전후 일정 소재(관심 시기 가설, 시행일 미검증):**`);
       lines.push(...calendarLines);
     }
     const longtail = input.longtailByCategory[cat] ?? [];
@@ -660,13 +671,13 @@ function buildPrompt(input: PromptInput): string {
     }
   }
 
-  // 최근 다룬 소재 — 완전 차단이 아니라 "각도 바꿔서" 신호.
-  lines.push("", "---", "## 최근 다룬 글 (똑같이 ❌, 각도 바꾸면 ⭕)");
+  lines.push("", "---", "## 기존 글과 질문 (같은 답의 반복은 제외)");
   if (input.existing.length === 0) {
     lines.push("(아직 없음 — 자유롭게)");
   } else {
     for (const t of input.existing.slice(0, 60)) {
-      lines.push(`- [${t.category}] ${t.title}`);
+      lines.push(`- 주제 #${t.id} [${t.category}] ${t.title}${t.published ? " (발행됨)" : ""}`);
+      if (t.brief) lines.push(`  질문: ${t.brief.question} / 답할 범위: ${t.brief.answerScope.join("; ")}`);
     }
   }
 
@@ -694,32 +705,4 @@ function buildAutocompleteSeeds(
 
   // 시드가 너무 많으면 랜덤 12개로 (자동완성 호출 수 제한)
   return sampleRandom([...seeds], 12);
-}
-
-function parseSuggestions(text: string): Suggestion[] {
-  const matches = text.matchAll(/<topic>([\s\S]*?)<\/topic>/g);
-  const out: Suggestion[] = [];
-  for (const m of matches) {
-    const block = m[1];
-    const title = pick(block, "title");
-    const keyword = pick(block, "keyword");
-    const category = pick(block, "category");
-    const difficultyStr = pick(block, "difficulty");
-    const rationale = pick(block, "rationale");
-
-    if (!title || !category) continue;
-    // 깨진 문자가 섞인 후보는 **그 한 건만 버린다**(초안 쪽은 통째로 폐기·재생성한다).
-    // 추천은 한 번에 여러 건이 오고 서로 독립이라, 하나 때문에 배치 전체를 날리면
-    // 트렌드 조회·자동완성까지 다시 하게 된다. 제목·키워드는 그대로 발행문과 검색 결과에
-    // 올라가므로 조용히 통과시킬 수는 없다(`findReplacementChars` 주석 참고).
-    if (findReplacementChars(`${title}\n${keyword}\n${rationale}`).length > 0) continue;
-    const difficulty = (Math.max(1, Math.min(3, Number(difficultyStr) || 1)) as 1 | 2 | 3);
-    out.push({ title, keyword, category, difficulty, rationale });
-  }
-  return out;
-}
-
-function pick(s: string, tag: string): string {
-  const m = s.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
-  return m ? m[1].trim() : "";
 }

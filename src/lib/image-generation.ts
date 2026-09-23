@@ -1,7 +1,9 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { imageFileIsUsable } from "./draft-image-integrity";
 import { dataPath } from "./data-path";
 import { db, type BodyImage, type BodyImagesPayload } from "./db";
+import { hasProtectedTopicRegistration } from "./draft-registration";
 import {
   currentDraftImageOperation,
   releaseDraftImageLock,
@@ -18,10 +20,12 @@ import {
   type Job,
 } from "./job-registry";
 import { loadSceneRoleResolver, type SceneRoleResolver } from "./image-scene-roles";
+import { planBodyScenes } from "./body-shot-plan";
 import { splitBodyForImages } from "./markdown";
 import { logOperation } from "./operation-log";
 import { generateImagesStreaming, type ImageContext, type ImageSection } from "./thumbnails";
 import { SQL_NOW } from "./kst";
+import { recoveryImageSourceKey } from "./recovery-model";
 
 interface DraftRow {
   title: string;
@@ -40,15 +44,18 @@ export type StartImageGenerationResult =
   | { ok: true; job: Job; created: boolean }
   | { ok: false; status: 404 | 409; error: string };
 
-export function startImageGeneration(draftId: number): StartImageGenerationResult {
+export function startImageGeneration(
+  draftId: number,
+  deps: { generate?: typeof generateImagesStreaming } = {}
+): StartImageGenerationResult {
+  const draft = loadDraft(draftId);
+  if (draft && (draft.topic_status === "scheduled" || draft.topic_status === "published" ||
+    hasProtectedTopicRegistration(db(), draft.topic_id))) {
+    return { ok: false, status: 409, error: "예약 또는 발행 상태이거나 등록 중·등록 완료·확인 대기 이력이 있는 글은 이미지를 변경할 수 없습니다." };
+  }
   const existing = getImageGenerationJob(draftId);
   if (existing?.status === "running") return { ok: true, job: existing, created: false };
-
-  const draft = loadDraft(draftId);
   if (!draft) return { ok: false, status: 404, error: "draft not found" };
-  if (draft.topic_status === "scheduled" || draft.topic_status === "published") {
-    return { ok: false, status: 409, error: "예약 또는 발행 상태에서는 이미지를 변경할 수 없습니다." };
-  }
 
   const lease = tryAcquireDraftImageLock(draftId, "전체 이미지 생성");
   if (!lease) {
@@ -66,18 +73,11 @@ export function startImageGeneration(draftId: number): StartImageGenerationResul
     existingPayload = loadExistingPayload(draftId);
     removeJob(key);
     job = getOrCreateJob(key, "thumbnails").job;
-    db()
-      .prepare(
-        `UPDATE topics SET status = 'review'
-         WHERE status = 'review_done'
-           AND id = (SELECT topic_id FROM drafts WHERE id = ?)`
-      )
-      .run(draftId);
   } catch (error) {
     releaseDraftImageLock(lease);
     throw error;
   }
-  void (async () => {
+  const completion = (async () => {
     logOperation({
       kind: "images",
       status: "started",
@@ -85,21 +85,10 @@ export function startImageGeneration(draftId: number): StartImageGenerationResul
       draftId,
       detail: { sections: targetSections(draft.body_md).length },
     });
-    await runImageJob(job, draftId, draft, existingPayload);
+    await runImageJob(job, draftId, draft, existingPayload, deps.generate ?? generateImagesStreaming);
   })().catch((error) => {
     if (job.status === "running") {
       const message = error instanceof Error ? error.message : String(error);
-      try {
-        db()
-          .prepare(
-            `UPDATE topics SET status = 'review'
-             WHERE status = 'thumbnailing'
-               AND id = (SELECT topic_id FROM drafts WHERE id = ?)`
-          )
-          .run(draftId);
-      } catch {
-        // 원인이 DB 장애일 수 있으므로 상태 복구 실패가 final event를 막지 않게 한다.
-      }
       try {
         logOperation({
           kind: "images",
@@ -114,6 +103,7 @@ export function startImageGeneration(draftId: number): StartImageGenerationResul
       emitFinal(job, "error", "error", { message });
     }
   }).finally(() => releaseDraftImageLock(lease));
+  job.meta.completion = completion;
 
   return { ok: true, job, created: true };
 }
@@ -159,14 +149,14 @@ export function summarizeMarkdownForImage(md: string, maxLength = 360): string {
     .slice(0, maxLength);
 }
 
-// `resolveSceneRole`을 넘기면 섹션마다 청사진의 촬영 지시를 붙인다. 없으면 카테고리
-// 가이드만 남아 본문 사진이 서로 비슷해진다(image-scene-roles.ts 주석 참고).
+// 기본 계획은 현재 본문 전체에서 만든다. 명시적으로 주입한 해석기는 그대로 사용한다.
 // 진행률 표시(`emitProgress(job, "init", { slots })`)도 이 배열을 쓰므로
 // 슬롯 개수·순서는 그대로 유지한다.
-function targetSections(
+export function targetSections(
   bodyMd: string,
   resolveSceneRole?: SceneRoleResolver
 ): ImageSection[] {
+  const planned = resolveSceneRole ? undefined : planBodyScenes(bodyMd ?? "");
   const segments = splitBodyForImages(bodyMd ?? "").filter(
     (segment) => !segment.isClosing && segment.sectionIndex >= 0
   );
@@ -178,7 +168,7 @@ function targetSections(
       // 이미지 프롬프트가 "이 부분이 무슨 이야기인지"를 알아야 장면이 본문과 붙는다.
       heading: segment.label,
       sectionSummary: summarizeMarkdownForImage(segment.md, 320),
-      sceneRole: resolveSceneRole?.(segment.sectionIndex, segment.label),
+      sceneRole: resolveSceneRole ? resolveSceneRole(segment.sectionIndex, segment.label) : planned?.get(segment.sectionIndex),
     })),
   ];
 }
@@ -187,7 +177,8 @@ async function runImageJob(
   job: Job,
   draftId: number,
   draft: DraftRow,
-  existingPayload: ExistingImagesPayload | undefined
+  existingPayload: ExistingImagesPayload | undefined,
+  generate: typeof generateImagesStreaming
 ): Promise<void> {
   const conn = db();
   const context: ImageContext = {
@@ -195,99 +186,127 @@ async function runImageJob(
     title: draft.title,
     category: draft.topic_category,
     bodySummary: summarizeMarkdownForImage(draft.body_md ?? "", 600),
+    bodyMd: draft.body_md,
   };
   const sections = targetSections(draft.body_md, loadSceneRoleResolver(conn, draft.topic_id, draft.body_md ?? ""));
-  const images: BodyImage[] = [];
+  job.meta.slots = sections;
+  const sourceKey = recoveryImageSourceKey(draft.title, draft.body_md);
+  // 구버전·다른 원고는 최상위 묶음에 섞지 않는다. 새 후보만 preparation에서 이어받는다.
+  const incremental = !existingPayload || existingPayload.parsed?.sourceKey === sourceKey;
+  const previousBundle = incremental ? existingPayload?.parsed :
+    existingPayload?.parsed?.preparation?.sourceKey === sourceKey ? existingPayload.parsed.preparation : undefined;
+  let expectedRaw = existingPayload?.raw;
+  let expectedStatus = draft.topic_status;
+  let images: BodyImage[] = [];
+  const generatedImages: BodyImage[] = [];
+  const checkpointed: BodyImage[] = [];
+  const controller = new AbortController();
+  let iterator: ReturnType<typeof generate> | undefined;
+  let filesBefore: Set<string> | undefined;
   let fatalMessage: string | undefined;
-  job.meta.images = images;
-  emitProgress(job, "init", { slots: sections });
+
+  const checkpoint = (write: boolean, finish = false, install = incremental) => {
+    let raw = expectedRaw;
+    if (write) {
+      const bundle = { images, sourceKey, generatedAt: new Date().toISOString() };
+      const payload: BodyImagesPayload = install ? { ...existingPayload?.parsed, ...bundle } :
+        { ...existingPayload!.parsed!, preparation: bundle };
+      if (install) delete payload.preparation;
+      raw = JSON.stringify(payload);
+    }
+    const nextStatus = (write && expectedStatus === "review_done") || (finish && expectedStatus === "thumbnailing")
+      ? "review" : expectedStatus;
+    conn.transaction(() => {
+      const current = loadDraft(draftId);
+      if (!current || current.title !== draft.title || current.body_md !== draft.body_md ||
+        current.topic_id !== draft.topic_id || current.topic_status !== expectedStatus ||
+        hasProtectedTopicRegistration(conn, current.topic_id) ||
+        loadExistingPayload(draftId)?.raw !== expectedRaw) {
+        throw new Error("이미지 생성 중 원고, 상태 또는 이미지가 변경되어 결과를 저장하지 않았습니다.");
+      }
+      if (write) conn.prepare(
+        `INSERT INTO draft_body_images (draft_id, payload, generated_at)
+         VALUES (?, ?, ${SQL_NOW})
+         ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = ${SQL_NOW}`
+      ).run(draftId, raw);
+      if (nextStatus !== expectedStatus) {
+        conn.prepare("UPDATE topics SET status = ? WHERE id = ?").run(nextStatus, draft.topic_id);
+      }
+    }).immediate();
+    expectedRaw = raw;
+    if (write) checkpointed.push(...images);
+    expectedStatus = nextStatus;
+  };
 
   try {
-    for await (const generated of generateImagesStreaming(context, sections)) {
-      const image: BodyImage = {
-        sectionIndex: generated.sectionIndex,
-        heading: generated.heading,
-        imageUrl: generated.imageUrl ?? null,
-        status: generated.status,
-        error: generated.error,
-        modelUsed: generated.modelUsed,
-        fallbackFrom: generated.fallbackFrom,
-      };
-      images.push(image);
-      emitProgress(job, "image", image);
+    if (existingPayload && (!existingPayload.parsed || typeof existingPayload.parsed.generatedAt !== "string" ||
+      (existingPayload.parsed.sourceKey !== undefined && typeof existingPayload.parsed.sourceKey !== "string") ||
+      !existingPayload.parsed.images.every(validStoredImage))) {
+      throw new Error("저장된 이미지 기록의 필드 형식이 잘못되어 생성을 중단했습니다.");
     }
-  } catch (error) {
-    fatalMessage = error instanceof Error ? error.message : String(error);
-  } finally {
-    images.sort((a, b) => a.sectionIndex - b.sectionIndex);
-    const result = classifyImageJobResult(images, fatalMessage);
-    const generatedAt = new Date().toISOString();
-    const topic = conn
-      .prepare(
-        `SELECT t.id, t.status FROM topics t
-         JOIN drafts d ON d.topic_id = t.id WHERE d.id = ?`
-      )
-      .get(draftId) as { id: number; status: string } | undefined;
-    if (topic?.status === "scheduled" || topic?.status === "published") {
-      await removeUnreferencedImageFiles(draftId, images, existingPayload?.parsed?.images ?? []);
-      const lockedResult = {
-        ...result,
-        outcome: "error" as const,
-        message: "이미지 생성 중 예약 또는 발행 상태로 변경되어 결과를 저장하지 않았습니다.",
-      };
-      logOperation({
-        kind: "images",
-        status: "failed",
-        message: `이미지 생성 결과 폐기(상태 변경): ${draft.title}`,
-        topicId: topic.id,
-        draftId,
-        detail: lockedResult,
+    const preparation = existingPayload?.parsed?.preparation;
+    if (preparation !== undefined && (!preparation || typeof preparation.sourceKey !== "string" ||
+      !Array.isArray(preparation.images) || typeof preparation.generatedAt !== "string" ||
+      !preparation.images.every(validStoredImage))) {
+      throw new Error("준비 중인 이미지 기록의 필드 형식이 잘못되어 생성을 중단했습니다.");
+    }
+    for (const section of sections) {
+      let previous: BodyImage | undefined;
+      for (const image of previousBundle?.images ?? []) {
+        if (image.sectionIndex === section.sectionIndex && await usableImage(image, draftId)) { previous = image; break; }
+      }
+      images.push(previous ?? {
+        sectionIndex: section.sectionIndex, heading: section.heading, imageUrl: null,
+        status: "failed", error: "이미지가 없거나 파일을 사용할 수 없어 생성이 필요합니다.",
       });
-      emitFinal(job, "error", "error", lockedResult);
-      return;
     }
-    let finalImages = images;
-    let shouldPersist = true;
-
-    if (result.outcome === "error" && existingPayload) {
-      shouldPersist = false;
-    } else if (result.outcome === "partial" && existingPayload?.parsed) {
-      finalImages = mergePartialImages(images, existingPayload.parsed.images);
-    }
+    job.meta.images = images;
+    // 역할은 전체 본문으로 먼저 확정한다. 재개 시 남은 슬롯만으로 다시 배정하지 않는다.
+    const pending = sections.filter((section) => images.find((image) => image.sectionIndex === section.sectionIndex)?.status !== "done");
+    job.meta.pendingSections = pending.map((section) => section.sectionIndex);
+    emitProgress(job, "init", { slots: sections });
+    const normalized = JSON.stringify(images) !== JSON.stringify(previousBundle?.images);
+    checkpoint(pending.length > 0 || normalized);
 
     try {
-      if (shouldPersist) {
-        const payload: BodyImagesPayload = { images: finalImages, generatedAt };
-        conn
-          .prepare(
-            `INSERT INTO draft_body_images (draft_id, payload, generated_at)
-             VALUES (?, ?, ${SQL_NOW})
-             ON CONFLICT(draft_id) DO UPDATE SET payload = excluded.payload, generated_at = ${SQL_NOW}`
-          )
-          .run(draftId, JSON.stringify(payload));
+      if (pending.length > 0) {
+        // 저장 중 취소되면 공급자가 URL을 반환하지 못할 수도 있다. 잠금 안에서 새 파일 차집합도 회수한다.
+        filesBefore = new Set(await ownImageUrls(draftId));
+        checkpoint(false);
+        iterator = generate(context, pending, { signal: controller.signal,
+          onGenerated: (image) => generatedImages.push({ ...image, imageUrl: image.imageUrl ?? null }),
+        });
+      }
+      while (iterator) {
+        checkpoint(false);
+        const next = await iterator.next();
+        if (next.done) break;
+        const generated = next.value;
+        let image: BodyImage = { ...generated, imageUrl: generated.imageUrl ?? null };
+        generatedImages.push(image);
+        if (!pending.some((section) => section.sectionIndex === image.sectionIndex)) {
+          throw new Error("요청하지 않은 이미지 슬롯이 반환되어 생성을 중단했습니다.");
+        }
+        if (!await usableImage(image, draftId)) image = {
+          ...image, imageUrl: null, status: "failed", error: image.error ?? "생성된 이미지 파일을 사용할 수 없습니다.",
+        };
+        images = mergePartialImages([image], images);
+        job.meta.images = images;
+        checkpoint(true);
+        job.meta.pendingSections = (job.meta.pendingSections as number[]).filter((index) => index !== image.sectionIndex);
+        emitProgress(job, "image", image);
       }
     } catch (error) {
-      await removeUnreferencedImageFiles(
-        draftId,
-        images,
-        existingPayload?.parsed?.images ?? []
-      );
-      throw error;
+      // for-await의 자동 return보다 먼저 취소해야, generator의 drain이 신호를 기다리며 막히지 않는다.
+      controller.abort(error);
+      fatalMessage = error instanceof Error ? error.message : String(error);
+    } finally {
+      controller.abort();
+      await iterator?.return(undefined);
     }
 
-    const retainedImages = shouldPersist
-      ? finalImages
-      : existingPayload?.parsed?.images ?? [];
-    await removeUnreferencedImageFiles(
-      draftId,
-      [...images, ...(shouldPersist ? existingPayload?.parsed?.images ?? [] : [])],
-      retainedImages
-    );
-
-    if (topic?.status === "thumbnailing") {
-      conn.prepare("UPDATE topics SET status = 'review' WHERE id = ?").run(topic.id);
-    }
-
+    const result = classifyImageJobResult(images, fatalMessage);
+    checkpoint(!incremental && result.outcome === "success", true, true);
     logOperation({
       kind: "images",
       status: result.outcome === "error" ? "failed" : result.outcome === "partial" ? "warn" : "success",
@@ -296,7 +315,7 @@ async function runImageJob(
         : result.outcome === "partial"
           ? `이미지 일부 생성 실패(${result.failed}개): ${draft.title}`
           : `이미지 생성 완료: ${draft.title}`,
-      topicId: topic?.id ?? null,
+      topicId: draft.topic_id,
       draftId,
       detail: result,
     });
@@ -306,39 +325,108 @@ async function runImageJob(
       if (result.outcome === "partial") emitProgress(job, "partial", result);
       emitFinal(job, "done", "done", result);
     }
+  } finally {
+    // 저장 뒤 로그·이벤트가 실패해도 체크포인트 파일을 지우지 않는다. 다른 편집의 참조도 보존한다.
+    // DB를 읽지 못하면 참조 여부를 모르므로 정리를 생략하는 편이 안전하다.
+    let current: ExistingImagesPayload | undefined;
+    let readable = true;
+    try { current = loadExistingPayload(draftId); } catch { readable = false; }
+    if (readable && (!current || (current.parsed && current.parsed.images.every(validStoredImage) &&
+      (!current.parsed.preparation || (Array.isArray(current.parsed.preparation.images) && current.parsed.preparation.images.every(validStoredImage))))) &&
+      (filesBefore || generatedImages.length > 0)) {
+      const lateUrls = filesBefore ? (await ownImageUrls(draftId)).filter((url) => !filesBefore?.has(url)) : [];
+      await removeUnreferencedImageFiles(draftId,
+        [...generatedImages.flatMap((image) => image.imageUrl ? [image.imageUrl] : []), ...lateUrls],
+        [...(existingPayload?.parsed?.images ?? []), ...(existingPayload?.parsed?.preparation?.images ?? []),
+          ...checkpointed, ...(current?.parsed?.images ?? []), ...(current?.parsed?.preparation?.images ?? [])]);
+    }
   }
 }
 
 export function mergePartialImages(generated: BodyImage[], previous: BodyImage[]): BodyImage[] {
-  const previousBySection = new Map(previous.map((image) => [image.sectionIndex, image]));
-  return generated.map((image) => {
-    const existing = previousBySection.get(image.sectionIndex);
-    return image.status === "failed" && existing?.status === "done" && existing.imageUrl
-      ? existing
-      : image;
-  });
+  // 출처·파일의 적격성은 호출부에서 확인한다. 미반환 슬롯도 합집합에 남겨 중단 후 이어받는다.
+  const bySection = new Map(previous.map((image) => [image.sectionIndex, image]));
+  for (const image of generated) {
+    const existing = bySection.get(image.sectionIndex);
+    if (image.status === "done" && image.imageUrl || existing?.status !== "done" || !existing.imageUrl) {
+      bySection.set(image.sectionIndex, image);
+    }
+  }
+  return [...bySection.values()].sort((a, b) => a.sectionIndex - b.sectionIndex);
+}
+
+// 미기록 옛 사진을 부분 성공과 섞었다고 현재 원고의 사진으로 인증하지 않는다.
+export function imageGenerationSourceKey(
+  title: string, bodyMd: string, generated: BodyImage[], previous?: BodyImagesPayload | null
+): string | undefined {
+  const key = recoveryImageSourceKey(title, bodyMd);
+  const sections = targetSections(bodyMd);
+  const reused = previous?.images.some((image) => image.status === "done" && image.imageUrl &&
+    sections.some((section) => section.sectionIndex === image.sectionIndex) &&
+    (!generated.some((item) => item.sectionIndex === image.sectionIndex && item.status === "done" && item.imageUrl) ||
+      generated.some((item) => item.sectionIndex === image.sectionIndex && item.status === "done" && item.imageUrl === image.imageUrl)));
+  // 명시된 키는 빈 문자열이라도 지우지 않는다. 미기록 옛 사진을 실제 재사용할 때만 undefined다.
+  return reused ? previous?.sourceKey : key;
 }
 
 async function removeUnreferencedImageFiles(
   draftId: number,
-  candidates: BodyImage[],
+  candidates: string[],
   retained: BodyImage[]
 ): Promise<void> {
   const retainedUrls = new Set(retained.map((image) => image.imageUrl).filter(Boolean));
   const paths = new Set<string>();
-  for (const image of candidates) {
-    if (!image.imageUrl || retainedUrls.has(image.imageUrl)) continue;
-    const filePath = localImagePath(image.imageUrl, draftId);
+  for (const url of candidates) {
+    if (retainedUrls.has(url)) continue;
+    const filePath = await localImagePath(url, draftId);
     if (filePath) paths.add(filePath);
   }
   await Promise.all([...paths].map((filePath) => fs.rm(filePath, { force: true }).catch(() => {})));
 }
 
-function localImagePath(url: string, draftId: number): string | null {
-  const match = url.match(/\/api\/drafts\/(\d+)\/thumbnails\/images\/(.+)$/);
-  if (!match || Number(match[1]) !== draftId) return null;
+async function ownImageUrls(draftId: number): Promise<string[]> {
+  const root = await fs.realpath(dataPath());
+  const directory = path.join(root, "thumbnails", String(draftId));
+  try {
+    if (await fs.realpath(directory) !== directory) throw new Error("이미지 폴더의 실제 경로가 초안 경로와 다릅니다.");
+    return (await fs.readdir(directory)).filter((name) => /^[a-zA-Z0-9._-]+$/.test(name))
+      .map((name) => `/api/drafts/${draftId}/thumbnails/images/${name}`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  }
+}
 
-  const base = dataPath("thumbnails", String(draftId));
-  const candidate = path.resolve(base, match[2]);
-  return candidate.startsWith(`${path.resolve(base)}${path.sep}`) ? candidate : null;
+function validStoredImage(value: unknown): value is BodyImage {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const image = value as BodyImage;
+  const scene = image.scenePlan;
+  return Number.isSafeInteger(image.sectionIndex) && image.sectionIndex >= -1 && typeof image.heading === "string" &&
+    (image.imageUrl === null || typeof image.imageUrl === "string") && (image.status === "done" || image.status === "failed") &&
+    [image.error, image.modelUsed, image.fallbackFrom].every((field) => field === undefined || typeof field === "string") &&
+    (scene === undefined || (!!scene && typeof scene === "object" && !Array.isArray(scene) &&
+      [scene.role, scene.shotType, scene.subject, scene.action, scene.support, scene.sceneKey].every((field) => typeof field === "string") &&
+      (scene.fallbackReason === null || typeof scene.fallbackReason === "string")));
+}
+
+async function localImagePath(url: string, draftId: number): Promise<string | null> {
+  const match = url.match(/^\/api\/drafts\/(\d+)\/thumbnails\/images\/([a-zA-Z0-9._-]+)$/);
+  if (!match || match[1] !== String(draftId)) return null;
+
+  try {
+    const root = await fs.realpath(dataPath());
+    // 재사용할 운영 파일은 빌드 자산이 아니다. 아래 실제 경로·파일 검사는 유지한다.
+    const candidate = path.join(/* turbopackIgnore: true */ root, "thumbnails", String(draftId), match[2]);
+    if (path.dirname(candidate) !== path.join(root, "thumbnails", String(draftId))) return null;
+    if (await fs.realpath(candidate) !== candidate || !(await fs.lstat(candidate)).isFile()) return null;
+    return candidate;
+  } catch {
+    // 파일이 없거나 안전하게 읽을 수 없으면 재생성 대상이지 재사용 가능한 성공이 아니다.
+    return null;
+  }
+}
+
+async function usableImage(image: BodyImage, draftId: number): Promise<boolean> {
+  if (image.status !== "done" || !image.imageUrl) return false;
+  return imageFileIsUsable(image.imageUrl, draftId);
 }

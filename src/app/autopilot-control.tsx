@@ -1,42 +1,18 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Rocket, X } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Label, Toggle } from "@/components/ui/field";
+import type { AutopilotPreview } from "@/lib/autopilot";
 
 interface AutopilotConfig {
   enabled: boolean;
   hour: number;
   preview?: AutopilotPreview;
-}
-
-interface AutopilotPreview {
-  running: boolean;
-  publishCandidates: number;
-  queued: number;
-  review: number;
-  reviewDone: number;
-  scheduled: number;
-  dailyPublishCount: number;
-  nextPublishDay: string | null;
-  nextDayTaken: number;
-  nextDayOpen: number;
-  warnings: string[];
-  nextSteps: string[];
-  plan: AutopilotPlanStep[];
-}
-
-interface AutopilotPlanStep {
-  type: string;
-  label: string;
-  count: number;
-  enabled: boolean;
-  detail: string;
-  warnings: string[];
 }
 
 // 셀렉트 테두리에 `line-strong`을 쓰는 이유는 field.tsx 헤더 주석과 같다 — 컨트롤 경계는
@@ -47,7 +23,7 @@ const CONTROL =
   "h-8 cursor-pointer rounded-md border border-line-strong bg-raised px-2 text-xs text-ink focus:border-info";
 
 // 자동 운전 설정 컨트롤 — 헤더 드롭다운.
-// 매일 설정 시각에 [후보 부족 시 추천 → 초안·썸네일 생성 → (검수 스킵) → 예약발행]을 사람
+// 매일 설정 시각에 [후보 부족 시 추천 → 초안·썸네일 생성 → 자동 검사 → 예약발행]을 사람
 // 개입 없이 수행한다. 서버 ticker(instrumentation.ts → autopilot.ts)가 실제 실행을 담당.
 //
 // **글 업로드 파이프라인만 다룬다.** 하트·댓글·신청 자동실행은 각 자동화 패널
@@ -59,14 +35,32 @@ export function AutopilotControl() {
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
+  const actionInFlight = useRef(false);
+  const loadInFlight = useRef<Promise<AutopilotConfig | null> | null>(null);
 
-  async function loadConfig() {
-    try {
-      const res = await fetch("/api/autopilot", { cache: "no-store" });
-      if (res.ok) setCfg((await res.json()) as AutopilotConfig);
-    } catch {
-      // 무시
-    }
+  function loadConfig(): Promise<AutopilotConfig | null> {
+    if (loadInFlight.current) return loadInFlight.current;
+    setLoading(true);
+    setLoadError(null);
+    const request = (async () => {
+      try {
+        const config = await requestConfig();
+        setCfg(config);
+        return config;
+      } catch (error) {
+        setLoadError(`설정·실행 현황 조회 실패: ${errorText(error)}`);
+        return null;
+      } finally {
+        setLoading(false);
+        loadInFlight.current = null;
+      }
+    })();
+    loadInFlight.current = request;
+    return request;
   }
 
   useEffect(() => {
@@ -86,36 +80,67 @@ export function AutopilotControl() {
   }, [open, confirmOpen]);
 
   async function patch(next: Partial<AutopilotConfig>) {
+    if (actionInFlight.current || loadInFlight.current) return;
+    actionInFlight.current = true;
     setSaving(true);
+    setSaveError(null);
     try {
-      const res = await fetch("/api/autopilot", {
+      const config = await requestConfig({
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(next),
       });
-      if (res.ok) setCfg((await res.json()) as AutopilotConfig);
-    } catch {
-      // 무시
+      setCfg(config);
+    } catch (error) {
+      setSaveError(`설정 저장 실패: ${errorText(error)}`);
     } finally {
       setSaving(false);
+      actionInFlight.current = false;
+    }
+  }
+
+  async function prepareConfirm() {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
+    setRunError(null);
+    try {
+      const fresh = await loadConfig();
+      if (!fresh?.preview) return;
+      if (fresh.preview.running) {
+        setRunError("자동 실행이 이미 진행 중입니다.");
+        return;
+      }
+      setConfirmOpen(true);
+    } finally {
+      actionInFlight.current = false;
     }
   }
 
   async function runNow() {
+    if (actionInFlight.current) return;
+    actionInFlight.current = true;
     setConfirmOpen(false);
-    if (running) return;
     setRunning(true);
     setNotice(null);
+    setRunError(null);
     try {
+      const fresh = await loadConfig();
+      if (!fresh?.preview) return;
+      if (fresh.preview.running) {
+        setRunError("자동 실행이 이미 진행 중입니다.");
+        return;
+      }
       const res = await fetch("/api/autopilot", { method: "POST" });
-      const data = (await res.json().catch(() => ({}))) as { error?: string };
-      if (res.ok) setNotice("자동 실행을 백그라운드에서 시작했습니다. 로그·예약 큐에서 진행 상황을 확인하세요.");
-      else setNotice(data.error ?? "실행 시작 실패");
+      const data = (await res.json()) as { started?: boolean; error?: string };
+      if (!res.ok || data.started !== true) throw new Error(data.error ?? "실행 시작을 확인하지 못했습니다.");
+      setNotice("자동 실행을 백그라운드에서 시작했습니다. 로그·예약 큐에서 진행 상황을 확인하세요.");
+      await loadConfig();
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : String(err));
+      setRunError(errorText(err));
+      await loadConfig();
     } finally {
       setRunning(false);
-      void loadConfig();
+      actionInFlight.current = false;
     }
   }
 
@@ -131,7 +156,11 @@ export function AutopilotControl() {
       <Button
         variant={enabled ? "success" : "outline"}
         size="md"
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setOpen(!open);
+          if (!open) void loadConfig();
+        }}
+        disabled={saving || running}
         aria-expanded={open}
         aria-haspopup="dialog"
         title="자동 실행 — 매일 추천·생성·예약 등록"
@@ -143,7 +172,7 @@ export function AutopilotControl() {
         // 부유 레이어라 `overlay`를 쓴다 — `surface`로 두면 뒤쪽 카드와 같은 톤이라
         // 경계가 사라진다(batch-draft-button 팝오버와 같은 판단).
         <div
-          className="absolute top-full right-0 z-40 mt-2 w-80 rounded-xl border border-line bg-overlay p-3 shadow-lg"
+          className="absolute top-full right-0 z-40 mt-2 max-h-[80dvh] w-80 max-w-[calc(100vw-2rem)] overflow-y-auto rounded-xl border border-line bg-overlay p-3 shadow-lg"
           role="dialog"
           aria-label="자동 실행 설정"
         >
@@ -153,15 +182,21 @@ export function AutopilotControl() {
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </Button>
           </div>
+          {[loadError, saveError, runError].filter(Boolean).map((error) => (
+            <p key={error} className="mb-2 text-xs text-fail-fg" role="alert">{error}</p>
+          ))}
+          <Button variant="ghost" size="sm" disabled={loading || saving || running} onClick={() => void loadConfig()}>
+            {loading ? "현황 확인 중..." : "현황 새로고침"}
+          </Button>
           {!cfg ? (
             <p className="py-3 text-center text-[11px] text-ink-mid" role="status">
-              불러오는 중...
+              {loading ? "불러오는 중..." : "설정을 불러오지 못했습니다. 다시 조회해주세요."}
             </p>
           ) : (
             <div className="space-y-3">
               <Toggle
                 checked={cfg.enabled}
-                disabled={saving}
+                disabled={saving || loading || running}
                 onChange={(checked) => patch({ enabled: checked })}
                 label="자동 실행 켜기"
                 className="rounded-md border border-line p-2.5"
@@ -172,7 +207,7 @@ export function AutopilotControl() {
                 <select
                   id="autopilot-hour"
                   value={cfg.hour}
-                  disabled={saving}
+                  disabled={saving || loading || running}
                   onChange={(e) => patch({ hour: Number(e.target.value) })}
                   className={CONTROL}
                 >
@@ -188,11 +223,11 @@ export function AutopilotControl() {
                   발행일에 이미 잡힌 예약을 뺀 만큼을 만든다. 같은 숫자를 두 자리에서 고칠 수
                   있으면 어느 쪽이 실제 발행량인지 알 수 없다. 대신 그 계산 결과를 읽기 전용으로
                   보여 준다 — 지금 누르면 몇 개가 나가는지가 판단에 필요한 정보다.
-                  검토 스킵 체크박스도 없다: 자동 발행은 항상 검토 없이 예약한다. */}
+                  사람 검토를 기다리지는 않지만 자동 검사는 통과해야 한다. */}
               <div className="rounded-md border border-line bg-raised p-2.5 text-[11px] leading-snug text-ink-mid">
                 <span className="font-semibold text-ink">생성 개수는 하루 발행 건수를 따릅니다.</span>
                 <div className="mt-1">{targetLine(cfg.preview)}</div>
-                <div className="mt-1">생성된 글은 검토 없이 바로 예약됩니다.</div>
+                <div className="mt-1">사람 확인 없이 진행하지만 자동 검사·슬롯 배정을 통과한 글만 예약합니다. 빈자리를 모두 채우거나 등록 성공을 보장하지 않습니다.</div>
               </div>
 
               {cfg.preview && <AutopilotPreviewBox preview={cfg.preview} />}
@@ -200,15 +235,14 @@ export function AutopilotControl() {
               <Button
                 variant="success"
                 size="md"
-                onClick={() => setConfirmOpen(true)}
-                disabled={running}
+                onClick={() => void prepareConfirm()}
+                disabled={running || saving || loading || !cfg.preview || cfg.preview.running}
                 className="w-full"
               >
-                {running ? "실행 시작 중..." : "지금 1회 실행"}
+                {running ? "실행 시작 중..." : cfg.preview?.running ? "자동 실행 진행 중" : "지금 1회 실행"}
               </Button>
               {notice && (
-                // 실행 시작 성공과 실패가 같은 자리에 나온다. 성공마다 스크린리더를 끊을
-                // 이유는 없으므로 `alert`가 아니라 `status`로 둔다.
+                // 시작 성공은 상태 안내, 오류는 위쪽 alert에서 따로 알린다.
                 <p className="text-[10px] leading-snug text-ink-mid" role="status" aria-live="polite">
                   {notice}
                 </p>
@@ -225,15 +259,14 @@ export function AutopilotControl() {
         open={confirmOpen}
         onClose={() => setConfirmOpen(false)}
         title="지금 자동 실행을 1회 시작할까요?"
-        description="생성된 글이 사람 확인 없이 네이버에 예약됩니다. 자동 발행에는 검토 단계가 없습니다."
+        description="사람 확인 없이 진행합니다. 아래 건수는 상한이며 자동 검사·예약 슬롯·계정 상태에 따라 보류되거나 줄어들 수 있습니다."
         footer={
           <>
             <Button variant="outline" size="md" onClick={() => setConfirmOpen(false)}>
               취소
             </Button>
-            {/* 되돌리기 어려운 대외 동작(네이버 예약)이라 `danger`다. 검토 단계가 없어졌으므로
-                이 버튼은 항상 그 무게를 갖는다. */}
-            <Button variant="danger" size="md" onClick={runNow}>
+            {/* 사람 확인 없이 네이버에 예약하므로 대외 동작의 무게를 유지한다. */}
+            <Button variant="danger" size="md" onClick={runNow} disabled={running || saving || loading || !cfg?.preview || cfg.preview.running}>
               지금 실행
             </Button>
           </>
@@ -248,7 +281,7 @@ export function AutopilotControl() {
                   <li key={step.type} className="flex items-center justify-between gap-2">
                     <span className="min-w-0 truncate text-ink">{step.label}</span>
                     {step.count > 0 && (
-                      <span className="tabular shrink-0 font-mono text-ink-mid">{step.count}건</span>
+                      <span className="tabular shrink-0 font-mono text-ink-mid">최대 {step.count}건</span>
                     )}
                   </li>
                 ))}
@@ -257,6 +290,12 @@ export function AutopilotControl() {
               <p className="text-xs text-ink-mid">현재 즉시 처리할 작업이 적습니다.</p>
             )}
           </div>
+          {cfg?.preview && <p className="text-xs leading-relaxed text-ink-mid">
+            기존 대기 {cfg.preview.selectedQueuedIds.length}건 선택, 새 추천 최대 {cfg.preview.newRecommendationUpperBound}건.
+            제작 중·검토 글 {cfg.preview.pipelineReserved}건은 자리를 유지합니다.
+            자동 복구는 전체 단계 합쳐 최대 {cfg.preview.recoveryLimit}편,
+            기존 미등록 예약 {cfg.preview.pendingRegistrations}건을 포함해 등록 처리는 최대 {cfg.preview.registerPerRun}건입니다.
+          </p>}
           {previewWarnings.length > 0 && (
             // 확인 모달 안의 주의사항은 **사용자가 지금 판단해야 하는 정보**라 `role="alert"`를
             // 준다. 모달이 열리는 순간에만 발화하므로 반복 방해가 없다.
@@ -281,7 +320,7 @@ export function AutopilotControl() {
 function targetLine(preview?: AutopilotPreview): string {
   if (!preview) return "다음 발행일 빈자리를 계산합니다.";
   if (preview.nextPublishDay === null) return "조회 범위 안에 발행일이 없습니다(발행 설정 확인).";
-  return `${preview.nextPublishDay} 하루 ${preview.dailyPublishCount}건 중 ${preview.nextDayTaken}건 예약됨 → ${preview.nextDayOpen}건 채웁니다.`;
+  return `${preview.nextPublishDay} 하루 ${preview.dailyPublishCount}건 중 ${preview.nextDayTaken}건 예약됨 → 빈자리 ${preview.nextDayOpen}건. 제작 중·검토 글 ${preview.pipelineReserved}건을 빼고 새 제작 상한을 정합니다.`;
 }
 
 function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
@@ -294,7 +333,7 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
         <Badge tone={preview.running ? "info" : "neutral"}>{preview.running ? "실행 중" : "대기"}</Badge>
       </div>
       {/* 공용 `StatTile`을 쓰지 않는다 — 그건 값이 24px인 KPI 타일이라 한 줄에 4개가
-          놓이는 페이지 폭을 전제한다. 여기는 320px 팝오버에 5개를 3열로 넣어야 해서
+          놓이는 페이지 폭을 전제한다. 여기는 320px 팝오버에 6개를 3열로 넣어야 해서
           타일 하나가 그 폭을 다 먹는다. 대신 같은 규칙(라벨 `ink-mid` · 값 `tabular
           font-mono`)만 지킨다. */}
       <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
@@ -304,7 +343,8 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
         <PreviewStat label="대기" value={preview.queued} />
         <PreviewStat label="검토" value={preview.review} />
         <PreviewStat label="예약대기" value={preview.reviewDone} />
-        <PreviewStat label="예약됨" value={preview.scheduled} />
+        <PreviewStat label="미등록 예약" value={preview.pendingRegistrations} />
+        <PreviewStat label="등록 처리 상한" value={preview.registerPerRun} />
       </div>
       {preview.plan?.length > 0 ? (
         <div className="mt-2 space-y-1.5">
@@ -323,7 +363,7 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-bold">{step.label}</span>
-                <span className="tabular font-mono">{step.enabled ? `${step.count}건` : "스킵"}</span>
+                <span className="tabular font-mono">{step.enabled ? `최대 ${step.count}건` : "현재 대상 없음"}</span>
               </div>
               <div className="mt-0.5">{step.detail}</div>
               {step.warnings.map((warning) => (
@@ -365,4 +405,19 @@ function PreviewStat({ label, value }: { label: string; value: number | string }
       <div className="mt-0.5 text-ink-mid">{label}</div>
     </div>
   );
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function requestConfig(init?: RequestInit): Promise<AutopilotConfig> {
+  const response = await fetch("/api/autopilot", { ...init, cache: "no-store" });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data?.error ?? `요청 실패 (HTTP ${response.status})`);
+  if (typeof data?.enabled !== "boolean" || !Number.isInteger(data?.hour) ||
+      typeof data?.preview?.running !== "boolean" || !Array.isArray(data.preview.plan)) {
+    throw new Error("설정·실행 현황 응답을 확인할 수 없습니다.");
+  }
+  return data;
 }

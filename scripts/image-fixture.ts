@@ -1,0 +1,5 @@
+// Sharp로 만든 2x2 PNG. 정상 이미지가 필요한 fixture에만 사용한다.
+export const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADklEQVR4nGP4DwYMEAoAU7oL9ZisIGcAAAAASUVORK5CYII=",
+  "base64"
+);

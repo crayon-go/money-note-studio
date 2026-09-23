@@ -3,6 +3,7 @@ import fs from "node:fs";
 import { dataPath } from "@/lib/data-path";
 import { migrateDatabase } from "@/lib/migrations";
 import { backfillTopicUniverse } from "@/lib/topic-universe-backfill";
+import type { BodyScenePlan } from "./body-shot-plan";
 
 let _db: Database.Database | null = null;
 
@@ -55,18 +56,21 @@ export type PublishStatus =
 // 여기서 재수출하지 않는 이유: settings-store가 db()를 import하므로 순환 import가 된다.
 // 호출부는 "./settings"에서 직접 가져온다(intSetting / boolSetting / readSettings).
 
-// 본문 삽입용 이미지 — 소제목(섹션) 단위.
+// 본문 삽입용 이미지. 생성 지시는 참고 기록이며 픽셀 내용의 검증 결과가 아니다.
 export interface BodyImage {
-  sectionIndex: number; // body_md의 몇 번째 ## 소제목인지 (0-based)
-  heading: string; // 소제목 텍스트 (프롬프트·디버깅용)
+  sectionIndex: number; // 대표 -1, 본문 이미지 조각 0 이상
+  heading: string; // 조각 표시 이름
   imageUrl: string | null; // /api/drafts/{id}/thumbnails/images/{file} (성공 시)
   status: "done" | "failed";
   error?: string;
   modelUsed?: string;
   fallbackFrom?: string;
+  scenePlan?: BodyScenePlan;
 }
 
 export interface BodyImagesPayload {
   images: BodyImage[];
   generatedAt: string;
+  sourceKey?: string;
+  preparation?: { sourceKey: string; images: BodyImage[]; generatedAt: string };
 }

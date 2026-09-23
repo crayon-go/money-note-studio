@@ -3,7 +3,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { categoryStyle } from "./category-style";
 import { TopicCard } from "./topic-card";
-import { SECTIONS, sectionOf, subCategory } from "./topic-utils";
+import { SECTIONS, sectionOf, subCategory, workflowOf } from "./topic-utils";
 import type {
   CreatingState,
   PublishCardProgress,
@@ -64,10 +64,12 @@ export function TopicSections({
   return SECTIONS.map((sec) => {
     const items = filteredTopics.filter((t) => sectionOf(t.status) === sec.key);
     const groups = grouped[sec.key] ?? [];
+    if (sec.key === "archived" && items.length === 0) return null;
+    const revertible = items.filter((topic) => workflowOf(topic).canRevert);
     // 선택 개수는 **보이는 카드** 기준이다. 필터로 감춰 둔 카드까지 세면 버튼의 숫자와
     // 실제로 되돌아가는 글이 어긋난다(되돌리기 실행도 같은 집합을 쓴다).
     const selectedScheduledCount =
-      sec.key === "scheduled" ? items.filter((t) => selectedScheduledIds.has(t.id)).length : 0;
+      sec.key === "scheduled" ? revertible.filter((t) => selectedScheduledIds.has(t.id)).length : 0;
     return (
       // `scroll-mt`가 필요하다 — 상태 바가 `sticky top-0`이라 해시로 점프하면 제목이
       // 그 아래로 숨는다(home-client.tsx의 `#topics`·`#metrics`와 같은 처리).
@@ -78,9 +80,9 @@ export function TopicSections({
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
           <div className="flex min-w-0 flex-wrap items-center gap-2">
             <h2 className="text-xl font-black tracking-tight text-ink">{sec.title}</h2>
-            {sec.key === "scheduled" && items.length > 0 && (
+            {sec.key === "scheduled" && revertible.length > 0 && (
               <ScheduledRevertControls
-                total={items.length}
+                total={revertible.length}
                 selectedCount={selectedScheduledCount}
                 reverting={reverting}
                 onSelectAll={onSelectAllScheduled}
@@ -196,7 +198,7 @@ export function TopicSections({
                           onToggleSelected={
                             t.status === "queued" && !batchRunning
                               ? () => onToggleQueuedSelection(t.id)
-                              : t.status === "scheduled" && !reverting
+                              : t.status === "scheduled" && workflowOf(t).canRevert && !reverting
                                 ? () => onToggleScheduledSelection(t.id)
                                 : undefined
                           }
@@ -266,7 +268,7 @@ function ScheduledRevertControls({
           }}
           onChange={allSelected ? onClear : onSelectAll}
           disabled={reverting}
-          aria-label={`예약 등록됨 ${total}건 전체 선택`}
+            aria-label={`되돌릴 수 있는 예약 ${total}건 전체 선택`}
           className="h-3.5 w-3.5 cursor-pointer accent-accent"
         />
         전체 선택
@@ -275,12 +277,12 @@ function ScheduledRevertControls({
         variant="outline"
         onClick={onRevert}
         disabled={selectedCount === 0 || reverting}
-        title="선택한 글을 예약 대기로 되돌립니다. 네이버에 이미 등록된 예약은 되돌리지 않습니다."
+        title="선택한 글의 예약을 되돌립니다. 현재 검사에서 보류된 글은 검토 중으로 이동하며, 이미 등록된 예약은 되돌리지 않습니다."
       >
         <Undo2 className={cn("h-3 w-3", reverting && "animate-spin")} aria-hidden="true" />
         {reverting
           ? "되돌리는 중"
-          : `예약 대기로 되돌리기${selectedCount > 0 ? ` (${selectedCount})` : ""}`}
+          : `예약 되돌리기${selectedCount > 0 ? ` (${selectedCount})` : ""}`}
       </Button>
       {selectedCount > 0 && !reverting && (
         <Button variant="ghost" onClick={onClear}>

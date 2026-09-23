@@ -24,6 +24,7 @@ import {
 } from "./auto-run-history";
 import { boolSetting, intSetting, stringSetting } from "./settings";
 import type { AutoRunKind } from "./neighbor-auto-run-keys";
+import { kstStamp, parseKstStamp } from "./kst";
 
 /** 글 발행 줄의 종류 키. 이웃 종류와 섞이지 않게 상수로 둔다. */
 export const PUBLISH_RUN_KIND = "publish";
@@ -31,6 +32,7 @@ export const PUBLISH_RUN_KIND = "publish";
 /** 패널에 보여줄 실행 이력 한 줄. 로그는 무거워서 최근 1건에만 붙인다. */
 export interface AutoRunRunView {
   id: number;
+  runDate: string;
   trigger: "auto" | "manual";
   status: "queued" | "running" | "success" | "warn" | "failed" | "cancelled";
   scheduledAt: string | null;
@@ -45,7 +47,7 @@ export interface AutoRunRunView {
 }
 
 export interface AutoRunLive {
-  /** 실행이 시작된 시각(로컬 "HH:MM:SS"). */
+  /** 실행이 시작된 날짜와 시각(로컬 "YYYY-MM-DD HH:MM:SS"). */
   startedAt: string;
   elapsedSec: number;
   target: number | null;
@@ -131,7 +133,7 @@ export function autoRunStatus(): AutoRunStatusPayload {
     const live: AutoRunLive | null =
       jobRunning && job
         ? {
-            startedAt: clockOf(job.startedAt),
+            startedAt: kstStamp(new Date(job.startedAt)),
             elapsedSec: Math.max(0, Math.round((Date.now() - job.startedAt) / 1000)),
             target: liveCounts?.target ?? null,
             visited: liveCounts?.visited ?? 0,
@@ -187,8 +189,8 @@ function publishStatus(running: AutoRunRecord[]): AutoRunKindStatus {
 
   return {
     kind: PUBLISH_RUN_KIND,
-    label: "글 발행",
-    countNoun: "발행",
+    label: "글 예약 등록",
+    countNoun: "등록",
     enabled,
     scheduledAt,
     configuredCount: intSetting("daily_publish_count"),
@@ -205,10 +207,10 @@ function publishStatus(running: AutoRunRecord[]): AutoRunKindStatus {
 
 /** 진행 중 행의 시작 시각·경과·개수. DB의 "YYYY-MM-DD HH:MM:SS"는 로컬 시각이다. */
 function liveFromRecord(record: AutoRunRecord): AutoRunLive {
-  const started = record.startedAt ? new Date(record.startedAt.replace(" ", "T")) : null;
+  const started = record.startedAt ? parseKstStamp(record.startedAt) : null;
   const startedMs = started && !Number.isNaN(started.getTime()) ? started.getTime() : Date.now();
   return {
-    startedAt: record.startedAt?.slice(11) ?? clockOf(startedMs),
+    startedAt: record.startedAt ?? "-",
     elapsedSec: Math.max(0, Math.round((Date.now() - startedMs) / 1000)),
     target: record.target,
     // 발행에는 "확인" 개수가 없다 — 0으로 채우면 화면에 "확인 0개"가 붙어 안 한 일을
@@ -221,6 +223,7 @@ function liveFromRecord(record: AutoRunRecord): AutoRunLive {
 function toView(record: AutoRunRecord): AutoRunRunView {
   return {
     id: record.id,
+    runDate: record.runDate,
     trigger: record.trigger,
     status: record.status,
     scheduledAt: record.scheduledAt,
@@ -233,11 +236,4 @@ function toView(record: AutoRunRecord): AutoRunRunView {
     finishedAt: record.finishedAt,
     durationSec: record.durationSec,
   };
-}
-
-function clockOf(ts: number): string {
-  const date = new Date(ts);
-  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(
-    date.getSeconds()
-  ).padStart(2, "0")}`;
 }

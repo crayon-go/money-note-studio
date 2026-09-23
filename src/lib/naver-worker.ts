@@ -4,15 +4,17 @@
 //   - status='pending' 항목 조회 (scheduled_at 오름차순)
 //   - 각 항목을 processing으로 선점해 중복 실행 방지
 //   - 각 항목에 대해 publishToNaver({ mode: 'reserve' }) 호출
-//   - 성공 → publish_schedules.status='submitted', naver_post_url 저장
+//   - 개별 글 URL 확인 → status='submitted', 확인 불가 → 'submitted_unverified'
 //   - 실패 → publish_schedules.status='failed', error_message 저장
 //   - 호출자는 onItemStart/onItemDone 콜백으로 진행 상황을 받을 수 있음
 
 import { requireBlogId } from "./blog-id";
 import { db } from "./db";
-import { mdToHtml, splitBodyForImages } from "./markdown";
+import { mdToHtml } from "./markdown";
+import { buildBodyPresentation } from "./body-presentation";
 import { resolveNaverCategoryNo } from "./naver-categories";
 import { publishToNaver, type BodyBlockInput } from "./naver-publisher";
+import { classifyNaverPublishResult } from "./naver-publish-result";
 import type { BodyImagesPayload } from "./db";
 import { selectRelatedPosts, recordRelatedLinkUsage } from "./related-posts";
 import { backfillPostUrls } from "./post-url-backfill";
@@ -25,6 +27,9 @@ import { nextPaceMs, publishRegisterPace } from "./automation-pace";
 import fs from "node:fs";
 import path from "node:path";
 import { parseKstStamp, SQL_NOW } from "./kst";
+import { prepareDraftForPublicationAsync } from "./content-repair";
+import { recoverDraft, createRecoveryBudget, type RecoveryBudget } from "./draft-recovery";
+import { hasLostNaverOperation, touchNaverOperation } from "./naver-operation-lock";
 
 interface PendingItem {
   schedule_id: number;
@@ -51,6 +56,8 @@ export interface ItemDoneEvent {
   ok: boolean;
   naver_post_url?: string;
   error?: string;
+  held?: boolean;
+  repaired?: boolean;
 }
 
 export interface ItemStepEvent {
@@ -63,25 +70,45 @@ export interface WorkerSummary {
   total: number;
   success: number;
   failed: number;
+  held: number;
+  /** 성공 건수에 포함된 자동 교정 원고 수. 진행 합계에 다시 더하지 않는다. */
+  repaired: number;
+  heldItems: { draftId: number; title: string; reasons: string[] }[];
   /** 한 실행 상한에 걸려 다음 실행으로 넘긴 예약 수. 0이면 남은 게 없다. */
   deferred: number;
+  /** 이번에 고른 대상 중 취소·조기 중단으로 결과가 나지 않은 수. 상한 초과분과 별개다. */
+  remaining?: number;
+  /** 발행 job이 준비 대상으로 골랐지만 아직 예약을 배정하지 못한 초안. 보류·워커 미처리와 별개다. */
+  preparationRemaining?: number;
 }
 
 export interface WorkerHooks {
+  onBatchStart?: (batch: { total: number; deferred: number }) => void;
   onItemStart?: (it: ItemStartEvent) => void;
   onItemStep?: (it: ItemStepEvent) => void;
   onItemDone?: (it: ItemDoneEvent) => void;
+  onNotice?: (message: string) => void;
 }
 
 export interface WorkerOptions {
   headed?: boolean;
+  recoveryBudget?: RecoveryBudget;
   // 취소 신호. 다음 항목을 시작하기 전 검사 — 진행 중 1건은 끝까지 처리 후 멈춘다.
   signal?: AbortSignal;
 }
 
 export async function runScheduledRegistrations(
   hooks: WorkerHooks = {},
-  options: WorkerOptions = {}
+  options: WorkerOptions = {},
+  dependencies: {
+    ensureSession?: typeof ensureNaverSession;
+    publish?: typeof publishToNaver;
+    backfill?: typeof backfillPostUrls;
+    resolveCategory?: typeof resolveNaverCategoryNo;
+    blogId?: typeof requireBlogId;
+    wait?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    recover?: typeof recoverDraft;
+  } = {}
 ): Promise<WorkerSummary> {
   const conn = db();
 
@@ -92,6 +119,7 @@ export async function runScheduledRegistrations(
   // 않는다 — `pending`으로 남아 다음 발행 실행이 같은 순서로 이어받는다.
   const perRun = intSetting("publish_register_per_run");
   const pace = publishRegisterPace();
+  const recoveryBudget = options.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run"));
 
   const pendingTotal = (conn
     .prepare(`SELECT COUNT(*) as n FROM publish_schedules WHERE status = 'pending'`)
@@ -136,8 +164,12 @@ export async function runScheduledRegistrations(
     total: items.length,
     success: 0,
     failed: 0,
+    held: 0,
+    repaired: 0,
+    heldItems: [],
     deferred: Math.max(0, pendingTotal - items.length),
   };
+  hooks.onBatchStart?.({ total: items.length, deferred: summary.deferred });
   if (summary.deferred > 0) {
     logOperation({
       kind: "publish",
@@ -147,9 +179,9 @@ export async function runScheduledRegistrations(
     });
   }
 
-  // 발행할 게 있으면 블로그 ID를 먼저 확정한다. 항목 루프 안에서 던지면
-  // claim된 예약이 'processing'으로 남아 다음 run에서도 집히지 않는다.
-  const blogId = items.length > 0 ? requireBlogId() : "";
+  let blogId = "";
+  let sessionReady = false;
+  const ensureSession = dependencies.ensureSession ?? ensureNaverSession;
 
   // 세션성 오류 패턴 — 배치 중간에 세션이 풀리면 나오는 에러들.
   // 2026-06-02 사고: 세션 만료 상태로 같은 글이 16연속 실패(브라우저 강제종료 에러).
@@ -157,18 +189,56 @@ export async function runScheduledRegistrations(
   // 복구 불가면 배치를 중단한다(남은 pending은 다음 발행 run이 처리).
   const SESSION_ERROR_RE = /(nidlogin|로그인 만료|세션|Target page, context or browser has been closed|browser has been closed)/i;
   let consecutiveFailures = 0;
+  let ownershipLost = false;
 
-  // 관련글 링크를 붙이기 전에, 이미 발행된 예약글들의 URL을 먼저 채운다.
-  // (예약 발행은 URL이 비어 저장되므로, 백필해야 관련글 후보로 잡힌다.)
-  // 대상이 0개면 브라우저를 안 띄우므로 비용이 없다. 실패해도 발행은 계속 진행.
-  if (items.length > 0) {
-    await backfillPostUrls().catch(() => {});
-  }
+  const stopping = () => {
+    if (hasLostNaverOperation()) {
+      if (!ownershipLost) {
+        ownershipLost = true;
+        hooks.onNotice?.("계정 작업 소유권이 바뀌어 다음 등록을 중지했습니다. 이미 진행한 결과는 보존합니다.");
+        logOperation({ kind: "publish", status: "warn", message: "계정 작업 소유권 변경으로 후속 예약 등록 중지" });
+      }
+      return true;
+    }
+    return !!options.signal?.aborted;
+  };
 
   let itemIndex = 0;
-  for (const it of items) {
+  for (let it of items) {
     // 취소 요청을 받았으면 다음 항목을 시작하지 않는다(진행 중 1건은 이미 끝난 상태).
-    if (options.signal?.aborted) break;
+    if (stopping()) break;
+    let preparation;
+    let wasRecovered = false;
+    try {
+      const recovered = await (dependencies.recover ?? recoverDraft)(it.draft_id, {
+        signal: options.signal, at: parseKstStamp(it.scheduled_at), budget: recoveryBudget,
+        onStep: (step) => { touchNaverOperation(); hooks.onItemStep?.({ schedule_id: it.schedule_id, draft_id: it.draft_id, step: `자동 복구: ${step}` }); },
+      });
+      if (stopping()) break;
+      if (recovered.status !== "ready") {
+        // 좁은 문구 교정의 원문·보류 이력은 AI 복구 설정과 별개로 유지한다.
+        const checked = recovered.status === "held"
+          ? await prepareDraftForPublicationAsync(it.draft_id, parseKstStamp(it.scheduled_at)) : undefined;
+        if (stopping()) break;
+        const retryLater = recovered.status === "deferred" ||
+          checked?.status === "skipped" ||
+          (recovered.summary && !recovered.summary.exhausted && !recovered.summary.disabled);
+        holdItem(it, recovered.reasons, !retryLater);
+        continue;
+      }
+      wasRecovered = recovered.recovered || recovered.wasRepaired;
+      preparation = await prepareDraftForPublicationAsync(it.draft_id, parseKstStamp(it.scheduled_at));
+    }
+    catch (error) {
+      if (stopping()) break;
+      holdItem(it, [error instanceof Error ? error.message : String(error)]);
+      continue;
+    }
+    if (stopping()) break;
+    if (preparation.status !== "ready" && preparation.status !== "repaired") {
+      holdItem(it, preparation.reasons, preparation.status !== "skipped");
+      continue;
+    }
     // 두 번째 항목부터는 앞 건과 간격을 둔다. 취소 중에는 기다리지 않는다.
     if (itemIndex > 0) {
       const waitMs = nextPaceMs(pace);
@@ -178,10 +248,37 @@ export async function runScheduledRegistrations(
           draft_id: it.draft_id,
           step: `다음 등록까지 ${Math.round(waitMs / 1000)}초 대기`,
         });
-        await sleep(waitMs, options.signal);
-        if (options.signal?.aborted) break;
+        await (dependencies.wait ?? sleep)(waitMs, options.signal);
+        if (stopping()) break;
       }
     }
+    // 올릴 원고가 있을 때만 로그인한다. 전부 보류인 실행은 브라우저·백필에 접촉하지 않는다.
+    if (!sessionReady) {
+      blogId = (dependencies.blogId ?? requireBlogId)();
+      const session = await ensureSession();
+      if (!session.ok) throw new Error(session.message);
+      if (stopping()) break;
+      // 관련글 URL 백필 실패는 등록을 막지 않는다. 기존에 확보된 관련글만 사용하면 된다.
+      await (dependencies.backfill ?? backfillPostUrls)().catch(() => {});
+      sessionReady = true;
+    }
+    if (stopping()) break;
+    // 로그인·간격 대기 중 원고가 바뀌었을 수 있다. 같은 예약 ID를 다시 확인하고 최신 본문을 읽는다.
+    try { preparation = await prepareDraftForPublicationAsync(it.draft_id, parseKstStamp(it.scheduled_at)); }
+    catch (error) { if (stopping()) break; holdItem(it, [error instanceof Error ? error.message : String(error)]); continue; }
+    if (stopping()) break;
+    if (preparation.status !== "ready" && preparation.status !== "repaired") {
+      holdItem(it, preparation.reasons, preparation.status !== "skipped");
+      continue;
+    }
+    const refreshed = conn.prepare(`SELECT ps.id as schedule_id, ps.draft_id, ps.scheduled_at,
+      d.title as draft_title, d.body_md as draft_body_md, d.tags as draft_tags,
+      t.id as topic_id, t.category as topic_category, dbi.payload as body_images_payload
+      FROM publish_schedules ps JOIN drafts d ON d.id = ps.draft_id JOIN topics t ON t.id = d.topic_id
+      LEFT JOIN draft_body_images dbi ON dbi.draft_id = d.id
+      WHERE ps.id = ? AND ps.draft_id = ? AND ps.status = 'pending'`).get(it.schedule_id, it.draft_id) as PendingItem | undefined;
+    if (!refreshed) { holdItem(it, ["예약 상태가 바뀌어 이번 실행에서 제외했습니다."]); continue; }
+    it = refreshed;
     itemIndex++;
     const claimed = claim.run(it.schedule_id);
     if (claimed.changes === 0) continue;
@@ -202,8 +299,11 @@ export async function runScheduledRegistrations(
       scheduled_at: it.scheduled_at,
     });
 
+    let submitted = false;
+    let submissionAttempted = false;
+    let completed = false;
     try {
-      const { categoryNo, matched } = resolveNaverCategoryNo(it.topic_category);
+      const { categoryNo, matched } = (dependencies.resolveCategory ?? resolveNaverCategoryNo)(it.topic_category);
       // 매핑 실패 시 기본 카테고리로 조용히 발행되면 잘못된 카테고리에 글이 쌓인다.
       // (신규 카테고리를 코드에만 추가하고 네이버에 안 만든 경우) → 발행을 중단하고 원인을 남긴다.
       if (!matched) {
@@ -225,7 +325,13 @@ export async function runScheduledRegistrations(
       // 통짜 paste 폴백(블록 없음)일 때만 대표이미지를 맨 앞에 삽입.
       const thumbPath = bodyBlocks ? undefined : resolveRepresentativePath(it.body_images_payload);
 
-      const result = await publishToNaver({
+      if (stopping()) {
+        conn.prepare("UPDATE publish_schedules SET status='pending' WHERE id=? AND status='processing'").run(it.schedule_id);
+        break;
+      }
+      // 호출이 결과를 반환하지 못해도 미등록으로 단정해 재전송하지 않는다.
+      submitted = true;
+      const result = await (dependencies.publish ?? publishToNaver)({
         blogId,
         title: it.draft_title,
         bodyHtml: html,
@@ -238,17 +344,26 @@ export async function runScheduledRegistrations(
         mode: "reserve",
         scheduledAt: parseKstStamp(it.scheduled_at),
         headed: options.headed ?? false,
-        onStep: (step) => hooks.onItemStep?.({
+        onStep: (step) => {
+          if (step === "click-final-publish" || step === "wait-post-url") submissionAttempted = true;
+          touchNaverOperation(); hooks.onItemStep?.({
           schedule_id: it.schedule_id,
           draft_id: it.draft_id,
           step,
-        }),
+        }); },
       });
 
-      if (result.ok) {
-        updateOk.run(result.url ?? null, it.schedule_id);
+      const outcome = classifyNaverPublishResult({ blogId, mode: "reserve" }, result, submissionAttempted);
+      submitted = outcome.status !== "failed";
+      if (outcome.status === "confirmed") {
+        submitted = true;
+        updateOk.run(outcome.url ?? null, it.schedule_id);
+        summary.success++;
+        if (preparation.wasRepaired || wasRecovered) summary.repaired++;
+        completed = true;
         // 관련글로 노출된 글들의 분배 카운트 +1 (다음 발행 때 적게 쓰인 글이 우선됨).
-        recordRelatedLinkUsage(usedDraftIds);
+        try { recordRelatedLinkUsage(usedDraftIds); }
+        catch (error) { logOperation({ kind: "publish", status: "warn", message: "등록 완료 후 관련글 사용 이력 저장 실패", detail: { error: String(error) } }); }
         logOperation({
           kind: "publish",
           status: "success",
@@ -258,16 +373,24 @@ export async function runScheduledRegistrations(
           scheduleId: it.schedule_id,
           detail: { url: result.url, lastStep: result.lastStep },
         });
-        summary.success++;
         consecutiveFailures = 0;
-        hooks.onItemDone?.({
+        notifyDone({
           schedule_id: it.schedule_id,
           draft_id: it.draft_id,
           ok: true,
-          naver_post_url: result.url,
+          repaired: preparation.wasRepaired || wasRecovered,
+          naver_post_url: outcome.url,
         });
       } else {
-        updateFail.run(result.error ?? "unknown", it.schedule_id);
+        if (outcome.status !== "failed") {
+          submitted = true;
+          conn.prepare("UPDATE publish_schedules SET status='submitted_unverified', error_message=? WHERE id=? AND status='processing'")
+            .run(outcome.reason ?? "최종 등록 여부 확인 필요", it.schedule_id);
+          holdItem(it, [outcome.reason ?? "중복 등록하지 말고 네이버에서 등록 여부를 직접 확인해주세요."], false);
+          completed = true;
+          continue;
+        }
+        updateFail.run(outcome.reason ?? result.error ?? "unknown", it.schedule_id);
         restoreTopicForRetry.run(it.topic_id);
         logOperation({
           kind: "publish",
@@ -280,7 +403,7 @@ export async function runScheduledRegistrations(
         });
         summary.failed++;
         consecutiveFailures++;
-        hooks.onItemDone?.({
+        notifyDone({
           schedule_id: it.schedule_id,
           draft_id: it.draft_id,
           ok: false,
@@ -290,6 +413,14 @@ export async function runScheduledRegistrations(
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (submitted) {
+        // 원격 등록 이후의 로컬 오류로 재예약하면 중복 발행된다. 처리 중 기록도 재시도 금지 상태로 남긴다.
+        conn.prepare("UPDATE publish_schedules SET status='submitted_unverified', error_message=? WHERE id=? AND status='processing'")
+          .run(msg, it.schedule_id);
+        if (!completed) holdItem(it, ["원격 등록 후 기록을 마치지 못했습니다. 중복 등록하지 말고 네이버에서 확인해주세요."]);
+        logOperation({ kind: "publish", status: "warn", draftId: it.draft_id, message: "네이버 등록 이후 로컬 처리 오류: 직접 확인 필요", detail: { error: msg } });
+        break;
+      }
       updateFail.run(msg, it.schedule_id);
       restoreTopicForRetry.run(it.topic_id);
       logOperation({
@@ -303,7 +434,7 @@ export async function runScheduledRegistrations(
       });
       summary.failed++;
       consecutiveFailures++;
-      hooks.onItemDone?.({
+      notifyDone({
         schedule_id: it.schedule_id,
         draft_id: it.draft_id,
         ok: false,
@@ -313,7 +444,35 @@ export async function runScheduledRegistrations(
     }
   }
 
+  summary.remaining = Math.max(0, summary.total - summary.success - summary.failed - summary.held);
+  if (options.signal?.aborted) hooks.onNotice?.(`예약 등록 취소: 선택한 대상 중 미처리 ${summary.remaining}건`);
   return summary;
+
+  function holdItem(it: PendingItem, reasons: string[], persistHold = true) {
+    if (persistHold) {
+      conn.transaction(() => {
+        const changed = conn.prepare("UPDATE publish_schedules SET status='failed', error_message=? WHERE id=? AND draft_id=? AND status='pending'")
+          .run(reasons.join("\n"), it.schedule_id, it.draft_id);
+        // 지속적인 검토 보류가 매번 등록 상한을 차지하지 않게 한다. 등록·다른 예약은 보호한다.
+        if (changed.changes) conn.prepare(`UPDATE topics SET status='review' WHERE id=? AND status IN ('review_done','scheduled')
+          AND NOT EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+            WHERE d.topic_id=topics.id AND ps.status IN ('pending','processing','submitted','submitted_unverified'))`).run(it.topic_id);
+      }).immediate();
+    }
+    summary.held++;
+    summary.heldItems.push({ draftId: it.draft_id, title: it.draft_title, reasons });
+    logOperation({ kind: "publish", status: "warn", topicId: it.topic_id, draftId: it.draft_id,
+      scheduleId: it.schedule_id, message: `이 글만 보류: ${it.draft_title}`, detail: { reasons } });
+    notifyDone({ schedule_id: it.schedule_id, draft_id: it.draft_id, ok: false, held: true, error: reasons.join("\n") });
+  }
+
+  function notifyDone(event: ItemDoneEvent) {
+    try { hooks.onItemDone?.(event); }
+    catch (error) {
+      // 화면/진행 기록 실패가 이미 끝난 등록을 재시도 상태로 바꾸면 안 된다.
+      logOperation({ kind: "publish", status: "warn", draftId: event.draft_id, message: "등록 결과 알림 저장 실패", detail: { error: String(error) } });
+    }
+  }
 
   // 간격 대기. 취소 신호가 오면 즉시 깨어난다 — 몇 분짜리 대기를 붙이면서 취소가 그만큼
   // 늦게 먹히면 사용자는 "중지 버튼이 안 듣는다"로 읽는다.
@@ -334,23 +493,28 @@ export async function runScheduledRegistrations(
   // 복구 불가면 중단. 원인 불명이라도 3연속 실패면 중단(서킷브레이커) — 같은 원인으로
   // 남은 항목을 전부 태우는 것을 막는다. 중단해도 pending은 남아 다음 run이 재시도한다.
   async function shouldStopBatch(errorMsg: string, consecutive: number): Promise<boolean> {
+    if (stopping()) return true;
     if (SESSION_ERROR_RE.test(errorMsg)) {
+      hooks.onNotice?.("세션 오류로 등록을 멈추고 세션 복구를 확인합니다.");
       logOperation({
         kind: "publish",
         status: "warn",
         message: "세션성 오류 감지 — 자동 재로그인 후 배치 계속을 시도합니다.",
         detail: { error: errorMsg.slice(0, 200) },
       });
-      const sess = await ensureNaverSession().catch(() => ({ ok: false as const, message: "세션 확인 실패", reloggedIn: false }));
+      const sess = await ensureSession().catch(() => ({ ok: false as const, message: "세션 확인 실패", reloggedIn: false }));
       if (sess.ok) {
+        hooks.onNotice?.("세션 복구 확인 완료: 예약 등록을 계속합니다.");
         consecutiveFailures = 0; // 복구됨 — 카운터 리셋하고 다음 항목 진행
         logOperation({ kind: "publish", status: "progress", message: `세션 복구 완료(${sess.reloggedIn ? "재로그인" : "세션 유효"}) — 발행을 계속합니다.` });
         return false;
       }
       logOperation({ kind: "publish", status: "failed", message: `세션 복구 실패 — 발행 배치 중단: ${sess.message}` });
+      hooks.onNotice?.(`세션 복구 실패로 예약 등록 중단: ${sess.message}`);
       return true;
     }
     if (consecutive >= 3) {
+      hooks.onNotice?.(`연속 실패 ${consecutive}회로 예약 등록 중단: 남은 예약은 유지합니다.`);
       logOperation({
         kind: "publish",
         status: "failed",
@@ -406,10 +570,10 @@ export function buildBodyBlocks(
     throw new Error("발행 이미지 정보가 손상됐습니다.");
   }
 
-  const segments = splitBodyForImages(bodyMd);
+  const presentation = buildBodyPresentation(bodyMd);
   const requiredSections = [
     -1,
-    ...segments.filter((s) => !s.isClosing && s.sectionIndex >= 0).map((s) => s.sectionIndex),
+    ...presentation.flatMap((block) => block.afterImageSection != null && block.afterImageSection >= 0 ? [block.afterImageSection] : []),
   ];
   for (const sectionIndex of requiredSections) {
     const image = images.find((item) => item.sectionIndex === sectionIndex && item.status === "done" && item.imageUrl);
@@ -423,54 +587,10 @@ export function buildBodyBlocks(
     const local = imageUrlToLocalPath(img.imageUrl);
     if (local) bySection.set(img.sectionIndex, local);
   }
-  const repPath = bySection.get(-1);
-
-  const out: BodyBlockInput[] = [];
-  for (const seg of segments) {
-    if (seg.sectionIndex === -1 && !seg.isClosing) {
-      // 첫 문단과 그 뒤 도입부를 갈라서, 그 경계에 대표 이미지를 넣는다.
-      // 이래야 대표 이미지가 첫 화면에 올라온다.
-      const intro = splitIntroAfterFirstBlock(seg.md);
-      out.push({
-        html: mdToHtml(intro.before),
-        after: repPath ? [{ type: "image", filePath: repPath }] : undefined,
-      });
-      if (intro.after.trim()) out.push({ html: mdToHtml(intro.after) });
-      continue;
-    }
-    if (seg.isClosing) {
-      // 맺음(한줄 코멘트~면책)은 한 덩이로 나간다. 예전에는 마지막 문장 앞에서 잘라
-      // 그 자리에 스티커를 넣으려고 쪼갰는데, 스티커를 안 붙이므로 자를 이유가 없다.
-      out.push({ html: mdToHtml(seg.md) });
-      continue;
-    }
-    const img = bySection.get(seg.sectionIndex);
-    out.push({
-      html: mdToHtml(seg.md),
-      after: img ? [{ type: "image", filePath: img }] : undefined,
-    });
-  }
-  return out;
-}
-
-// 첫 문단 뒤에서 본문을 자른다 — 그 경계가 대표 이미지 삽입 위치다.
-//
-// **기준점이 인사말에서 첫 문단으로 바뀌었다(2026-08-13).** 인사말 3줄을 지웠으므로
-// (brand.ts 참고) 문구로 찾을 자리가 없어졌다. 새 골격의 첫 문단은 "사건 제시"이고
-// (DRAFT_SYSTEM_PROMPT §4-2) 날짜·주체·무슨 일이 들어가므로, 그 뒤가 대표 이미지 자리로
-// 맞다 — 독자가 무슨 글인지 알고 나서 이미지를 본다.
-//
-// 첫 문단만 있고 뒤가 없으면 `after`가 빈 문자열이 되고 호출부가 그 블록을 건너뛴다.
-function splitIntroAfterFirstBlock(md: string): { before: string; after: string } {
-  const lines = md.split("\n");
-  let cursor = 0;
-  while (cursor < lines.length && !lines[cursor].trim()) cursor++;
-  let end = cursor;
-  while (end < lines.length && lines[end].trim()) end++;
-  return {
-    before: lines.slice(0, end).join("\n").trim(),
-    after: lines.slice(end).join("\n").trim(),
-  };
+  return presentation.map((block) => {
+    const image = block.afterImageSection != null ? bySection.get(block.afterImageSection) : undefined;
+    return { html: block.html, ...(image ? { after: [{ type: "image" as const, filePath: image }] } : {}) };
+  });
 }
 
 // draft_body_images에서 대표 이미지(sectionIndex=-1)의 로컬 파일 경로를 얻는다.

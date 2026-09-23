@@ -25,8 +25,15 @@ import type { BodyImagesPayload } from "../src/lib/db";
 import { mdToHtml, imageSlotsForBody } from "../src/lib/markdown";
 import { resolveNaverCategoryNo } from "../src/lib/naver-categories";
 import { selectRelatedPosts } from "../src/lib/related-posts";
-import { publishToNaver, type NaverPublishInput } from "../src/lib/naver-publisher";
+import { publishToNaver, type NaverPublishInput, type NaverPublishResult } from "../src/lib/naver-publisher";
+import { classifyNaverPublishResult } from "../src/lib/naver-publish-result";
 import { buildBodyBlocks, resolveRepresentativePath } from "../src/lib/naver-worker";
+import { contentProhibitionIssues } from "../src/lib/content-prohibitions";
+import { prepareDraftForPublicationAsync, inspectDraftForPublication, draftContentRevision } from "../src/lib/content-repair";
+import { reviewCompletionIssuesAsync } from "../src/lib/topic-state";
+import { kstStamp, SQL_NOW } from "../src/lib/kst";
+import { draftEvidenceIssues } from "../src/lib/topic-state";
+import { recoverDraft } from "../src/lib/draft-recovery";
 
 interface CliArgs {
   draft: number;
@@ -119,6 +126,65 @@ async function main() {
   const conn = db();
   const checks: CheckItem[] = [];
 
+  let draft = conn
+    .prepare(
+      `SELECT d.id, d.topic_id, d.title, d.body_md, d.tags, d.meta_description, d.tistory_category, t.category as topic_category
+       FROM drafts d JOIN topics t ON t.id = d.topic_id
+       WHERE d.id = ?`
+    )
+    .get(args.draft) as
+    | { id: number; topic_id: number; title: string; body_md: string; tags: string; meta_description: string | null; tistory_category: string | null; topic_category: string }
+    | undefined;
+  if (!draft) {
+    console.error(`drafts.id=${args.draft} 없음.`);
+    process.exit(1);
+  }
+  const writePublication = !args.checkOnly && !args.dryRun && !args.stop && args.mode !== "draft";
+  if (writePublication) {
+    const existing = conn.prepare(`SELECT ps.id FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+      WHERE d.topic_id=? AND ps.status IN ('pending','processing','submitted','submitted_unverified')`).get(draft.topic_id);
+    if (existing) {
+      console.error("이미 예약됐거나 등록 중인 글입니다. CLI로 다시 등록하지 않고 대시보드에서 상태를 확인하세요.");
+      process.exit(1);
+    }
+    const recovered = await recoverDraft(draft.id, { at: args.at ? parseScheduleAt(args.at) : undefined,
+      onStep: (message) => console.log(`[recovery] ${message}`) });
+    if (recovered.status !== "ready") {
+      printChecks([{ label: "자동 복구 확인 필요", status: "down", detail: recovered.reasons.join("\n") }]);
+      process.exit(1);
+    }
+    const prepared = await prepareDraftForPublicationAsync(draft.id, args.at ? parseScheduleAt(args.at) : undefined);
+    if (prepared.status !== "ready" && prepared.status !== "repaired") {
+      printChecks([{ label: "이 글만 보류", status: "down", detail: prepared.reasons.join("\n") }]);
+      process.exit(1);
+    }
+    draft = conn.prepare(`SELECT d.*, t.category AS topic_category FROM drafts d JOIN topics t ON t.id=d.topic_id WHERE d.id=?`)
+      .get(draft.id) as NonNullable<typeof draft>;
+  }
+  const expectedRevision = draftContentRevision(draft);
+  checks.push({
+    label: "초안",
+    status: draft.title?.trim() && draft.body_md?.trim() ? "ok" : "down",
+    detail: `draft=${draft.id}, title=${draft.title ? "있음" : "없음"}, body=${draft.body_md ? "있음" : "없음"}`,
+  });
+  const contentIssues = contentProhibitionIssues(draft.title, draft.body_md);
+  checks.push({
+    label: "콘텐츠 금지 표현",
+    status: contentIssues.length ? "down" : "ok",
+    detail: contentIssues.length ? contentIssues.join("\n") : "금지 표현 없음(사실검증 완료를 뜻하지 않음)",
+  });
+  const evidenceIssues = draftEvidenceIssues(draft.id, args.at ? parseScheduleAt(args.at) : undefined);
+  checks.push({ label: "원문 근거", status: evidenceIssues.length ? "down" : "ok",
+    detail: evidenceIssues.length ? evidenceIssues.join("\n") : "원문 확보·핵심 문장 연결 기록 있음(글 전체 사실검증 아님)" });
+  const readiness = await reviewCompletionIssuesAsync(draft.topic_id, draft.id, args.at ? parseScheduleAt(args.at) : undefined);
+  checks.push({ label: "원고·이미지 준비", status: readiness.length ? "down" : "ok",
+    detail: readiness.length ? readiness.join("\n") : "현재 원고와 이미지 파일 검사 통과" });
+  // 점검·임시저장·dry-run은 원고를 바꾸지 않는다. 차단된 글은 로그인도 시작하지 않는다.
+  if (checks.some((check) => check.status === "down")) {
+    printChecks(checks);
+    process.exit(1);
+  }
+
   // 세션 점검. **파일 존재 여부로 판단하지 않는다** — 만료된 naver.json도 파일은 그대로
   // 남아 있어서 "ok"로 통과한 뒤 발행 단계에서 nidlogin으로 튕긴다(실측: 여기서 걸렀어야
   // 할 실패가 30초 뒤 `lastStep: "navigate"`로 나타났다).
@@ -143,33 +209,6 @@ async function main() {
       detail: sess.reloggedIn ? `${sess.message} (자동 재로그인)` : sess.message,
     });
   }
-
-  const draft = conn
-    .prepare(
-      `SELECT d.id, d.title, d.body_md, d.tags, t.category as topic_category
-       FROM drafts d JOIN topics t ON t.id = d.topic_id
-       WHERE d.id = ?`
-    )
-    .get(args.draft) as
-    | {
-        id: number;
-        title: string;
-        body_md: string;
-        tags: string;
-        topic_category: string;
-      }
-    | undefined;
-
-  if (!draft) {
-    console.error(`drafts.id=${args.draft} 없음.`);
-    process.exit(1);
-  }
-
-  checks.push({
-    label: "초안",
-    status: draft.title && draft.body_md ? "ok" : "down",
-    detail: `draft=${draft.id}, title=${draft.title ? "있음" : "없음"}, body=${draft.body_md ? "있음" : "없음"}`,
-  });
 
   // 이미지(대표 + 본문)는 draft_body_images에 통합 저장.
   const bodyImagesRow = conn
@@ -263,6 +302,7 @@ async function main() {
     console.log("[publish] dry-run: 최종 발행 버튼 직전에 멈춥니다.");
   }
 
+  let submissionAttempted = false;
   const input: NaverPublishInput = {
     blogId: requireBlogId(),
     title: draft.title,
@@ -277,11 +317,67 @@ async function main() {
     scheduledAt,
     headed: args.headed,
     stopBeforeFinalSubmit: args.stop,
+    onStep: (step) => {
+      if (step === "click-final-publish" || step === "wait-post-url") submissionAttempted = true;
+      console.log(`[publish] ${step}`);
+    },
   };
 
-  const result = await publishToNaver(input);
-  console.log("[publish] result:", JSON.stringify(result, null, 2));
-  process.exit(result.ok ? 0 : 1);
+  // 실제 발행은 먼저 등록 중 기록을 남겨 다음 실행의 중복 등록을 막는다.
+  let receiptId: number | null = null;
+  if (writePublication) {
+    const finalIssues = await reviewCompletionIssuesAsync(draft.topic_id, draft.id, scheduledAt);
+    if (finalIssues.length) throw new Error(finalIssues.join("\n"));
+    receiptId = conn.transaction(() => {
+      if (conn.prepare(`SELECT ps.id FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
+        WHERE d.topic_id=? AND ps.status IN ('pending','processing','submitted','submitted_unverified')`).get(draft.topic_id)) {
+        throw new Error("다른 경로에서 예약을 등록했습니다. CLI 발행을 중단합니다.");
+      }
+      const current = conn.prepare(`SELECT d.*, t.category AS topic_category FROM drafts d JOIN topics t ON t.id=d.topic_id WHERE d.id=?`)
+        .get(draft.id) as typeof draft | undefined;
+      const ready = inspectDraftForPublication(draft.id, scheduledAt);
+      const currentImages = conn.prepare("SELECT payload FROM draft_body_images WHERE draft_id=?").get(draft.id) as { payload: string } | undefined;
+      if (!current || draftContentRevision(current) !== expectedRevision || current.topic_category !== draft.topic_category ||
+          ready.status !== "ready" || (currentImages?.payload ?? null) !== bodyImagesPayload) {
+        throw new Error("점검 이후 원고·이미지·상태가 바뀌었습니다. 변경된 원고로 다시 점검해주세요.");
+      }
+      conn.prepare("DELETE FROM publish_schedules WHERE draft_id=? AND status='failed'").run(draft.id);
+      const receipt = conn.prepare(`INSERT INTO publish_schedules (draft_id,scheduled_at,slot_kind,status,created_at)
+        VALUES (?,?,'manual','processing',${SQL_NOW})`).run(draft.id, kstStamp(scheduledAt ?? new Date()));
+      conn.prepare("UPDATE topics SET status='scheduled' WHERE id=?").run(draft.topic_id);
+      return Number(receipt.lastInsertRowid);
+    }).immediate();
+  }
+  let result: NaverPublishResult;
+  try {
+    result = await publishToNaver(input);
+  } catch (error) {
+    if (!writePublication) throw error;
+    // 호출 밖으로 나온 예외는 마지막 관찰이 이르더라도 미등록 증거가 아니다.
+    result = { ok: false, lastStep: "unknown", error: error instanceof Error ? error.message : String(error) };
+  }
+  const outcome = classifyNaverPublishResult(input, result, submissionAttempted);
+  if (receiptId !== null) {
+    const confirmed = outcome.status === "confirmed";
+    const failed = outcome.status === "failed";
+    conn.transaction(() => {
+      conn.prepare(`UPDATE publish_schedules SET status=?, naver_post_url=?, error_message=?, submitted_at=? WHERE id=?`)
+        .run(confirmed ? "submitted" : failed ? "failed" : "submitted_unverified", outcome.url ?? null,
+          outcome.reason ?? null, confirmed ? kstStamp() : null, receiptId);
+      conn.prepare("UPDATE topics SET status=? WHERE id=?")
+        .run(confirmed && args.mode === "now" ? "published" : failed ? "review_done" : "scheduled", draft.topic_id);
+    })();
+  }
+  if (!writePublication) {
+    console.log("[publish] result:", JSON.stringify(result, null, 2));
+    process.exit(result.ok ? 0 : 1);
+  }
+  if (outcome.status === "confirmed") {
+    console.log(`[publish] 완료: ${outcome.url} (글 URL 이동 확인, 본문·예약 시각 검증 아님)`);
+    process.exit(0);
+  }
+  console.error(`[publish] ${outcome.status}: ${outcome.reason}`);
+  process.exit(1);
 }
 
 function parseScheduleAt(value: string): Date {
