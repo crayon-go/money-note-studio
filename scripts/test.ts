@@ -5320,9 +5320,13 @@ async function testTopicSuggestionShadowContract() {
   assert.match(source, /shadowBlueprintErrors\+\+/);
   assert.match(source, /entityStoreErrors: shadowEntityErrors/);
   assert.match(source, /picked = baselinePicked/);
-  // 성과 기반 차등 배분: 카테고리별 몫(allocation)을 만들고, 생성량은 그 중 최대치 기준.
+  // 카테고리별 몫(allocation)을 만들고, 생성량과 LLM 호출은 카테고리마다 따로 한다.
+  // 전 카테고리를 한 응답으로 받으면 길이 상한에서 뒤쪽 카테고리가 조용히 잘린다.
   assert.match(source, /allocateCategoryCounts\(requestedCategories, perCategory\)/);
-  assert.match(source, /calculateGenerationTarget\(maxAllocation\)/);
+  assert.match(source, /calculateGenerationTarget\(allocation\[cat\] \?\? 0\)/);
+  assert.match(source, /generateCategorySuggestions\(cat, buildPrompt\(\{\s*category: cat,/);
+  assert.match(source, /stop_reason === "max_tokens"/);
+  assert.equal(source.match(/messages\.stream\(/g)?.length, 1, "LLM 호출 자리는 카테고리별 생성 함수 하나다");
   assert.match(source, /selectTopicPortfolio\(preliminary, allocation\)/);
   assert.match(source, /categoryWeeklyCap\(cat\)/);
 }

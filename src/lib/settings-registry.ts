@@ -552,6 +552,17 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     unit: "개",
   },
   {
+    key: "suggest_concurrency",
+    type: "int",
+    default: 6,
+    min: 1,
+    max: 12,
+    group: "content",
+    label: "주제 추천 동시 요청",
+    unit: "개",
+    help: "새 주제 추천은 카테고리마다 따로 후보를 요청한다. 동시에 보내는 요청 수이며, 높이면 빨라지지만 모델 요청 한도에 걸릴 수 있다.",
+  },
+  {
     key: "batch_draft_concurrency",
     type: "int",
     default: 2,

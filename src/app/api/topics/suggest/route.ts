@@ -49,8 +49,9 @@ import {
 import { loadRecentDiversityProfile } from "@/lib/topic-diversity-store";
 import { SQL_NOW, SQL_SINCE } from "@/lib/kst";
 
-// 공개 검색 신호 수집 + 자동완성 + LLM이라 넉넉히. 추천은 네이버 계정 브라우저를 열지 않는다.
-export const maxDuration = 180;
+// 공개 검색 신호 수집 + 자동완성 + 카테고리별 LLM 호출이 동시 요청 수만큼 나눠 돌아서 넉넉히 둔다.
+// 추천은 네이버 계정 브라우저를 열지 않는다.
+export const maxDuration = 300;
 
 interface SuggestRequest {
   // 비우면 전체 새로고침. 있으면 해당 카테고리만 추천.
@@ -107,10 +108,9 @@ export async function POST(req: Request) {
       skipped: `주간 발행 상한에 걸려 추천을 건너뜀: ${cappedOut.join(", ")}`,
     });
   }
-  // 후보 생성량은 최종 배분 중 가장 큰 카테고리 기준(한 번의 LLM 호출로 전 카테고리를 함께 만든다).
-  // 경쟁도·검색량 게이트 도입 후 탈락률이 높아져 3배수로 생성한다 (게이트 전엔 1.8배수).
-  const maxAllocation = Math.max(...targetCategories.map((cat) => allocation[cat] ?? 0));
-  const generationPerCategory = calculateGenerationTarget(maxAllocation);
+  // 후보 생성량은 카테고리마다 그 카테고리의 최종 배분 기준이다(호출도 카테고리마다 따로 한다).
+  const generationByCategory: Record<string, number> = {};
+  for (const cat of targetCategories) generationByCategory[cat] = calculateGenerationTarget(allocation[cat] ?? 0);
 
   // 1. 컨텍스트 수집
   const warnings: string[] = [];
@@ -156,45 +156,51 @@ export async function POST(req: Request) {
   // 발행 글 전부를 열어 보는 접촉만 남았다.
   const strategySignals: TrendItem[] = trends?.items ?? [];
 
-  // 2. LLM 호출
+  // 2. LLM 호출 — 카테고리마다 따로 부른다.
+  //
+  // 예전에는 전 카테고리(12개 × 9개 후보 + 브리프)를 한 응답으로 받았다. 응답이 max_tokens에서
+  // 잘리면 파서는 완성된 앞쪽 <topic>만 남기고, stop_reason을 보지 않았으므로 **뒤쪽 카테고리가
+  // 경고 없이 통째로 빠졌다**(2026-09-25 두 번 연속 앞의 3~4개 카테고리만 저장됐다).
+  // 카테고리별 호출이면 한 응답이 짧아 잘리지 않고, 잘리거나 실패해도 그 카테고리 이름이 경고로 남는다.
   try {
-      const userPrompt = buildPrompt({
-        targetCategories,
-      perCategory: generationPerCategory,
-      finalPerCategory: allocation,
+    const generated = await mapWithLimit(targetCategories, intSetting("suggest_concurrency"), (cat) =>
+      generateCategorySuggestions(cat, buildPrompt({
+        category: cat,
+        perCategory: generationByCategory[cat],
+        finalPerCategory: allocation,
         existing,
         trends,
         longtailByCategory,
         priorityGroupsByCategory,
         month,
-    });
+      })));
+    const failures = generated.filter((result) => result.error !== undefined);
+    if (failures.length === generated.length) throw new Error(failures[0].error);
 
-    const stream = anthropic().messages.stream({
-      model: DRAFT_MODEL_ID,
-      // Opus 5.x는 thinking이 기본 on이고 max_tokens는 thinking+응답 합계 상한 →
-      // 추천 목록이 잘리면 파싱 실패로 전량 폐기되므로 thinking 몫을 얹어둔다.
-      max_tokens: 32000,
-      output_config: DRAFT_OUTPUT_CONFIG,
-      system: SUGGESTION_SYSTEM,
-      messages: [{ role: "user", content: userPrompt }],
-    });
-    const message = await stream.finalMessage();
-    const text = message.content.find((b) => b.type === "text");
-    if (!text || text.type !== "text") throw new Error("응답 텍스트 없음");
-
-    const parsed = parseTopicSuggestions(text.text);
-    const suggestions = parsed.suggestions;
+    const suggestions: Suggestion[] = [];
+    const rejected: { title: string; against: string; reason: string }[] = [];
+    let unreadable = 0;
+    for (const result of generated) {
+      if (result.error !== undefined) {
+        warnings.push(`${result.category}: 후보 생성에 실패해 이 카테고리는 이번 추천에서 빠졌습니다(${result.error}).`);
+        continue;
+      }
+      if (result.truncated) {
+        warnings.push(`${result.category}: 응답이 길이 상한에서 잘려 완성된 후보 ${result.suggestions.length}개만 사용했습니다.`);
+      }
+      if (!result.suggestions.length && !result.truncated) {
+        warnings.push(`${result.category}: 읽을 수 있는 후보를 받지 못했습니다.`);
+      }
+      suggestions.push(...result.suggestions);
+      rejected.push(...result.rejected);
+      unreadable += result.unreadable;
+    }
 
     // 근접 중복 하드 차단 — 사실상 같은 제목/키워드의 재발행이 유사문서 필터를 부른다.
     // 기존 전체 토픽 + 이번 배치 내 상호 중복을 모두 검사한다.
     const dedupePool: DedupeCandidate[] = [...existing];
     const deduped: Suggestion[] = [];
-    const rejected: { title: string; against: string; reason: string }[] = parsed.rejected.map((item) => ({ ...item, against: "(추천 계획)" }));
     for (const s of suggestions) {
-      if (!targetCategories.includes(s.category)) {
-        rejected.push({ title: s.title, against: "(카테고리)", reason: "요청한 카테고리에 속하지 않는 후보입니다." });
-        continue;
-      }
       const titleIssues = contentProhibitionIssues(s.title, null);
       if (titleIssues.length) {
         rejected.push({ title: s.title, against: "(제목)", reason: titleIssues.join(" / ") });
@@ -233,7 +239,7 @@ export async function POST(req: Request) {
     const unknownTitles = [...competitionBySuggestion.values()].filter((item) => item?.status !== "assessed").length;
     if (unknownVolumes) warnings.push(`후보 ${unknownVolumes}개의 일치 키워드 검색량이 미확인입니다. 수요가 없다는 뜻은 아닙니다.`);
     if (unknownTitles) warnings.push(`후보 ${unknownTitles}개의 검색 제목 표본이 부족하거나 확인되지 않았습니다.`);
-    if (parsed.rejected.length) warnings.push(`독자 질문·답변 범위를 읽을 수 없는 후보 ${parsed.rejected.length}개를 제외했습니다.`);
+    if (unreadable) warnings.push(`독자 질문·답변 범위를 읽을 수 없는 후보 ${unreadable}개를 제외했습니다.`);
     if (!gated.length) return NextResponse.json({ added: 0, ids: [], warnings, dedupeRejected: rejected,
       skipped: "질문 계획·중복·집계 조건을 통과한 후보가 없습니다. 자동 재시도하지 않습니다." });
 
@@ -421,7 +427,7 @@ export async function POST(req: Request) {
       shadow: {
         schemaVersion: 1,
         candidatePoolTarget: candidatePoolTarget(dailyPublishCount),
-        currentGenerationTarget: generationPerCategory * targetCategories.length,
+        currentGenerationTarget: Object.values(generationByCategory).reduce((sum, value) => sum + value, 0),
         discoveredEntities: discoveredEntities.length,
         blueprintsStored,
         entityStoreErrors: shadowEntityErrors,
@@ -476,6 +482,59 @@ function enrichSuggestion(
     competition,
   });
   return { suggestion, category, strategy: strategyResult.strategy, strategyResult, score: strategyResult.score };
+}
+
+interface CategoryGeneration {
+  category: string;
+  suggestions: Suggestion[];
+  rejected: { title: string; against: string; reason: string }[];
+  unreadable: number;
+  truncated: boolean;
+  error?: string;
+}
+
+// 한 카테고리의 실패는 그 카테고리만 뺀다. 다른 카테고리 후보까지 버리면 한 번의 요청 오류로
+// 추천 전체가 0건이 되고, 빠진 카테고리는 호출부가 이름을 붙여 경고로 남긴다.
+async function generateCategorySuggestions(category: string, userPrompt: string): Promise<CategoryGeneration> {
+  try {
+    const message = await anthropic().messages.stream({
+      model: DRAFT_MODEL_ID,
+      // Opus 5.x는 thinking이 기본 on이고 max_tokens는 thinking+응답 합계 상한이다.
+      max_tokens: 32000,
+      output_config: DRAFT_OUTPUT_CONFIG,
+      system: SUGGESTION_SYSTEM,
+      messages: [{ role: "user", content: userPrompt }],
+    }).finalMessage();
+    const text = message.content.find((b) => b.type === "text");
+    if (!text || text.type !== "text") throw new Error("응답 텍스트 없음");
+    const parsed = parseTopicSuggestions(text.text);
+    const rejected = parsed.rejected.map((item) => ({ ...item, against: "(추천 계획)" }));
+    const suggestions: Suggestion[] = [];
+    for (const s of parsed.suggestions) {
+      if (s.category !== category) {
+        rejected.push({ title: s.title, against: "(카테고리)", reason: "요청한 카테고리에 속하지 않는 후보입니다." });
+        continue;
+      }
+      suggestions.push(s);
+    }
+    return { category, suggestions, rejected, unreadable: parsed.rejected.length, truncated: message.stop_reason === "max_tokens" };
+  } catch (err) {
+    return { category, suggestions: [], rejected: [], unreadable: 0, truncated: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+// 결과는 입력 순서로 돌려준다. 완료 순서로 모으면 중복 검사에서 어느 후보가 남는지가 실행마다 달라진다.
+async function mapWithLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
 }
 
 function summarizePortfolio(items: EnrichedSuggestion[]): Record<string, number> {
@@ -547,7 +606,7 @@ evidenceNeeded에는 금리·한도·세율·시행일처럼 글에서 기준 �
 ${EDITORIAL_BRIEF_OUTPUT}`;
 
 interface PromptInput {
-  targetCategories: string[];
+  category: string;
   perCategory: number;
   // 카테고리별 선별 상한. 최종 전체 상한은 별도로 적용한다.
   finalPerCategory: Record<string, number>;
@@ -601,20 +660,12 @@ function trendLinesForCategory(cat: string, trends: PromptInput["trends"]): stri
 
 function buildPrompt(input: PromptInput): string {
   const lines: string[] = [];
-  const multi = input.targetCategories.length > 1;
+  const cat = input.category;
 
   lines.push(`## 목표`);
-  if (multi) {
-    lines.push(
-      `아래 ${input.targetCategories.length}개 카테고리 각각에 신규 후보를 **카테고리당 ${input.perCategory}개씩** 넉넉히 추천하세요.`,
-      `카테고리별 선별 상한은 아래 "최종 저장" 수를 참고하세요. 전체 상한과 질문·중복 검사로 실제 저장은 더 적을 수 있습니다.`
-    );
-  } else {
-    const cat = input.targetCategories[0];
-    lines.push(
-      `"${cat}" 카테고리에 신규 후보를 **${input.perCategory}개** 넉넉히 추천하세요. 최종 저장은 ${input.finalPerCategory[cat] ?? 0}개만 선별됩니다.`
-    );
-  }
+  lines.push(
+    `"${cat}" 카테고리에 신규 후보를 **${input.perCategory}개** 넉넉히 추천하세요. 최종 저장은 ${input.finalPerCategory[cat] ?? 0}개만 선별됩니다.`
+  );
 
   lines.push("", "## 추천 포트폴리오 비율");
   lines.push("모든 후보가 실시간 이슈만 되지 않도록 아래 유형을 섞습니다.");
@@ -623,43 +674,40 @@ function buildPrompt(input: PromptInput): string {
   }
   lines.push("- 유형 비율보다 독자 질문과 답변의 차이가 우선입니다. 같은 답에 다른 각도만 붙이지 않습니다.");
 
-  // 카테고리마다: 소재 분류 + 강조 축 + 실데이터 인기검색어 + 자동완성 롱테일 + 가이드
-  for (const cat of input.targetCategories) {
-    const theme = categoryTheme(cat);
-    lines.push("", "---", `## 카테고리: ${cat}`);
-    if (multi) lines.push(`**최종 저장: ${input.finalPerCategory[cat] ?? 0}개**`);
-    if (theme) {
-      lines.push(`**소재 분류(이 안에서 구체 소재를 떠올릴 것):** ${theme.themes.map((g) => g.label).join(" / ")}`);
-      lines.push(`**강조 축:** ${theme.axes}`);
-      lines.push(`**제목 형태 예시(축을 골고루 돌릴 것):** ${theme.titleHint}`);
-    }
-    const priorityGroups = input.priorityGroupsByCategory[cat] ?? [];
-    if (priorityGroups.length) {
-      lines.push(
-        `**덜 다룬 분류(참고용, 독자 질문과 자료 확인 가능성이 우선):** ${priorityGroups.join(" / ")}`
-      );
-    }
-    const guide = categoryGuide(cat);
-    if (guide) lines.push("", guide);
+  // 소재 분류 + 강조 축 + 실데이터 인기검색어 + 자동완성 롱테일 + 가이드
+  const theme = categoryTheme(cat);
+  lines.push("", "---", `## 카테고리: ${cat}`);
+  if (theme) {
+    lines.push(`**소재 분류(이 안에서 구체 소재를 떠올릴 것):** ${theme.themes.map((g) => g.label).join(" / ")}`);
+    lines.push(`**강조 축:** ${theme.axes}`);
+    lines.push(`**제목 형태 예시(축을 골고루 돌릴 것):** ${theme.titleHint}`);
+  }
+  const priorityGroups = input.priorityGroupsByCategory[cat] ?? [];
+  if (priorityGroups.length) {
+    lines.push(
+      `**덜 다룬 분류(참고용, 독자 질문과 자료 확인 가능성이 우선):** ${priorityGroups.join(" / ")}`
+    );
+  }
+  const guide = categoryGuide(cat);
+  if (guide) lines.push("", guide);
 
-    const trendLines = trendLinesForCategory(cat, input.trends);
-    if (trendLines.length) {
-      lines.push("", "**출처별 소재 발견 단서(검색 수요·사실 확인과 구분):**");
-      lines.push(...trendLines);
-    }
-    // 일정 기반 선행 소재. 트렌드 소스는 전부 "이미 일어난 일"을 보므로 이건 관측이 아니라
-    // 상수 테이블에서 온다. 각 줄에 시점·조건 주의를 함께 실어 보낸다 — 일정만 주면
-    // "12월 15일까지 납부하세요" 같은 단정이 그대로 본문에 들어간다.
-    const calendarLines = financeCalendarPromptLines(cat, input.month);
-    if (calendarLines.length) {
-      lines.push("", `**이번 달(${input.month}월) 전후 일정 소재(관심 시기 가설, 시행일 미검증):**`);
-      lines.push(...calendarLines);
-    }
-    const longtail = input.longtailByCategory[cat] ?? [];
-    if (longtail.length) {
-      lines.push("", "**실제 검색 자동완성 키워드(주제 힌트로 활용):**");
-      lines.push(longtail.map((k) => `${k}`).join(", "));
-    }
+  const trendLines = trendLinesForCategory(cat, input.trends);
+  if (trendLines.length) {
+    lines.push("", "**출처별 소재 발견 단서(검색 수요·사실 확인과 구분):**");
+    lines.push(...trendLines);
+  }
+  // 일정 기반 선행 소재. 트렌드 소스는 전부 "이미 일어난 일"을 보므로 이건 관측이 아니라
+  // 상수 테이블에서 온다. 각 줄에 시점·조건 주의를 함께 실어 보낸다 — 일정만 주면
+  // "12월 15일까지 납부하세요" 같은 단정이 그대로 본문에 들어간다.
+  const calendarLines = financeCalendarPromptLines(cat, input.month);
+  if (calendarLines.length) {
+    lines.push("", `**이번 달(${input.month}월) 전후 일정 소재(관심 시기 가설, 시행일 미검증):**`);
+    lines.push(...calendarLines);
+  }
+  const longtail = input.longtailByCategory[cat] ?? [];
+  if (longtail.length) {
+    lines.push("", "**실제 검색 자동완성 키워드(주제 힌트로 활용):**");
+    lines.push(longtail.map((k) => `${k}`).join(", "));
   }
 
   lines.push("", "---", "## 기존 글과 질문 (같은 답의 반복은 제외)");

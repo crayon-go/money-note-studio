@@ -89,6 +89,7 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
   let finalMessageCalls = 0;
   let searchQueries: string[] = [];
   let autocompleteQueries: string[] = [];
+  let allowAnyAutocomplete = false;
   const snapshot = () => ["topics", "drafts", "publish_schedules", "topic_blueprints", "content_entities",
     "trend_cache", "keyword_volume_cache", "settings"].map((table) => conn.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
   const before = snapshot();
@@ -117,7 +118,7 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
       const url = new URL(input instanceof Request ? input.url : String(input));
       const method = init?.method ?? (input instanceof Request ? input.method : "GET");
       if (method === "GET" && url.origin === "https://ac.search.naver.com" && url.pathname === "/nx/ac" &&
-          allowedSeeds.has(url.searchParams.get("q") ?? "")) {
+          (allowAnyAutocomplete || allowedSeeds.has(url.searchParams.get("q") ?? ""))) {
         autocompleteQueries.push(url.searchParams.get("q")!);
         return Response.json({ items: [[]] });
       }
@@ -132,15 +133,20 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
       unexpectedNetwork++;
       throw new Error("허용하지 않은 오프라인 테스트 네트워크 요청");
     };
+    let respond = async (prompt: string): Promise<{ text: string; stopReason?: string }> => {
+      assert.ok(prompt.includes(`## 카테고리: ${category}`));
+      return { text: responseXml };
+    };
     const fakeStream = ((params: Parameters<typeof client.messages.stream>[0]) => {
       streamCalls++;
       assert.equal(params.messages.length, 1);
       assert.equal(params.messages[0].role, "user");
       assert.equal(typeof params.messages[0].content, "string");
-      assert.ok((params.messages[0].content as string).includes(`## 카테고리: ${category}`));
+      const prompt = params.messages[0].content as string;
       return { finalMessage: async () => {
         finalMessageCalls++;
-        return { content: [{ type: "text", text: responseXml }] };
+        const result = await respond(prompt);
+        return { content: [{ type: "text", text: result.text }], stop_reason: result.stopReason ?? "end_turn" };
       } };
     }) as typeof client.messages.stream;
     Object.defineProperty(client.messages, "stream", { configurable: true, writable: true, value: fakeStream });
@@ -243,6 +249,59 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
     assertStored(limited.ids);
     assert.equal(streamCalls, 3);
     assert.equal(finalMessageCalls, 3);
+
+    // 전 카테고리 추천은 카테고리마다 따로 호출한다. 한 응답으로 몰아 받던 시절에는 길이 상한에서
+    // 뒤쪽 카테고리가 경고 없이 빠졌다 — 잘림·실패는 그 카테고리 이름으로 경고해야 한다.
+    conn.exec("DELETE FROM topics");
+    allowAnyAutocomplete = true;
+    setSetting("suggest_concurrency", "3");
+    const categories = [...SUGGEST_CATEGORIES];
+    const truncatedCategory = categories[0];
+    const failedCategory = categories[4];
+    const planned = new Map(categories.map((cat) => {
+      const theme = categoryTheme(cat)!;
+      const keyword = theme.themes[0].exemplars[0];
+      const item: TopicSuggestion = { title: `${keyword}에서 ${theme.themes[0].label}을 읽는 법`, keyword, category: cat, difficulty: 1, brief: {
+        kind: "search", reader: `${keyword}을 처음 찾아본 독자`, question: `${keyword}은 어떤 기준으로 판단하는가?`,
+        answerScope: [`${keyword} 적용 기준`, `${keyword} 확인 순서`], exclude: ["개별 종목 매수 권유"], evidenceNeeded: [],
+      } };
+      titlesByQuery.set(keyword, ["기준", "절차", "주의점", "시점"].map((suffix) => `${keyword} ${suffix}`));
+      return [cat, item];
+    }));
+    const prompted: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    respond = async (prompt) => {
+      const headings = [...prompt.matchAll(/^## 카테고리: (.+)$/gm)].map((match) => match[1]);
+      assert.equal(headings.length, 1, "한 호출은 한 카테고리만 요청합니다.");
+      const cat = headings[0];
+      prompted.push(cat);
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      inFlight--;
+      if (cat === failedCategory) throw new Error("offline provider failure");
+      const complete = xml(planned.get(cat)!);
+      if (cat === truncatedCategory) return { text: `${complete}\n<topic><title>잘린 후보</title><keyword>`, stopReason: "max_tokens" };
+      return { text: complete };
+    };
+    const beforeMulti = streamCalls;
+    const multiResponse = await POST(new Request("http://localhost/api/topics/suggest", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ count: 1 }),
+    }));
+    assert.equal(unexpectedNetwork, 0, "예외를 삼킨 외부 요청도 없어야 합니다.");
+    assert.equal(multiResponse.status, 200, "한 카테고리 실패로 전체 추천이 실패하지 않습니다.");
+    const multi = await multiResponse.json() as { added: number; warnings: string[]; dedupeRejected: { title: string; against: string }[] };
+    assert.equal(streamCalls - beforeMulti, categories.length, "카테고리마다 한 번씩 호출합니다.");
+    assert.deepEqual([...prompted].sort(), [...categories].sort());
+    assert.ok(maxInFlight > 1 && maxInFlight <= 3, "동시 요청 수는 설정 상한을 넘지 않습니다.");
+    const storedCategories = (conn.prepare("SELECT category FROM topics").all() as { category: string }[]).map((row) => row.category);
+    assert.deepEqual(storedCategories.sort(), categories.filter((cat) => cat !== failedCategory).sort(),
+      "실패한 카테고리만 빠지고, 뒤쪽 카테고리도 모두 저장됩니다.");
+    assert.equal(multi.added, categories.length - 1);
+    assert.ok(multi.warnings.some((warning) => warning.startsWith(`${truncatedCategory}:`) && /잘려/.test(warning)));
+    assert.ok(multi.warnings.some((warning) => warning.startsWith(`${failedCategory}:`) && /실패/.test(warning)));
+    assert.ok(multi.dedupeRejected.some((item) => item.title === "잘린 후보" && item.against === "(추천 계획)"));
   } finally {
     try {
       restoreClient();
