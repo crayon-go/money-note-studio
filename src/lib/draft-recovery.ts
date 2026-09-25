@@ -44,7 +44,7 @@ function snapshot(draftId: number): Snapshot | null {
   return { draft, topic, images: images ?? null, schedules, latest: latest.id };
 }
 function immutable(s: Snapshot): boolean {
-  return ["published", "archived"].includes(s.topic.status) ||
+  return s.topic.status === "published" ||
     s.schedules.some((item) => ["processing", "submitted", "submitted_unverified"].includes(item.status));
 }
 function eligible(s: Snapshot): boolean {

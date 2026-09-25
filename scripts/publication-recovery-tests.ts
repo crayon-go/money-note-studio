@@ -553,17 +553,13 @@ export async function runPublicationRecoveryTests(): Promise<void> {
       assert.deepEqual(await snapshot(), beforeMutation);
       assert.equal((await deleteTopic(new Request(url, { method: "DELETE" }), params)).status, 409);
       assert.deepEqual(await snapshot(), beforeMutation);
-      if (status !== "processing") {
-        const archived = await patchTopic(new Request(url, {
-          method: "PATCH", body: JSON.stringify({ status: "archived" }),
-        }), params);
-        assert.equal(archived.status, 200);
-        assert.equal(topicStatus(registered), "archived");
-        assert.deepEqual(schedule(registered), receipt);
-        assert.deepEqual(draft(registered.draftId), beforeMutation.drafts[0]);
-        assert.equal((await deleteTopic(new Request(url, { method: "DELETE" }), params)).status, 409);
-        assert.deepEqual(schedule(registered), receipt);
-      }
+      // 보관 상태는 없앴다. 등록된 글을 옛 상태 값으로 옮겨 보호를 벗어나게 하지 않는다.
+      const archived = await patchTopic(new Request(url, {
+        method: "PATCH", body: JSON.stringify({ status: "archived" }),
+      }), params);
+      assert.equal(archived.status, 409);
+      assert.deepEqual(await snapshot(), beforeMutation);
+      assert.deepEqual(schedule(registered), receipt);
       clearFixtures();
     }
 

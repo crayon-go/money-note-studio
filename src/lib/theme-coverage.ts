@@ -23,7 +23,7 @@ export function getThemeCoverage(category: string, recentLimit = 60): ThemeCover
   const rows = db()
     .prepare(
       `SELECT title, keyword FROM topics
-       WHERE category = ? AND status != 'archived'
+       WHERE category = ?
        ORDER BY id DESC LIMIT ?`
     )
     .all(category, recentLimit) as { title: string; keyword: string | null }[];
@@ -61,7 +61,7 @@ export function explorationSeeds(category: string, count = 6): string[] {
   const recent = db()
     .prepare(
       `SELECT title, keyword FROM topics
-       WHERE category = ? AND status != 'archived'
+       WHERE category = ?
        ORDER BY id DESC LIMIT 60`
     )
     .all(category) as { title: string; keyword: string | null }[];

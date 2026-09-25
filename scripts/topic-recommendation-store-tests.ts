@@ -148,16 +148,15 @@ export async function runTopicRecommendationStoreTests(): Promise<void> {
     const fixtureQuery = query.replace(/\$\{SQL_NOW\}/g, SQL_NOW);
     assert.doesNotMatch(fixtureQuery, /\$\{/);
     const expected = new Map<number, number>();
-    const excluded: number[] = [];
-    for (const [status, scheduleStatus, at, included, published] of [
-      ["archived", "submitted", "2000-01-01 12:00:00", true, 1],
-      ["archived", "submitted", "2999-01-01 12:00:00", true, 0],
-      ["archived", "submitted_unverified", "2000-01-01 12:00:00", true, 0],
-      ["archived", "pending", "2000-01-01 12:00:00", false, 0],
-      ["archived", "failed", "2000-01-01 12:00:00", false, 0],
-      ["archived", null, null, false, 0],
-      ["published", null, null, true, 1],
-      ["queued", null, null, true, 0],
+    // 보관 상태가 없으므로 모든 주제가 중복 비교 대상이다. 게시 여부만 등록 기록으로 가른다.
+    for (const [status, scheduleStatus, at, published] of [
+      ["review_done", "submitted", "2000-01-01 12:00:00", 1],
+      ["review_done", "submitted", "2999-01-01 12:00:00", 0],
+      ["review_done", "submitted_unverified", "2000-01-01 12:00:00", 0],
+      ["review_done", "pending", "2000-01-01 12:00:00", 0],
+      ["review_done", "failed", "2000-01-01 12:00:00", 0],
+      ["published", null, null, 1],
+      ["queued", null, null, 0],
     ] as const) {
       const id = insertTopicRecommendation(conn, input, 100);
       conn.prepare("UPDATE topics SET status = ? WHERE id = ?").run(status, id);
@@ -168,20 +167,18 @@ export async function runTopicRecommendationStoreTests(): Promise<void> {
         // 최신 초안에 등록이 없어도 이전 초안의 실제 등록 기록을 놓치면 안 된다.
         conn.prepare(`INSERT INTO drafts (topic_id, title, updated_at) VALUES (?, ?, ${SQL_NOW})`).run(id, "새 초안");
       }
-      if (included) expected.set(id, published);
-      else excluded.push(id);
+      expected.set(id, published);
     }
     const rows = conn.prepare(fixtureQuery).all() as {
       id: number; title: string; keyword: string; recommendation_context: string | null; published: number;
     }[];
     for (const [id, published] of expected) {
       const row = rows.find((item) => item.id === id);
-      assert.ok(row, "보관한 등록 글도 중복 비교 대상에 남아야 합니다.");
+      assert.ok(row, "모든 주제가 중복 비교 대상에 남아야 합니다.");
       assert.equal(row.published, published);
       assert.match(findNearDuplicate(suggestion, [{ ...row, published: Boolean(row.published),
         brief: parseRecommendationContext(row.recommendation_context)?.brief }])?.reason ?? "", /질문·답변 범위 중복/);
     }
-    assert.ok(excluded.every((id) => !rows.some((row) => row.id === id)));
   } finally {
     conn.close();
   }
@@ -225,7 +222,7 @@ export async function runTopicRecommendationStoreTests(): Promise<void> {
       title: string; keyword: string | null; category: string; recommendation_context: string | null;
     };
     for (const patch of [
-      { status: "archived" }, { sort_order: 31 },
+      { status: "drafting" }, { sort_order: 31 },
       { title: suggestion.title }, { keyword: suggestion.keyword }, { category: suggestion.category },
       { title: "청약통장 새 제목" }, { keyword: "청약통장 해지" }, { category: "경제이슈::정책·제도" },
     ]) {

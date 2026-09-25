@@ -191,11 +191,11 @@ export async function runTopicWorkflowTests(): Promise<void> {
     assert.match(renderToStaticMarkup(createElement(BatchDraftButton, { selectedCount: 1,
       progress: { running: true, total: 1, done: 0, held: 1 }, onRun: noop, onClear: noop })), /확인 보류 1/);
 
-    const archived = await fixture("archived");
+    const published = await fixture("published");
     const all = listTopics() as TopicRow[];
-    const filtered = filterTopics(all, "", "archived", "all");
+    const filtered = filterTopics(all, "", "published", "all");
     const groups = groupBySection(filtered, { includeEmptyCandidates: false });
-    assert.equal(groups.archived.flatMap((group) => group.items)[0].id, archived.id);
+    assert.ok(groups.published.flatMap((group) => group.items).some((item) => item.id === published.id));
     assert.equal(groups.candidates.length, 0);
     assert.equal(groupBySection([]).candidates.length, 12);
     assert.ok(Object.values(groupBySection(filterTopics(all, "존재하지않는검색어", "all", "all"),
@@ -206,8 +206,9 @@ export async function runTopicWorkflowTests(): Promise<void> {
       batchRunning: false, reverting: false, onToggleGroup: noop, onSuggestTopics: noop, onToggleQueuedSelection: noop,
       onToggleScheduledSelection: noop, onSelectAllScheduled: noop, onClearScheduledSelection: noop,
       onRevertSelectedScheduled: noop, onGenerate: noop, onCancel: noop, onRevertScheduled: noop, onDelete: noop }));
-    assert.match(sectionsHtml, /보관됨/);
-    assert.match(sectionsHtml, new RegExp(`/edit/${archived.draftId}`));
+    assert.match(sectionsHtml, /발행 완료/);
+    assert.doesNotMatch(sectionsHtml, /보관됨/, "보관 상태·섹션은 없앴다");
+    assert.match(sectionsHtml, new RegExp(`/edit/${published.draftId}`));
 
     const restoreReady = await fixture("scheduled", "pending");
     const restoreHeld = await fixture("scheduled", "failed");

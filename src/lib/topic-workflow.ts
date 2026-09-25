@@ -2,7 +2,7 @@
 export interface TopicWorkflow {
   state: "queued" | "drafting" | "images" | "recovering" | "held" | "review" | "ready"
     | "pending" | "processing" | "submitted" | "submitted_unverified" | "failed"
-    | "published" | "archived" | "unknown";
+    | "published" | "unknown";
   label: string;
   tone: "neutral" | "info" | "ok" | "warn" | "fail";
   reasons: string[];
@@ -42,7 +42,6 @@ export function projectTopicWorkflow(input: TopicWorkflowInput): TopicWorkflow {
     ...base, state, label, tone, reasons: [...new Set(reasons)],
     ...(input.draftId ? { nextAction: { label: action, href: `/edit/${input.draftId}` } } : {}),
   });
-  if (input.status === "archived") return result("archived", "보관됨", "neutral");
   if (input.status === "published") return result("published", "발행 완료", "neutral");
   if (statuses.includes("processing")) return result("processing", "네이버 등록 중", "info", ["등록 작업이 끝날 때까지 기다려 주세요."]);
   if (statuses.includes("submitted_unverified")) return result("submitted_unverified", "등록 결과 확인 필요", "warn",

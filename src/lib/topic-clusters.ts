@@ -36,8 +36,7 @@ export function getTopicClusters(limit = 20): TopicClusterSummary[] {
               t.status,
               t.topic_cluster AS topicCluster,
               t.created_at AS createdAt
-       FROM topics t
-       WHERE t.status != 'archived'`
+       FROM topics t`
     )
     .all() as ClusterRow[];
 

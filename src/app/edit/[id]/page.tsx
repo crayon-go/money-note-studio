@@ -698,7 +698,7 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
 
         <section className="flex min-h-[55vh] flex-col overflow-hidden rounded-2xl border border-line bg-surface shadow-sm lg:max-h-[calc(100vh-420px)]">
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line px-5 py-3">
-            <h2 className="text-sm font-bold text-ink">{editingLocked ? "보관 원고 확인" : "마크다운 편집"}</h2>
+            <h2 className="text-sm font-bold text-ink">{editingLocked ? "원고 확인(편집 잠김)" : "마크다운 편집"}</h2>
             <span className="text-[11px] text-ink-mid">저장 시 근거·이미지 대응 재확인</span>
           </div>
           {/* `outline-none focus-visible:ring-*`을 뺐다 — globals.css의 전역

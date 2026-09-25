@@ -490,13 +490,11 @@ function summarizePortfolio(items: EnrichedSuggestion[]): Record<string, number>
 }
 
 // 최근 N일 안에 만들어진 토픽 수를 카테고리별로 집계 — 주간 발행 상한(categoryWeeklyCap) 계산용.
-// archived는 취소된 후보라 상한 계산에서 제외한다.
 function recentTopicCountsByCategory(days: number): Record<string, number> {
   const rows = db()
     .prepare(
       `SELECT category, COUNT(*) AS count FROM topics
-       WHERE status != 'archived'
-         AND created_at >= ${SQL_SINCE}
+       WHERE created_at >= ${SQL_SINCE}
        GROUP BY category`
     )
     .all(`-${Math.max(1, Math.floor(days))} days`) as { category: string; count: number }[];
@@ -505,7 +503,6 @@ function recentTopicCountsByCategory(days: number): Record<string, number> {
   return out;
 }
 
-// 보관했어도 이미 네이버에 등록한 글은 중복 비교에서 빠지지 않는다.
 function collectExistingTopics(warnings: string[]): ExistingSuggestion[] {
   const rows = db()
     .prepare(
@@ -513,8 +510,6 @@ function collectExistingTopics(warnings: string[]): ExistingSuggestion[] {
          (t.status = 'published' OR EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
            WHERE d.topic_id=t.id AND ps.status='submitted' AND ps.scheduled_at <= ${SQL_NOW})) AS published
        FROM topics t
-       WHERE t.status != 'archived' OR EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
-         WHERE d.topic_id=t.id AND ps.status IN ('submitted','submitted_unverified'))
        ORDER BY t.id DESC`
     )
     .all() as { id: number; title: string; category: string; keyword: string | null; status: string; recommendation_context: string | null; published: number }[];

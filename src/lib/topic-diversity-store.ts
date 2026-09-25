@@ -61,7 +61,6 @@ export function loadRecentDiversitySnapshots(
      FROM topic_blueprints tb
      JOIN topics t ON t.id = tb.topic_id
      JOIN content_entities ce ON ce.id = tb.entity_id
-     WHERE t.status != 'archived'
      ORDER BY tb.created_at DESC, tb.topic_id DESC
      LIMIT ?`
   ).all(Math.max(0, Math.floor(limit))) as DiversityBlueprintRow[];

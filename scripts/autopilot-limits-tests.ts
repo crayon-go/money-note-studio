@@ -30,7 +30,6 @@ export async function runAutopilotLimitTests(): Promise<void> {
     { id: 101, status: "thumbnailing" },
     { id: 102, status: "scheduled" },
     { id: 103, status: "published" },
-    { id: 104, status: "archived" },
   ]);
   assert.equal(partial.pipelineReserved, 2);
   assert.deepEqual(partial.selectedIds, [1]);

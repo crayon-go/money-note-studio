@@ -100,7 +100,6 @@ export function listTopics(): TopicListRow[] {
            WHEN 'review_done' THEN 5
             WHEN 'scheduled' THEN 6
             WHEN 'published' THEN 7
-           WHEN 'archived' THEN 8
          END,
          ps.scheduled_at ASC,
          t.sort_order, t.id`

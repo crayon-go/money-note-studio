@@ -86,7 +86,7 @@ import { classifyNaverPage, naverPageStateAdvice } from "../src/lib/naver-page-s
 import { keystrokeDelayMs } from "../src/lib/naver-auto-login";
 import { naverBrowserChannel, naverProfileDir } from "../src/lib/naver-browser";
 import { listAccountEvents, maskAccountSecrets, recordAccountEvent } from "../src/lib/account-events";
-import { canTransitionTopicStatus, reviewCompletionIssues } from "../src/lib/topic-state";
+import { canTransitionTopicStatus, isTopicStatus, reviewCompletionIssues } from "../src/lib/topic-state";
 import { syncPublishedStatus } from "../src/lib/topics-query";
 import { revertScheduledTopics } from "../src/lib/schedule-revert";
 import {
@@ -2041,6 +2041,8 @@ async function testTopicStatusTransitions() {
   assert.equal(canTransitionTopicStatus("scheduled", "published"), true);
   assert.equal(canTransitionTopicStatus("queued", "published"), false);
   assert.equal(canTransitionTopicStatus("published", "queued"), false);
+  // 보관 상태는 없앴다. 필요 없는 후보는 삭제하고, 옛 값으로 상태를 옮길 수 없다.
+  assert.equal(isTopicStatus("archived"), false);
 
   const conn = db();
   const topic = conn
@@ -2779,12 +2781,13 @@ function testHomePureHelpers() {
     competition_score: null,
     competition_summary: null,
   });
-  const topics = [topic(1, "queued"), topic(2, "review"), topic(3, "archived")];
+  const topics = [topic(1, "queued"), topic(2, "review"), topic(3, "published")];
   const grouped = groupBySection(topics);
   assert.equal(grouped.candidates.length, UI_SUGGEST_CATEGORIES.length);
   assert.deepEqual(grouped.candidates[0].items.map((item) => item.id), [2, 1]);
-  assert.equal(sectionOf("archived"), "archived");
-  assert.deepEqual(grouped.archived.flatMap((group) => group.items.map((item) => item.id)), [3]);
+  assert.equal(sectionOf("published"), "published");
+  assert.deepEqual(grouped.published.flatMap((group) => group.items.map((item) => item.id)), [3]);
+  assert.deepEqual(Object.keys(grouped).sort(), ["candidates", "published", "review_done", "scheduled"], "보관 섹션은 없앴다");
   assert.deepEqual(filterTopics(topics, "키워드 2", "all", "all").map((item) => item.id), [2]);
   assert.equal(publishStepLabel("fill-title"), "제목 입력");
   assert.ok(publishStepPercent("click-final-publish") > publishStepPercent("navigate"));

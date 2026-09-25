@@ -22,7 +22,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
       WHERE d.topic_id=? AND ps.status IN ('processing','submitted','submitted_unverified')`).all(topicId) as { status: string }[];
     if (registrations.some((row) => row.status === "processing") ||
         (registrations.length > 0 && body.status && body.status !== current.status &&
-         body.status !== "published" && body.status !== "archived")) {
+         body.status !== "published")) {
       return NextResponse.json({ error: "등록 중이거나 네이버에 등록된 글입니다. 예약 기록을 지우거나 재등록 대기로 돌릴 수 없습니다." }, { status: 409 });
     }
 
@@ -84,7 +84,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
       });
     }
 
-    // 되돌리거나 보관해도 실제 등록·확인 대기 기록은 보존한다. 재예약 가능한 미등록 행만 비운다.
+    // 되돌려도 실제 등록·확인 대기 기록은 보존한다. 재예약 가능한 미등록 행만 비운다.
     if (body.status && body.status !== "scheduled" && body.status !== "published") {
       conn
         .prepare(
@@ -104,7 +104,7 @@ export async function DELETE(_req: Request, { params }: { params: Promise<{ id: 
   return conn.transaction(() => {
     const registered = conn.prepare(`SELECT 1 FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
       WHERE d.topic_id=? AND ps.status IN ('processing','submitted','submitted_unverified') LIMIT 1`).get(Number(id));
-    if (registered) return NextResponse.json({ error: "네이버 등록 기록이 있는 글은 삭제 대신 보관해주세요." }, { status: 409 });
+    if (registered) return NextResponse.json({ error: "네이버 등록 기록이 있는 글은 삭제할 수 없습니다." }, { status: 409 });
     conn.prepare("DELETE FROM topics WHERE id = ?").run(Number(id));
     return NextResponse.json({ ok: true });
   }).immediate();

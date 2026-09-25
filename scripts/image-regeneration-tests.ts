@@ -125,9 +125,9 @@ export async function runImageRegenerationTests(): Promise<void> {
         : Response.json({ data: [{ b64_json: bodyPng.toString("base64") }] });
     };
 
-    // 보관 여부·최신 초안과 무관하게 이전 초안의 세 등록 상태가 모든 이미지 변경을 막는다.
+    // 주제 상태·최신 초안과 무관하게 이전 초안의 세 등록 상태가 모든 이미지 변경을 막는다.
     for (const status of ["processing", "submitted", "submitted_unverified"]) {
-      for (const topicStatus of ["archived", "review_done"]) {
+      for (const topicStatus of ["review", "review_done"]) {
         const older = await fixture();
         const latest = await fixture(key, true, older.topicId);
         schedule(older.id, status);
@@ -157,18 +157,18 @@ export async function runImageRegenerationTests(): Promise<void> {
       }
     }
 
-    // 미등록 보관 글은 막지 않는다. pending/failed 이력은 등록 완료로 해석하지 않는다.
+    // 미등록 글은 막지 않는다. pending/failed 이력은 등록 완료로 해석하지 않는다.
     for (const status of [undefined, "pending", "failed"]) {
       const item = await fixture();
       if (status) schedule(item.id, status);
-      conn.prepare("UPDATE topics SET status='archived' WHERE id=?").run(item.topicId);
+      conn.prepare("UPDATE topics SET status='review' WHERE id=?").run(item.topicId);
       assert.equal((await request(item.id)).status, 200);
       const response = await thumbnailRequest("POST", item.id);
       assert.equal(response.status, 200);
       await getImageGenerationJob(item.id)!.meta.completion;
       await response.text();
       assert.equal(getImageGenerationJob(item.id)!.status, "done");
-      assert.equal((state(item.id) as { status: string }).status, "archived");
+      assert.equal((state(item.id) as { status: string }).status, "review");
       assert.equal((await thumbnailRequest("DELETE", item.id)).status, 200);
       assert.equal(raw(item.id), undefined);
       assert.equal(await exists(item.directory), false);

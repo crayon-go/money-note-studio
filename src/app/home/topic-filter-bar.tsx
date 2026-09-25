@@ -11,7 +11,6 @@ const STATUS_FILTERS: { value: Status | "all"; label: string }[] = [
   { value: "review_done", label: "검토 완료" },
   { value: "scheduled", label: "예약 현황" },
   { value: "published", label: "발행 완료" },
-  { value: "archived", label: "보관됨" },
 ];
 
 // 입력·선택 요소의 공통 클래스. `line-strong`을 쓰는 이유는 field.tsx 헤더 주석과 같다 —

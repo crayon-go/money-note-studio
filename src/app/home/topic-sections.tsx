@@ -64,7 +64,6 @@ export function TopicSections({
   return SECTIONS.map((sec) => {
     const items = filteredTopics.filter((t) => sectionOf(t.status) === sec.key);
     const groups = grouped[sec.key] ?? [];
-    if (sec.key === "archived" && items.length === 0) return null;
     const revertible = items.filter((topic) => workflowOf(topic).canRevert);
     // 선택 개수는 **보이는 카드** 기준이다. 필터로 감춰 둔 카드까지 세면 버튼의 숫자와
     // 실제로 되돌아가는 글이 어긋난다(되돌리기 실행도 같은 집합을 쓴다).

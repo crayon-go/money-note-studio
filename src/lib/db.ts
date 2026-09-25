@@ -39,8 +39,7 @@ export type TopicStatus =
   | "review"
   | "review_done"
   | "scheduled"
-  | "published"
-  | "archived";
+  | "published";
 
 export type PublishSlotKind = "morning" | "afternoon" | "evening";
 

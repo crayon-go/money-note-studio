@@ -16,7 +16,6 @@ export const SECTIONS: { key: Section; title: string; defaultExpanded: boolean; 
   { key: "review_done", title: "예약 대기", defaultExpanded: true, anchorId: "queue" },
   { key: "scheduled", title: "예약 현황", defaultExpanded: true },
   { key: "published", title: "발행 완료", defaultExpanded: false },
-  { key: "archived", title: "보관됨", defaultExpanded: true },
 ];
 
 // src/lib/anthropic.ts의 CATEGORY_THEMES(=SUGGEST_CATEGORIES)와 순서까지 일치해야 한다.
@@ -48,7 +47,6 @@ export function sectionOf(status: Status): Section | null {
   if (status === "published") return "published";
   if (status === "scheduled") return "scheduled";
   if (status === "review_done") return "review_done";
-  if (status === "archived") return "archived";
   if (ACTIVE_STATUSES.has(status)) return "candidates";
   return null;
 }
@@ -62,7 +60,6 @@ export function groupBySection(
     review_done: new Map(),
     scheduled: new Map(),
     published: new Map(),
-    archived: new Map(),
   };
   for (const t of topics) {
     const sec = sectionOf(t.status);
@@ -83,14 +80,12 @@ export function groupBySection(
     review_done: 4,
     scheduled: 5,
     published: 6,
-    archived: 7,
   };
   const result: Record<Section, { category: string; items: TopicRow[] }[]> = {
     candidates: [],
     review_done: [],
     scheduled: [],
     published: [],
-    archived: [],
   };
   for (const sec of Object.keys(order) as Section[]) {
     for (const [category, items] of order[sec]) {

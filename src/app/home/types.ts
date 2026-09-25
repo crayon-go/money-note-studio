@@ -8,8 +8,7 @@ export type TopicStatus =
   | "review"
   | "review_done"
   | "scheduled"
-  | "published"
-  | "archived";
+  | "published";
 
 export interface TopicRow {
   id: number;
@@ -60,7 +59,7 @@ export type Status = TopicRow["status"];
 // 'review_done' : 검토 완료 — 다음 '발행' 버튼 클릭 대상
 // 'scheduled'   : 시각 배정부터 등록 확인까지의 예약 현황
 // 'published'   : 실제 발행 완료
-export type Section = "candidates" | "review_done" | "scheduled" | "published" | "archived";
+export type Section = "candidates" | "review_done" | "scheduled" | "published";
 
 export interface CreatingState {
   topicId: number;

@@ -17,18 +17,17 @@ const TOPIC_STATUSES = new Set<TopicStatus>([
   "review_done",
   "scheduled",
   "published",
-  "archived",
 ]);
 
+// 발행 완료는 종착 상태다. 필요 없는 후보는 상태를 옮기지 않고 삭제한다.
 const ALLOWED_TRANSITIONS: Record<TopicStatus, readonly TopicStatus[]> = {
-  queued: ["drafting", "archived"],
+  queued: ["drafting"],
   drafting: ["queued", "thumbnailing"],
   thumbnailing: ["queued", "review"],
-  review: ["queued", "review_done", "archived"],
-  review_done: ["review", "scheduled", "archived"],
-  scheduled: ["review_done", "published", "archived"],
-  published: ["archived"],
-  archived: ["queued"],
+  review: ["queued", "review_done"],
+  review_done: ["review", "scheduled"],
+  scheduled: ["review_done", "published"],
+  published: [],
 };
 
 export function isTopicStatus(value: unknown): value is TopicStatus {
