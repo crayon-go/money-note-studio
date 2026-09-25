@@ -40,12 +40,17 @@
 import type { BrowserContext, Page } from "playwright";
 import fs from "node:fs";
 import path from "node:path";
-import { getCredentials } from "./naver-credentials";
+import { getCredentials, type NaverCredentials } from "./naver-credentials";
 import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
 import { storedNaverSessionExists } from "./naver-session";
 import { recordAccountEvent } from "./account-events";
 import { blogIdLower } from "./blog-id";
-import { matchNaverAccount, NAVER_ACCOUNT_MISMATCH_MESSAGE } from "./naver-account-identity";
+import {
+  matchNaverAccount,
+  NAVER_ACCOUNT_SWITCH_FAILED_MESSAGE,
+  NAVER_AUTH_COOKIE_RE,
+  NAVER_CREDENTIAL_ACCOUNT_MISMATCH_MESSAGE,
+} from "./naver-account-identity";
 import {
   classifyNaverPage,
   naverPageStateAdvice,
@@ -85,6 +90,7 @@ export type AutoLoginCode =
   | "bad-credentials" // 아이디/비번 틀림(추정)
   | "backoff" // 연속 실패로 잠김 — 수동 로그인 필요
   | "protected" // 계정에 보호조치 — 사람이 네이버에서 풀어야 함(재시도 금지)
+  | "account-mismatch" // 로그인 쿠키를 지워도 다른 계정 세션이 남음 — 사람이 계정을 바꿔야 함
   | "error"; // 그 외 오류
 
 export interface AutoLoginResult {
@@ -425,10 +431,17 @@ function resultForState(state: NaverPageState): AutoLoginResult {
 }
 
 // 자동 로그인 수행. nowMs는 호출부에서 Date.now()를 받아 넘긴다(백오프 계산·타이핑 흔들림용).
+//
+// 다른 계정 세션(2026-09-26): 이 기기는 네이버 계정 여러 개를 운영하므로 자동화 프로필에 다른
+// 계정의 로그인이 남을 수 있다. 이어받은 쿠키로 이미 로그인된 화면이면 입력을 건너뛰므로 그대로는
+// 계정을 바꿀 수 없다. 그래서 다른 계정이 확인되면 **이 프로필의 인증 쿠키만 지우고 한 번 더**
+// 로그인한다. `switchAccount`는 호출부가 이미 다른 계정임을 알 때 첫 시도부터 쿠키를 지우라는 뜻이다
+// (브라우저를 한 번 덜 띄운다). 가드(홀드·잠금·대기·캡차)는 두 시도 모두 그대로 지난다.
 export async function runAutoLogin(opts: {
   nowMs: number;
   headed?: boolean;
   trigger?: AutoLoginTrigger;
+  switchAccount?: boolean;
 }): Promise<AutoLoginResult> {
   const trigger = opts.trigger ?? "auto";
   const creds = getCredentials();
@@ -491,15 +504,45 @@ export async function runAutoLogin(opts: {
     action: "자동 로그인 시도",
     outcome: "info",
     triggerSource: trigger,
-    detail: { reuseSession, headed: Boolean(opts.headed) },
+    detail: { reuseSession, headed: Boolean(opts.headed), switchAccount: Boolean(opts.switchAccount) },
   });
 
+  const attempt = { creds, nowMs: opts.nowMs, headed: opts.headed, trigger, reuseSession };
+  const first = await loginInBrowser({ ...attempt, switchAccount: Boolean(opts.switchAccount) });
+  // 입력 없이 다른 계정으로 확인된 경우에만 한 번 더 간다. 입력해서 다른 계정이면 저장된 자격증명의
+  // 문제라 다시 시도해도 같은 계정으로 들어간다(그 경우는 bad-credentials로 돌아온다).
+  if (first.code !== "account-mismatch" || opts.switchAccount) return first;
+  return loginInBrowser({ ...attempt, switchAccount: true });
+}
+
+async function loginInBrowser(p: {
+  creds: NaverCredentials;
+  nowMs: number;
+  headed?: boolean;
+  trigger: AutoLoginTrigger;
+  reuseSession: boolean;
+  switchAccount: boolean;
+}): Promise<AutoLoginResult> {
+  const { creds, trigger, reuseSession } = p;
+  const opts = { nowMs: p.nowMs };
   const browser = await openNaverBrowser({
-    headed: opts.headed,
+    headed: p.headed,
     viewport: { width: 1280, height: 900 },
   });
   const context = browser.context;
   try {
+    if (p.switchAccount) {
+      // 네이버 로그아웃 주소를 부르지 않고 **이 프로필의 쿠키만** 지운다. 로그아웃 요청은 서버에서
+      // 그 계정의 세션을 끊으므로, 같은 계정을 쓰는 다른 프로젝트의 세션까지 흔들 수 있다.
+      // 이 프로필에서 그 계정의 인증만 사라지면 충분하다.
+      await context.clearCookies({ name: NAVER_AUTH_COOKIE_RE });
+      recordAccountEvent({
+        kind: "login",
+        action: "다른 계정 세션 — 이 프로필의 로그인 쿠키 삭제",
+        outcome: "info",
+        triggerSource: trigger,
+      });
+    }
     const page = await context.newPage();
     await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.waitForTimeout(800);
@@ -585,21 +628,24 @@ export async function runAutoLogin(opts: {
       return { ok: false, code: verifyState === "login-error" ? "bad-credentials" : "error", message };
     }
 
-    // 다른 계정으로 로그인된 상태면 성공이 아니다. 이어받은 쿠키로 이미 로그인된 화면이면 입력을
-    // 건너뛰므로(위 needsForm) 계정을 바꿀 길이 없다 — 사람이 로그인 창에서 바꿔야 한다.
-    // 입력 없이 끝난 경우는 네이버에 로그인 시도를 보낸 것이 아니라 연속 실패로 세지 않는다.
+    // 다른 계정으로 로그인된 상태면 성공이 아니다. 입력 없이 끝났다면 이어받은 쿠키가 다른 계정의
+    // 것이다 — runAutoLogin이 쿠키를 지우고 한 번 더 온다. 그 시도는 네이버에 로그인을 보낸 것이
+    // 아니라 연속 실패로 세지 않는다. 입력해서 다른 계정이면 저장된 자격증명이 틀린 것이다.
     if (matchNaverAccount(finalUrl, blogIdLower()).status === "mismatch") {
+      const message = needsForm
+        ? NAVER_CREDENTIAL_ACCOUNT_MISMATCH_MESSAGE
+        : NAVER_ACCOUNT_SWITCH_FAILED_MESSAGE;
       if (needsForm) recordFailure(opts.nowMs);
       recordAccountEvent({
         kind: "login",
-        action: "자동 로그인 후 다른 계정 확인",
-        outcome: "blocked",
+        action: needsForm ? "자동 로그인 후 다른 계정 확인" : "이어받은 쿠키가 다른 계정",
+        outcome: needsForm || p.switchAccount ? "blocked" : "info",
         triggerSource: trigger,
         pageState: verifyState,
-        message: NAVER_ACCOUNT_MISMATCH_MESSAGE,
-        detail: { typed: needsForm },
+        message,
+        detail: { typed: needsForm, cookiesCleared: p.switchAccount },
       });
-      return { ok: false, code: "error", message: NAVER_ACCOUNT_MISMATCH_MESSAGE };
+      return { ok: false, code: needsForm ? "bad-credentials" : "account-mismatch", message };
     }
 
     // 로그인 상태 유지가 실제로 먹었는지 확인한다(체크박스 상태 ≠ 쿠키 만료 시각).

@@ -42,7 +42,18 @@ export function matchNaverAccount(rawUrl: string, expectedBlogId: string): Naver
 }
 
 // 계정 값은 안내·로그에 싣지 않는다(공개 저장소 규칙·로그 마스킹).
-export const NAVER_ACCOUNT_MISMATCH_MESSAGE =
-  "이 블로그와 다른 네이버 계정으로 로그인돼 있습니다. 자동 재로그인은 하지 않습니다 — " +
+export const NAVER_ACCOUNT_MISMATCH_MESSAGE = "이 블로그와 다른 네이버 계정으로 로그인돼 있습니다.";
+
+// 로그인 쿠키만 지우고 다시 들어갔는데도 다른 계정이면 기계가 할 수 있는 일이 끝난 것이다.
+export const NAVER_ACCOUNT_SWITCH_FAILED_MESSAGE =
+  "이 프로필의 로그인 쿠키를 지웠는데도 다른 네이버 계정으로 로그인돼 있습니다 — " +
   "`npm run naver:login` 창에서 그 계정을 로그아웃하고 이 블로그의 계정으로 다시 로그인하세요.";
+
+// 입력해서 로그인했는데 다른 계정이면 저장된 아이디가 이 블로그의 계정이 아니다.
+export const NAVER_CREDENTIAL_ACCOUNT_MISMATCH_MESSAGE =
+  "저장된 자격증명으로 로그인한 계정이 이 블로그의 계정이 아닙니다 — 대시보드에서 이 블로그 계정의 아이디/비밀번호를 다시 저장하세요.";
+
+// 다른 계정 세션을 끊을 때 지우는 쿠키. 인증 쿠키 둘만 지운다 — 기기 쿠키(NNB 등)까지 지우면
+// 네이버에는 처음 보는 기기의 로그인이 되고, 그 반복이 보호조치의 재료였다.
+export const NAVER_AUTH_COOKIE_RE = /^NID_(AUT|SES)$/;
 

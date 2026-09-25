@@ -2946,18 +2946,39 @@ async function testNaverAccountIdentity() {
   const session = await read("src/lib/naver-session.ts");
   assert.match(session, /matchNaverAccount\(url, blogIdLower\(\)\)\.status === "mismatch"[\s\S]{0,200}accountMismatch: true/,
     "세션 확인이 로그인한 계정을 비교하지 않는다");
+  // 다른 계정 세션은 멈추지 않고 전환한다 — 단, 인증 쿠키만 지운다(기기 쿠키를 지우면 새 기기가 된다).
+  const { NAVER_AUTH_COOKIE_RE } = await import("../src/lib/naver-account-identity");
+  for (const name of ["NID_AUT", "NID_SES"]) assert.ok(NAVER_AUTH_COOKIE_RE.test(name), `${name}을 지우지 않으면 계정이 안 바뀐다`);
+  for (const name of ["NNB", "NID_JKL", "NID_AUT_OLD", "XNID_SES"]) {
+    assert.ok(!NAVER_AUTH_COOKIE_RE.test(name), `${name}까지 지우면 기기 식별이 사라진다`);
+  }
   const ensure = await read("src/lib/ensure-naver-session.ts");
-  const mismatchAt = ensure.indexOf("verify.accountMismatch");
-  assert.ok(mismatchAt > 0 && mismatchAt < ensure.indexOf("runAutoLogin("),
-    "다른 계정이면 자동 재로그인보다 먼저 멈춰야 한다(입력을 건너뛰는 자동 로그인은 계정을 바꾸지 못한다)");
+  assert.match(ensure, /const switchAccount = Boolean\(verify\.accountMismatch\)/, "다른 계정 세션을 전환 대상으로 넘기지 않는다");
+  assert.match(ensure, /runAutoLogin\(\{ nowMs: Date\.now\(\), switchAccount \}\)/,
+    "다른 계정이면 쿠키를 지우고 재로그인해야 한다(그대로 두면 입력을 건너뛰고 같은 계정으로 끝난다)");
+  assert.ok(ensure.indexOf("readProtectionHold()") < ensure.indexOf("verify.accountMismatch"),
+    "보호조치 홀드 확인이 계정 전환보다 먼저다");
   const autoLogin = await read("src/lib/naver-auto-login.ts");
   const autoMismatch = autoLogin.indexOf("matchNaverAccount(finalUrl, blogIdLower())");
   assert.ok(autoMismatch > 0 && autoMismatch < autoLogin.indexOf("clearLoginBackoff()", autoMismatch),
     "자동 로그인이 계정을 확인하기 전에 성공(백오프 해제)으로 기록한다");
+  const clearAt = autoLogin.indexOf("clearCookies({ name: NAVER_AUTH_COOKIE_RE })");
+  assert.ok(clearAt > 0 && clearAt < autoLogin.indexOf("page.goto(LOGIN_URL", clearAt), "쿠키는 로그인 화면을 열기 전에 지운다");
+  assert.ok(autoLogin.indexOf("autoLoginGate(opts.nowMs)") < autoLogin.indexOf("loginInBrowser({"),
+    "계정 전환도 잠금·대기 가드를 지나야 한다");
+  assert.match(autoLogin, /if \(first\.code !== "account-mismatch" \|\| opts\.switchAccount\) return first;/,
+    "계정 전환 재시도는 한 번뿐이고, 입력해서 다른 계정이면 다시 시도하지 않는다");
+  assert.match(autoLogin, /code: needsForm \? "bad-credentials" : "account-mismatch"/,
+    "입력해서 다른 계정이면 저장된 자격증명의 문제로 돌려줘야 한다");
   const manual = await read("scripts/naver-login.ts");
   assert.match(manual, /matchNaverAccount\(finalUrl, expected\)/, "수동 로그인이 로그인한 계정을 확인하지 않는다");
   assert.ok(manual.indexOf("matchNaverAccount(") < manual.indexOf("clearProtectionHold()"),
     "다른 계정 로그인으로 보호조치 홀드를 풀면 안 된다");
+  assert.match(manual, /clearCookies\(\{ name: NAVER_AUTH_COOKIE_RE \}\)/, "수동 로그인도 같은 쿠키만 지워야 한다");
+  for (const rel of ["src/lib/naver-auto-login.ts", "scripts/naver-login.ts", "src/lib/ensure-naver-session.ts"]) {
+    assert.doesNotMatch(await read(rel), /nidlogin\.logout/,
+      `${rel}: 네이버 로그아웃은 서버에서 그 계정의 세션을 끊어 다른 프로젝트까지 흔든다`);
+  }
   const publisher = await read("src/lib/naver-publisher.ts");
   assert.match(publisher, /matchNaverAccount\(page\.url\(\), input\.blogId\)/, "발행기가 다른 블로그로 튕긴 것을 알아보지 못한다");
   assert.match(publisher, /page\.on\("dialog"[\s\S]{0,300}dialog\.dismiss\(\)/,
@@ -4430,7 +4451,7 @@ function testSectionStructureAssembler() {
     }
     // ⚠️ **수치 지시가 다시 들어오는 것을 막는다(2026-08-14).** 여기 있던 단정들은
     // `전체 문단 N개`·`공백 제외 약 N자`·`문단당 N~M자`·`총량 하한`을 프롬프트에서
-    // 찾았다. 그 수치들이 호두방정(생활건강 블로그)에서 온 값이었고, 하나 넣을 때마다
+    // 찾았다. 그 수치들이 복제 원본(생활건강 블로그)에서 온 값이었고, 하나 넣을 때마다
     // 모델이 그 수치를 **최소로 맞추는 방향**으로만 움직였다(실측: 55문단 2,198자 →
     // 하한을 올리면 67문단 2,128자 → 상한을 박으면 70문단 문단당 38.6자). 지금은 계획이
     // 개수를 정하지 않으므로, 개수가 프롬프트에 **없는지**를 반대로 단정한다.

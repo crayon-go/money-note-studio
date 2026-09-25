@@ -85,19 +85,20 @@ export async function ensureNaverSession(
     return { ok: true, message: "세션 유효.", reloggedIn: false };
   }
 
-  // 2-0) 다른 계정으로 로그인돼 있으면 재로그인하지 않는다. 자동 로그인은 이어받은 쿠키로 이미
-  // 로그인된 화면이면 입력을 건너뛰므로 같은 계정으로 "성공"하고, 발행은 다른 블로그로 튕기며
-  // 이웃 작업은 다른 계정의 이름으로 나간다. 사람이 로그인 창에서 계정을 바꾸는 것만이 해법이다.
-  if (verify.accountMismatch) {
-    step(verify.detail);
+  // 2-0) 다른 계정으로 로그인돼 있으면 그대로 작업하지 않는다 — 발행은 다른 블로그로 튕기고
+  // 이웃 작업은 다른 계정의 이름으로 나간다. 멈추지도 않는다: 이 기기는 계정 여러 개를 시간대를
+  // 나눠 운영하므로 다른 계정의 세션이 남는 것은 정상 상황이다. 이 프로필의 인증 쿠키만 지우고
+  // 저장된 자격증명으로 이 블로그의 계정에 로그인한다(아래 3과 같은 가드를 지난다).
+  const switchAccount = Boolean(verify.accountMismatch);
+  if (switchAccount) {
+    step(`${verify.detail} 이 프로필의 로그인 쿠키만 지우고 이 블로그의 계정으로 로그인합니다.`);
     recordAccountEvent({
       kind: "session",
-      action: "다른 계정 로그인으로 작업 시작 거부",
-      outcome: "blocked",
+      action: "다른 계정 세션 감지 — 계정 전환",
+      outcome: "detected",
       pageState: verify.state,
       message: verify.detail,
     });
-    return { ok: false, message: verify.detail, reloggedIn: false };
   }
 
   // 2-a) 보호조치 화면을 봤다면 재로그인하지 않는다. 홀드를 세워 다른 경로까지 멈춘다.
@@ -128,33 +129,36 @@ export async function ensureNaverSession(
     return { ok: false, message: verify.detail, reloggedIn: false };
   }
 
-  // 2) 만료 — 자격증명이 없으면 자동 재로그인 불가. 수동 로그인 안내.
-  step("세션 만료 감지.");
-  recordAccountEvent({
-    kind: "session",
-    action: "세션 만료 감지",
-    outcome: "fail",
-    pageState: verify.state,
-    message: verify.detail,
-  });
+  // 2) 만료(또는 다른 계정) — 자격증명이 없으면 자동 재로그인 불가. 수동 로그인 안내.
+  const reason = switchAccount ? "다른 계정 로그인" : "세션 만료";
+  if (!switchAccount) {
+    step("세션 만료 감지.");
+    recordAccountEvent({
+      kind: "session",
+      action: "세션 만료 감지",
+      outcome: "fail",
+      pageState: verify.state,
+      message: verify.detail,
+    });
+  }
   const cred = getCredentialStatus();
   if (!cred.saved) {
     recordAccountEvent({
       kind: "session",
       action: "재로그인 불가(자격증명 없음)",
       outcome: "blocked",
-      message: "세션 만료 + 자격증명 없음",
+      message: `${reason} + 자격증명 없음`,
     });
     return {
       ok: false,
       reloggedIn: false,
-      message: "세션 만료 + 자격증명 없음 — 수동 로그인이 필요합니다(npm run naver:login 또는 대시보드에서 자격증명 저장).",
+      message: `${reason} + 자격증명 없음 — 수동 로그인이 필요합니다(npm run naver:login 또는 대시보드에서 이 블로그 계정의 자격증명 저장).`,
     };
   }
 
   // 3) 자격증명 있음 → 1회 자동 재로그인 시도(백오프·캡차 가드는 runAutoLogin 내부).
-  step("만료 감지 — 저장된 자격증명으로 자동 재로그인 시도…");
-  const login = await runAutoLogin({ nowMs: Date.now() });
+  step(`${reason} — 저장된 자격증명으로 자동 재로그인 시도…`);
+  const login = await runAutoLogin({ nowMs: Date.now(), switchAccount });
   if (login.ok) {
     lastVerifyOkAt = Date.now(); // 방금 로그인했으니 살아 있다고 본다.
     step("자동 재로그인 성공 — 작업을 시작합니다.");
@@ -182,6 +186,9 @@ export async function ensureNaverSession(
     case "no-credentials":
       // getCredentialStatus.saved와 어긋나는 드문 경우(키 손상 등).
       message = `자격증명을 읽지 못했습니다: ${login.message}`;
+      break;
+    case "account-mismatch":
+      message = `계정 전환 실패: ${login.message}`;
       break;
     default:
       message = `자동 재로그인 오류: ${login.message}`;

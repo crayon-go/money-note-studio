@@ -30,15 +30,14 @@ import { storedNaverSessionExists } from "../src/lib/naver-session";
 import { clearProtectionHold, readProtectionHold } from "../src/lib/naver-auto-login";
 import { recordAccountEvent } from "../src/lib/account-events";
 import { blogIdLower } from "../src/lib/blog-id";
-import { matchNaverAccount } from "../src/lib/naver-account-identity";
+import { matchNaverAccount, NAVER_AUTH_COOKIE_RE } from "../src/lib/naver-account-identity";
 
 const SESSION_DIR = path.join(process.cwd(), ".playwright-session");
 
 const LOGIN_URL = "https://nid.naver.com/nidlogin.login";
-const LOGOUT_URL = "https://nid.naver.com/nidlogin.logout";
 // PostWriteForm은 세션이 죽어도 에러 화면에 머물러 검증이 샌다(`naver-auto-login.ts`와 같은 기준).
 const VERIFY_URL = "https://blog.naver.com/MyBlog.naver";
-// 다른 계정이면 로그아웃 후 다시 로그인할 기회. 무한히 돌지 않게 묶는다.
+// 다른 계정이면 이 프로필의 로그인 쿠키를 지우고 다시 로그인할 기회. 무한히 돌지 않게 묶는다.
 const ACCOUNT_RETRIES = 1;
 
 async function main() {
@@ -128,8 +127,10 @@ async function main() {
       await browser.close();
       process.exit(1);
     }
-    console.log("[naver-login]   이 창의 계정을 로그아웃합니다. 이 블로그의 계정으로 다시 로그인해주세요.");
-    await page.goto(LOGOUT_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
+    console.log("[naver-login]   이 창의 로그인을 지웁니다. 이 블로그의 계정으로 다시 로그인해주세요.");
+    // 네이버 로그아웃 주소를 부르지 않는다 — 서버에서 그 계정의 세션을 끊으면 그 계정을 쓰는 다른
+    // 프로젝트까지 흔들린다. 이 프로필의 인증 쿠키만 지우고 기기 쿠키는 남긴다(`naver-auto-login.ts`와 같다).
+    await context.clearCookies({ name: NAVER_AUTH_COOKIE_RE });
     await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded" });
     await clickKeepLogin(page);
   }
