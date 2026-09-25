@@ -131,7 +131,7 @@ export function startPublishJob(options?: StartPublishJobOptions, dependencies: 
   runWithNaverOperation(lease, () => runPublish(job, signal, historyId,
     options?.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run")), dependencies))
     .then((summary) => {
-      const message = `예약 등록 ${signal.aborted ? "취소" : "종료"}: ${summary.total}건 중 ${summary.success}건 등록(자동 교정 ${summary.repaired}건), 보류 ${summary.held}건, 실패 ${summary.failed}건, 미처리 ${summary.remaining ?? 0}건, 예약 배정 전 대기 ${summary.preparationRemaining ?? 0}건, 상한 초과 대기 ${summary.deferred}건`;
+      const message = `예약 등록 ${signal.aborted ? "취소" : "종료"}: ${summary.total}건 중 ${summary.success}건 등록(자동 교정 ${summary.repaired}건), 보류 ${summary.held}건, 실패 ${summary.failed}건, 미처리 ${summary.remaining ?? 0}건, 예약 배정 전 대기 ${summary.preparationRemaining ?? 0}건`;
       appendRunLog(historyId, message);
       if (ownHistoryId != null) {
         finishRun(ownHistoryId, {
@@ -157,7 +157,7 @@ export function startPublishJob(options?: StartPublishJobOptions, dependencies: 
       const failMessage = err instanceof Error ? err.message : String(err);
       const s = snapshot(job);
       const summary: WorkerSummary = { total: s.total, success: s.done, failed: s.failed, held: s.held,
-        repaired: s.repaired, deferred: s.deferred ?? 0, heldItems: s.heldItems ?? [],
+        repaired: s.repaired, heldItems: s.heldItems ?? [],
         remaining: Math.max(0, s.total - s.done - s.failed - s.held - (s.preparationRemaining ?? 0)),
         ...(s.preparationRemaining ? { preparationRemaining: s.preparationRemaining } : {}) };
       const failureNote = `예약 등록 ${signal.aborted ? "취소" : "중단"}: ${failMessage} (등록 ${s.done}건, 미처리 ${summary.remaining}건, 예약 배정 전 대기 ${summary.preparationRemaining ?? 0}건)`;
@@ -193,7 +193,6 @@ export interface PublishSnapshot {
   failed: number;
   held: number;
   repaired: number;
-  deferred?: number;
   preparationRemaining?: number;
   heldItems?: WorkerSummary["heldItems"];
   current?: { draft_id: number; title: string; scheduled_at: string };
@@ -250,7 +249,7 @@ async function runPublish(job: Job, signal: AbortSignal, historyId: number, reco
 
   // 1) 분배 — review_done 초안을 가용 슬롯에 INSERT.
   const plan = planAndPersistSchedules(new Date(), signal.aborted ? [] : readyIds);
-  // 배정된 글은 워커의 선택분/상한 초과분으로 넘어갔으므로 준비 대기에 다시 더하지 않는다.
+  // 배정된 글은 워커의 등록 대상으로 넘어갔으므로 준비 대기에 다시 더하지 않는다.
   const preparationRemaining = Math.max(0, drafts.length - heldItems.length - plan.scheduled);
   setSnapshot(job, { total: plan.scheduled + heldItems.length + preparationRemaining, done: 0, failed: 0,
     held: heldItems.length, repaired: 0, heldItems, preparationRemaining });
@@ -265,12 +264,12 @@ async function runPublish(job: Job, signal: AbortSignal, historyId: number, reco
   //    signal을 worker에 전달 — 취소 시 다음 항목을 시작하지 않는다(진행 중 1건은 완주).
   const summary = await (dependencies.register ?? runScheduledRegistrations)(
     {
-      onBatchStart: ({ total, deferred }) => {
-        const next = { ...snapshot(job), total: total + heldItems.length + preparationRemaining, deferred };
+      onBatchStart: ({ total }) => {
+        const next = { ...snapshot(job), total: total + heldItems.length + preparationRemaining };
         setSnapshot(job, next);
         updateRunProgress(historyId, { target: next.total, done: 0 });
         emitProgress(job, "batch", next);
-        note(`이번 예약 등록 대상 ${total}건, 상한 초과 대기 ${deferred}건`);
+        note(`이번 예약 등록 대상 ${total}건`);
       },
       onItemStart: (it) => {
         setSnapshot(job, { ...snapshot(job), current: { draft_id: it.draft_id, title: it.title, scheduled_at: it.scheduled_at } });

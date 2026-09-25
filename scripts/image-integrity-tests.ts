@@ -158,7 +158,7 @@ export async function runImageIntegrityTests(): Promise<void> {
       recover: async (draftId) => ({ draftId, topicId: item.topicId, status: "ready", reasons: [], recovered: false, wasRepaired: false, imagesReady: true }),
       register: async () => {
         assert.equal(conn.prepare("SELECT 1 FROM publish_schedules WHERE status='pending'").get(), undefined);
-        return { total: 0, success: 0, failed: 0, held: 0, repaired: 0, deferred: 0, heldItems: [] };
+        return { total: 0, success: 0, failed: 0, held: 0, repaired: 0, heldItems: [] };
       },
     });
     assert.ok(publish.job);

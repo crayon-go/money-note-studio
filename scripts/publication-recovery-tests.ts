@@ -205,7 +205,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
       const fake = fakeWorker({ ok: true, lastStep: "wait-post-url", ...(url === undefined ? {} : { url }) });
       const notifications: { ok: boolean; held?: boolean }[] = [];
       const result = await runScheduledRegistrations({ onItemDone: (event) => notifications.push(event) }, {}, fake.injected);
-      assert.deepEqual({ ...result, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
+      assert.deepEqual({ ...result, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, remaining: 0, heldItems: [] });
       assert.deepEqual(result.heldItems.map((held) => held.draftId), [item.draftId]);
       assert.equal(fake.calls.published.length, 1);
       assert.deepEqual(notifications.map(({ ok, held }) => ({ ok, held })), [{ ok: false, held: true }]);
@@ -242,7 +242,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
         },
       });
       assert.deepEqual({ ...result, heldItems: [] }, { total: 2, success: 1, failed: escaped ? 0 : 1, held: escaped ? 1 : 0,
-        repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
+        repaired: 0, remaining: 0, heldItems: [] });
       assert.deepEqual(invoked, [confirmed.title, next.title]);
       assert.equal(schedule(confirmed).status, "submitted");
       assert.equal(schedule(confirmed).naver_post_url, "https://blog.naver.com/publication-recovery-fixture/1");
@@ -264,28 +264,24 @@ export async function runPublicationRecoveryTests(): Promise<void> {
       clearFixtures();
     }
 
-    // 복구가 꺼진 손상 원고는 상한 한 자리를 반복 점유하지 않고 다음 실행에 정상 원고를 넘긴다.
-    setSetting("daily_publish_count", "1");
+    // 복구가 꺼진 손상 원고는 보류로 끝나고, 같은 실행이 뒤의 정상 예약까지 이어서 올린다.
     const corrupt = await fixture(), healthyNext = await fixture();
     conn.prepare("UPDATE draft_body_images SET payload = ? WHERE draft_id = ?")
       .run(JSON.stringify({ images: [null] }), corrupt.draftId);
-    const healthyBefore = { draft: draft(healthyNext.draftId), schedule: schedule(healthyNext), topic: topicStatus(healthyNext) };
-    const heldFirst = await runScheduledRegistrations({}, {}, dependencies());
-    assert.deepEqual({ ...heldFirst, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, deferred: 1, remaining: 0, heldItems: [] });
+    const bothWorker = fakeWorker();
+    const heldFirst = await runScheduledRegistrations({}, {}, bothWorker.injected);
+    assert.deepEqual({ ...heldFirst, heldItems: [] }, { total: 2, success: 1, failed: 0, held: 1, repaired: 0, remaining: 0, heldItems: [] });
     assert.deepEqual(heldFirst.heldItems.map((held) => held.draftId), [corrupt.draftId]);
     assert.equal(schedule(corrupt).status, "failed");
     assert.equal(topicStatus(corrupt), "review");
     assert.ok(schedule(corrupt).error_message);
-    assert.deepEqual({ draft: draft(healthyNext.draftId), schedule: schedule(healthyNext), topic: topicStatus(healthyNext) }, healthyBefore);
-    assert.deepEqual(unexpectedCalls, [], "보류 자리에 같은 실행의 다른 예약을 끌어오지 않습니다.");
-    const nextWorker = fakeWorker();
-    const healthyResult = await runScheduledRegistrations({}, {}, nextWorker.injected);
-    assert.deepEqual(healthyResult, { total: 1, success: 1, failed: 0, held: 0, repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
-    assert.deepEqual(nextWorker.calls.published.map((input) => input.title), [healthyNext.title]);
+    assert.deepEqual(bothWorker.calls.published.map((input) => input.title), [healthyNext.title]);
     assert.equal(schedule(healthyNext).status, "submitted");
-    assert.equal(schedule(corrupt).status, "failed");
+    assert.deepEqual(unexpectedCalls, []);
+    const beforeRerun = await snapshot();
+    assert.equal((await runScheduledRegistrations({}, {}, dependencies())).total, 0, "보류된 손상 원고를 다음 실행이 다시 집지 않습니다.");
+    assert.deepEqual(await snapshot(), beforeRerun);
     clearFixtures();
-    setSetting("daily_publish_count", "3");
 
     // 정상·교정·보류를 섞어도 같은 예약/초안 ID 두 건만 발행기로 전달한다.
     const mixed = [await fixture(), await fixture(guidance), await fixture(unsafe)];
@@ -294,7 +290,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     const worker = fakeWorker();
     const done: number[] = [];
     const summary = await runScheduledRegistrations({ onItemDone: (item) => done.push(item.draft_id) }, {}, worker.injected);
-    assert.deepEqual({ ...summary, heldItems: [] }, { total: 3, success: 2, held: 1, repaired: 1, failed: 0, deferred: 0, remaining: 0, heldItems: [] });
+    assert.deepEqual({ ...summary, heldItems: [] }, { total: 3, success: 2, held: 1, repaired: 1, failed: 0, remaining: 0, heldItems: [] });
     assert.deepEqual(summary.heldItems.map((item) => item.draftId), [mixed[2].draftId]);
     assert.ok(summary.heldItems[0].reasons.length > 0);
     assert.deepEqual(done, mixed.map((item) => item.draftId));
@@ -337,27 +333,25 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     const held = [await fixture(unsafe), await fixture(unsafe)];
     await checkPreflight(held, ["held", "held"]);
     const allHeld = await runScheduledRegistrations({}, {}, dependencies());
-    assert.deepEqual({ ...allHeld, heldItems: [] }, { total: 2, success: 0, failed: 0, held: 2, repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
+    assert.deepEqual({ ...allHeld, heldItems: [] }, { total: 2, success: 0, failed: 0, held: 2, repaired: 0, remaining: 0, heldItems: [] });
     assert.ok(held.every((item) => schedule(item).status === "failed" && topicStatus(item) === "review"));
     assert.deepEqual(unexpectedCalls, []);
     clearFixtures();
 
-    // 상한은 성공 건수가 아니라 처음 고른 예약 수다. 보류 자리에 세 번째 글을 끌어오지 않는다.
+    // 한 실행은 하루 발행 개수와 무관하게 대기 중인 예약을 전부 올린다. 보류가 섞여도 뒤 예약을 남기지 않는다.
     setSetting("daily_publish_count", "2");
     for (const firstBody of [clean, unsafe]) {
-      const capped = [await fixture(firstBody), await fixture(), await fixture(guidance)];
-      const deferredBefore = { draft: draft(capped[2].draftId), schedule: schedule(capped[2]) };
+      const all = [await fixture(firstBody), await fixture(), await fixture(guidance)];
       const fake = fakeWorker();
       const result = await runScheduledRegistrations({}, {}, fake.injected);
-      assert.equal(result.total, 2);
-      assert.equal(result.deferred, 1);
-      assert.equal(result.remaining, 0, "상한 초과 이월은 선택 후 미처리 수가 아닙니다.");
-      assert.equal(result.success, firstBody === clean ? 2 : 1);
+      assert.equal(result.total, 3);
+      assert.equal(result.remaining, 0);
+      assert.equal(result.success, firstBody === clean ? 3 : 2);
       assert.equal(result.held, firstBody === clean ? 0 : 1);
       assert.equal(result.failed, 0);
-      assert.deepEqual(fake.calls.published.map((input) => input.title), capped.slice(firstBody === clean ? 0 : 1, 2).map((item) => item.title));
-      assert.deepEqual({ draft: draft(capped[2].draftId), schedule: schedule(capped[2]) }, deferredBefore);
-      assert.equal(schedule(capped[2]).status, "pending");
+      assert.deepEqual(fake.calls.published.map((input) => input.title), all.slice(firstBody === clean ? 0 : 1).map((item) => item.title));
+      assert.equal(fake.calls.waits.length, (firstBody === clean ? 3 : 2) - 1, "등록 사이마다 한 번씩 기다린다");
+      assert.ok(all.every((item) => schedule(item).status !== "pending"));
       clearFixtures();
     }
     setSetting("daily_publish_count", "3");
@@ -388,7 +382,6 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     assert.equal(cancelResult.total, cancelled.length);
     assert.equal(cancelResult.success + cancelResult.failed + cancelResult.held + cancelResult.repaired, 0);
     assert.equal(cancelResult.remaining, cancelled.length);
-    assert.equal(cancelResult.deferred, 0);
     assert.deepEqual(await snapshot(), beforeCancel, "시작 전 취소는 교정·보류도 저장하지 않습니다.");
     assert.deepEqual(unexpectedCalls, []);
     clearFixtures();
@@ -418,7 +411,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
         return lateSession.injected.ensureSession();
       },
     }));
-    assert.deepEqual({ ...lateSessionResult, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
+    assert.deepEqual({ ...lateSessionResult, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, remaining: 0, heldItems: [] });
     assert.equal(lateSession.calls.ensureSession, 1);
     assert.equal(lateSession.calls.published.length, 0);
     assert.equal(schedule(changedDuringSession).status, "failed");
@@ -439,7 +432,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
           .run(unsafe, changedDuringWait.draftId);
       },
     });
-    assert.deepEqual({ ...lateWaitResult, heldItems: [] }, { total: 2, success: 1, failed: 0, held: 1, repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
+    assert.deepEqual({ ...lateWaitResult, heldItems: [] }, { total: 2, success: 1, failed: 0, held: 1, repaired: 0, remaining: 0, heldItems: [] });
     assert.equal(lateWait.calls.waits.length, 1);
     assert.deepEqual(lateWait.calls.published.map((input) => [input.title, input.bodyHtml]), [[beforeWait.title, mdToHtml(clean)]]);
     assert.equal(schedule(beforeWait).status, "submitted");
@@ -477,7 +470,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
       } }, {}, fake.injected);
       assert.equal(notifications, 1);
       assert.deepEqual({ ...result, heldItems: [] }, {
-        total: 1, success: ok ? 1 : 0, failed: 0, held: ok ? 0 : 1, repaired: 0, deferred: 0, remaining: 0, heldItems: [],
+        total: 1, success: ok ? 1 : 0, failed: 0, held: ok ? 0 : 1, repaired: 0, remaining: 0, heldItems: [],
       });
       assert.equal(result.success + result.held + result.failed, result.total);
       assert.equal(fake.calls.published.length, 1);
@@ -502,7 +495,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     try {
       const fake = fakeWorker();
       const result = await runScheduledRegistrations({}, {}, fake.injected);
-      assert.deepEqual({ ...result, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, deferred: 0, remaining: 0, heldItems: [] });
+      assert.deepEqual({ ...result, heldItems: [] }, { total: 1, success: 0, failed: 0, held: 1, repaired: 0, remaining: 0, heldItems: [] });
       assert.equal(result.success + result.held + result.failed, result.total);
       assert.deepEqual(result.heldItems.map((item) => item.draftId), [failedReceipt.draftId]);
       assert.equal(fake.calls.published.length, 1);

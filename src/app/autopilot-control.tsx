@@ -294,7 +294,7 @@ export function AutopilotControl() {
             기존 대기 {cfg.preview.selectedQueuedIds.length}건 선택, 새 추천 최대 {cfg.preview.newRecommendationUpperBound}건.
             제작 중·검토 글 {cfg.preview.pipelineReserved}건은 자리를 유지합니다.
             자동 복구는 전체 단계 합쳐 최대 {cfg.preview.recoveryLimit}편,
-            기존 미등록 예약 {cfg.preview.pendingRegistrations}건을 포함해 등록 처리는 최대 {cfg.preview.registerPerRun}건입니다.
+            기존 미등록 예약 {cfg.preview.pendingRegistrations}건을 포함해 준비된 예약을 모두 등록합니다.
           </p>}
           {previewWarnings.length > 0 && (
             // 확인 모달 안의 주의사항은 **사용자가 지금 판단해야 하는 정보**라 `role="alert"`를
@@ -333,7 +333,7 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
         <Badge tone={preview.running ? "info" : "neutral"}>{preview.running ? "실행 중" : "대기"}</Badge>
       </div>
       {/* 공용 `StatTile`을 쓰지 않는다 — 그건 값이 24px인 KPI 타일이라 한 줄에 4개가
-          놓이는 페이지 폭을 전제한다. 여기는 320px 팝오버에 6개를 3열로 넣어야 해서
+          놓이는 페이지 폭을 전제한다. 여기는 320px 팝오버에 5개를 3열로 넣어야 해서
           타일 하나가 그 폭을 다 먹는다. 대신 같은 규칙(라벨 `ink-mid` · 값 `tabular
           font-mono`)만 지킨다. */}
       <div className="grid grid-cols-3 gap-1.5 text-center text-[10px]">
@@ -344,7 +344,6 @@ function AutopilotPreviewBox({ preview }: { preview: AutopilotPreview }) {
         <PreviewStat label="검토" value={preview.review} />
         <PreviewStat label="예약대기" value={preview.reviewDone} />
         <PreviewStat label="미등록 예약" value={preview.pendingRegistrations} />
-        <PreviewStat label="등록 처리 상한" value={preview.registerPerRun} />
       </div>
       {preview.plan?.length > 0 ? (
         <div className="mt-2 space-y-1.5">

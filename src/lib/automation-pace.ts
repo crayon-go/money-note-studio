@@ -51,26 +51,16 @@ export function commentPace(): Pace {
  *
  * 왜 발행에도 간격이 필요한가: 예전에는 `pending` 예약을 전부 뽑아 **간격 없이** 연속으로
  * 올렸다. 실측으로 35편이 30분 안에 등록된 날이 두 번 있었다(8/22·8/31) — 사람이 글을
- * 쓰는 속도가 아니고, 로그인 이상 신호와 겹치면 보호조치의 재료가 된다. 한 실행의 개수
- * 상한(`publishRegisterPerRun()`)과 이 간격이 함께 그 폭발을 없앤다.
+ * 쓰는 속도가 아니고, 로그인 이상 신호와 겹치면 보호조치의 재료가 된다.
+ *
+ * 한 실행의 개수 상한은 두지 않는다(2026-09-26, 사용자 결정). 하루치만 올리던 동안 19편이
+ * 준비돼 있어도 5편만 올라가 나머지 날짜가 다음 실행까지 비었다. 폭발을 막는 것은 이 간격이다.
  */
 export function publishRegisterPace(): Pace {
   return {
     minSec: intSetting("publish_register_pace_min_sec"),
     extraSec: intSetting("publish_register_pace_extra_sec"),
   };
-}
-
-/**
- * 한 실행에서 네이버에 올릴 예약 개수 = 하루 발행 개수(2026-09-25).
- *
- * 별도 설정(`publish_register_per_run`)이 있던 동안 하루 5건으로 잡힌 예약이 한 실행에 3건만
- * 올라가 사용자가 "설정한 발행량이 안 먹는다"로 읽었다 — 하루 몇 건인지 정하는 자리를 둘로
- * 두지 않는다. 대기열은 예약 시각 순이므로 한 실행이 대략 하루치를 올린다.
- * 하루 0건(새 예약 중단)이어도 이미 잡힌 예약은 시각이 지나기 전에 올라가야 하므로 1건은 처리한다.
- */
-export function publishRegisterPerRun(): number {
-  return Math.max(1, intSetting("daily_publish_count"));
 }
 
 /**

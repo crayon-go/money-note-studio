@@ -475,7 +475,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "account: one factory opens the naver browser with real chrome", fn: testNaverBrowserFactory },
   { name: "account: keep-login and typing rhythm stay human-shaped", fn: testLoginKeepAndRhythm },
   { name: "account: records masked events with that day's activity", fn: testAccountEventLog },
-  { name: "publish: registration is capped and spaced per run", fn: testPublishRegistrationPacing },
+  { name: "publish: registration runs all pending with spacing", fn: testPublishRegistrationPacing },
   { name: "neighbors: request runs re-sync accepted neighbors", fn: testNeighborAcceptSyncWired },
 ];
 
@@ -4075,10 +4075,9 @@ function testAutopilotPreviewTargetBasis() {
   assert.equal(production.count, preview.selectedQueuedIds.length + preview.newRecommendationUpperBound);
   assert.equal(new Set(preview.selectedQueuedIds).size, preview.selectedQueuedIds.length);
   assert.equal(preview.recoveryLimit, intSetting("recovery_per_run"));
-  assert.equal(preview.registerPerRun, Math.max(1, intSetting("daily_publish_count")), "한 실행 등록 상한은 하루 발행 개수를 따른다");
   const publish = preview.plan.find((step) => step.type === "publish");
   assert.ok(publish);
-  assert.ok(publish.count <= preview.registerPerRun, "하루 제작량과 별개로 한 실행 등록 상한을 지킨다");
+  assert.ok(publish.count >= preview.pendingRegistrations, "이미 잡힌 예약은 한 실행에서 전부 등록 대상이다");
   for (const step of preview.plan) assert.equal(step.enabled, step.count > 0);
 }
 
@@ -8241,28 +8240,17 @@ function testAccountEventLog() {
 }
 
 /**
- * 예약 등록의 개수 상한과 간격. 실측으로 35편이 30분 안에 등록된 날이 두 번 있었고
- * (8/22·8/31), 그 폭발이 보호조치 신호와 겹쳤다. 상한이 사라지면 같은 일이 조용히
- * 되돌아온다 — 등록은 성공하고 로그도 조용하다.
+ * 예약 등록은 대기 중인 예약을 전부 올리되 항목 사이에 간격을 둔다(2026-09-26, 사용자 결정).
+ * 간격 없이 35편이 30분 안에 등록된 날이 두 번 있었고(8/22·8/31) 그 폭발이 보호조치 신호와
+ * 겹쳤다 — 개수 상한을 걷어낸 지금 몰아 올리기를 막는 것은 간격뿐이다.
  */
 async function testPublishRegistrationPacing() {
   const worker = await fs.readFile(path.join(process.cwd(), "src/lib/naver-worker.ts"), "utf8");
-  assert.match(worker, /publishRegisterPerRun\(\)/, "한 실행 등록 상한을 하루 발행 개수에서 읽지 않는다");
   const pace = await fs.readFile(path.join(process.cwd(), "src/lib/automation-pace.ts"), "utf8");
-  assert.match(pace, /intSetting\("daily_publish_count"\)/, "등록 상한이 하루 발행 개수와 따로 논다");
-  // 하루 건수를 정하는 자리를 둘로 두면 하루 5건 설정에 3건만 올라가는 일이 되돌아온다.
+  assert.ok(!/publishRegisterPerRun/.test(worker + pace), "한 실행 등록 상한이 되살아났다 — 준비된 뒷날짜 예약이 다음 실행까지 빈다");
   assert.ok(!SETTING_DEFS.some((def) => def.key === "publish_register_per_run"), "별도 등록 상한 설정이 되살아났다");
-  const { publishRegisterPerRun } = await import("../src/lib/automation-pace");
-  const previous = intSetting("daily_publish_count");
-  try {
-    assert.deepEqual(setSettingChecked("daily_publish_count", 5), { ok: true });
-    assert.equal(publishRegisterPerRun(), 5);
-    assert.deepEqual(setSettingChecked("daily_publish_count", 0), { ok: true });
-    assert.equal(publishRegisterPerRun(), 1, "하루 0건이어도 이미 잡힌 예약은 올라가야 한다");
-  } finally {
-    setSettingChecked("daily_publish_count", previous);
-  }
-  assert.match(worker, /LIMIT \?/, "pending 예약을 전부 뽑는다 — 한 실행 상한이 없다");
+  const select = worker.match(/WHERE ps\.status = 'pending'\s*ORDER BY ps\.scheduled_at ASC, ps\.id ASC`/);
+  assert.ok(select, "pending 예약을 예약 시각 순으로 전부 뽑지 않는다");
   assert.match(worker, /publishRegisterPace\(\)/, "등록 사이 간격을 설정에서 읽지 않는다");
   assert.match(worker, /nextPaceMs\(pace\)/, "등록 사이에 기다리지 않는다");
   // 숫자를 코드에 박으면 사용자가 지정할 수 없다(레지스트리 계약).
@@ -8272,6 +8260,8 @@ async function testPublishRegistrationPacing() {
   ]) {
     assert.equal(typeof intSetting(key), "number", `${key}가 레지스트리에 없다`);
   }
+  // 상한이 없으므로 기본 간격 0을 기본값으로 두면 35편 폭발이 그대로 돌아온다.
+  assert.ok((settingDef("publish_register_pace_min_sec")?.default as number) > 0, "예약 등록 기본 간격 기본값이 0이다");
 }
 
 /**

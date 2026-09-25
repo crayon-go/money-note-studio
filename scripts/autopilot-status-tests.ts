@@ -84,7 +84,6 @@ export async function runAutopilotStatusTests(): Promise<void> {
     assert.equal(preview.pipelineReserved, 0);
     assert.equal(preview.recoveryLimit, 2);
     assert.equal(step(preview, "promote-review").count, 3);
-    assert.equal(preview.registerPerRun, 3, "한 실행 등록 상한은 하루 발행 개수를 따릅니다.");
     assert.equal(step(preview, "publish").count, 3);
 
     const queued = Array.from({ length: 35 }, () => topic("queued"));
@@ -144,12 +143,11 @@ export async function runAutopilotStatusTests(): Promise<void> {
     for (let i = 0; i < 4; i++) schedule("pending", day);
     preview = await readonlyPreview();
     assert.equal(preview.pendingRegistrations, 4);
-    assert.equal(preview.registerPerRun, 1, "하루 0건이어도 이미 잡힌 예약은 한 건씩 올립니다.");
-    assert.equal(step(preview, "publish").count, 1, "하루 제작 0건이어도 기존 예약은 등록 상한까지 처리합니다.");
+    assert.equal(step(preview, "publish").count, 4, "하루 제작 0건이어도 이미 잡힌 예약은 한 실행에서 전부 처리합니다.");
     assert.equal(step(preview, "draft-images").enabled, false);
     setSetting("recovery_per_run", "0");
     preview = await readonlyPreview();
-    assert.equal(step(preview, "publish").count, 1);
+    assert.equal(step(preview, "publish").count, 4, "자동 복구가 꺼져도 이미 잡힌 예약의 등록 수는 줄지 않습니다.");
     assert.equal(preview.recoveryLimit, 0);
 
     // PATCH는 변환·버림·부분 저장 없이 원시 타입을 검증한다.
@@ -189,7 +187,7 @@ export async function runAutopilotStatusTests(): Promise<void> {
     globalThis.__autopilotRunning__ = false;
 
     // 이미 종료된 job과 기다리는 job 모두 같은 {summary} 계약을 소비한다.
-    const summary = { total: 5, success: 2, failed: 1, held: 1, repaired: 1, deferred: 8, remaining: 1 };
+    const summary = { total: 5, success: 2, failed: 1, held: 1, repaired: 1, remaining: 1 };
     const direct = job();
     emitFinal(direct, "done", "done", summary);
     assert.deepEqual((await runPublishJobAndWait(71, budget, { start: () => ({ created: true, job: direct }) })).summary, summary);
@@ -236,7 +234,7 @@ export async function runAutopilotStatusTests(): Promise<void> {
     // 실행 엔진도 실제 DB 이력에 종료 상태·부분 성공을 남기되 외부 단계는 절대 호출하지 않는다.
     const outcomes: { outcome: PublishJobOutcome; expected: string }[] = [
       { outcome: { status: "done", summary: { total: 0, success: 0, failed: 0 } }, expected: "success" },
-      { outcome: { status: "done", summary: { total: 2, success: 2, failed: 0, deferred: 2 } }, expected: "success" },
+      { outcome: { status: "done", summary: { total: 2, success: 2, failed: 0 } }, expected: "success" },
       { outcome: { status: "done", summary }, expected: "warn" },
       { outcome: { status: "cancelled", summary }, expected: "cancelled" },
       { outcome: { status: "error", summary }, expected: "warn" },

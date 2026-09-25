@@ -52,7 +52,6 @@ import { recoverDraft, createRecoveryBudget, type RecoveryBudget } from "./draft
 import { startDraftGeneration as defaultStartDraftGeneration } from "./draft-generation";
 import { startImageGeneration as defaultStartImageGeneration } from "./image-generation";
 import { nextPublishDayOpening, type NextPublishDayOpening } from "./scheduler";
-import { publishRegisterPerRun } from "./automation-pace";
 import { fillAutopilotSelection, planAutopilotProduction, type AutopilotProductionPlan } from "./autopilot-plan";
 
 // ---------------------------------------------------------------------
@@ -82,7 +81,6 @@ export interface AutopilotPreview {
   pipelineReserved: number;
   recoveryLimit: number;
   pendingRegistrations: number;
-  registerPerRun: number;
   warnings: string[];
   nextSteps: string[];
   plan: AutopilotPlanStep[];
@@ -138,7 +136,6 @@ export function getAutopilotPreview(): AutopilotPreview {
   const production = loadProductionPlan(opening.open);
   const { suggestNeed } = production;
   const pendingRegistrations = (conn.prepare("SELECT COUNT(*) AS cnt FROM publish_schedules WHERE status = 'pending'").get() as { cnt: number }).cnt;
-  const registerPerRun = publishRegisterPerRun();
   const recoveryLimit = intSetting("recovery_per_run");
   const promotionUpperBound = count("review") + production.productionNeed;
   plan.push({
@@ -168,13 +165,13 @@ export function getAutopilotPreview(): AutopilotPreview {
   // 다음 날 빈자리는 제작 예산이지 등록 상한이 아니다. 기존 pending은 하루 0건이어도 처리한다.
   const newRegistrationUpperBound = opening.capacity > 0 && opening.day !== null
     ? count("review_done") + promotionUpperBound : 0;
-  const publishCount = Math.min(registerPerRun, pendingRegistrations + newRegistrationUpperBound);
+  const publishCount = pendingRegistrations + newRegistrationUpperBound;
   plan.push({
     type: "publish",
     label: "예약 등록",
     count: publishCount,
     enabled: publishCount > 0,
-    detail: `기존 미등록 예약 ${pendingRegistrations}건과 검사·슬롯 배정을 통과한 글을 합쳐 실행당 최대 ${registerPerRun}건 처리. 실제 등록 수는 검사·계정 상태에 따라 줄며, 상한 초과 예약은 다음 실행에 남음`,
+    detail: `기존 미등록 예약 ${pendingRegistrations}건과 검사·슬롯 배정을 통과한 글을 합쳐 최대 ${publishCount}건을 간격을 두고 모두 처리. 실제 등록 수는 검사·계정 상태에 따라 줄어듦`,
     warnings: runningPublishJob() ? ["현재 예약 등록 작업이 실행 중입니다."] : [],
   });
   const nextSteps = plan.filter((step) => step.enabled).map((step) => `${step.label} 최대 ${step.count}건`);
@@ -196,7 +193,6 @@ export function getAutopilotPreview(): AutopilotPreview {
     pipelineReserved: production.pipelineReserved,
     recoveryLimit,
     pendingRegistrations,
-    registerPerRun,
     warnings,
     nextSteps,
     plan,
@@ -424,7 +420,7 @@ export async function runAutopilotOnce(
     if (publishOutcome.status !== "done") hasFailures = true;
     if (published) {
       if (published.failed > 0 || (published.held ?? 0) > 0 || (published.remaining ?? 0) > 0) hasFailures = true;
-      note(`예약 등록 종료: ${published.total}건 중 ${published.success}건 등록(자동 교정 ${published.repaired ?? 0}건), 보류 ${published.held ?? 0}건, 실패 ${published.failed}건, 상한 초과 이월 ${published.deferred ?? 0}건, 선택 후 미처리 ${published.remaining ?? 0}건, 예약 배정 전 대기 ${published.preparationRemaining ?? 0}건`);
+      note(`예약 등록 종료: ${published.total}건 중 ${published.success}건 등록(자동 교정 ${published.repaired ?? 0}건), 보류 ${published.held ?? 0}건, 실패 ${published.failed}건, 선택 후 미처리 ${published.remaining ?? 0}건, 예약 배정 전 대기 ${published.preparationRemaining ?? 0}건`);
     }
     if (publishOutcome.reason) note(publishOutcome.reason);
   } catch (err) {
@@ -643,7 +639,6 @@ interface PublishJobSummary {
   total: number;
   held?: number;
   repaired?: number;
-  deferred?: number;
   remaining?: number;
   preparationRemaining?: number;
 }

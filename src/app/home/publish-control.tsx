@@ -171,7 +171,7 @@ export function PublishButton({
             // 아니라 남아 있어야 하는 정보라 닫을 수 있는 패널이 맞다.
             if (p && typeof p.success === "number") {
               setSummary({ ...p, held: p.held ?? 0, repaired: p.repaired ?? 0,
-                deferred: p.deferred ?? 0, heldItems: p.heldItems ?? [] });
+                heldItems: p.heldItems ?? [] });
             }
             if (type !== "summary") {
               terminal = true;
@@ -501,7 +501,7 @@ export function PublishSummaryPanel({
           </div>
           {message && <p className="mt-1 whitespace-pre-wrap break-words text-ink-mid">{message}</p>}
           {summary && <div className="tabular mt-1 font-mono text-ink-mid">
-            대상 {summary.total}건 / 등록 {summary.success}(일반 {summary.success - summary.repaired} 자동수정 {summary.repaired}) / 보류 {summary.held} / 실패 {summary.failed} / 미처리 {summary.remaining ?? "미기록"} / 상한 초과 대기 {summary.deferred}
+            대상 {summary.total}건 / 등록 {summary.success}(일반 {summary.success - summary.repaired} 자동수정 {summary.repaired}) / 보류 {summary.held} / 실패 {summary.failed} / 미처리 {summary.remaining ?? "미기록"}
           </div>}
           {(summary?.preparationRemaining ?? 0) > 0 && <p className="mt-1 text-warn-fg">예약 배정 전 대기 {summary!.preparationRemaining}건</p>}
           <p className="mt-1 text-ink-mid">등록한 예약은 유지됩니다. 예약 등록 완료는 글의 공개 완료가 아닙니다.</p>

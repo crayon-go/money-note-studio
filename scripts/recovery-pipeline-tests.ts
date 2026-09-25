@@ -239,7 +239,7 @@ export async function runRecoveryPipelineTests(): Promise<void> {
     };
     const summary = await runScheduledRegistrations({ onItemStep: ({ step }) => steps.push(step) }, { recoveryBudget: shared }, worker);
     assert.equal(summary.failed, 0, JSON.stringify(conn.prepare("SELECT error_message FROM publish_schedules ORDER BY id").all()));
-    assert.deepEqual({ ...summary, heldItems: [] }, { total: 3, success: 2, held: 1, repaired: 1, failed: 0, deferred: 0, remaining: 0, heldItems: [] });
+    assert.deepEqual({ ...summary, heldItems: [] }, { total: 3, success: 2, held: 1, repaired: 1, failed: 0, remaining: 0, heldItems: [] });
     assert.deepEqual(summary.heldItems.map((item) => item.draftId), [third.draftId]);
     assert.deepEqual(recoveredStatuses, ["ready", "ready", "deferred"]);
     assert.deepEqual(trace, [`recover:${first.draftId}`, "write:1", "write:2", "images:1", "images:2",
@@ -731,7 +731,7 @@ export async function runRecoveryPipelineTests(): Promise<void> {
       assert.ok(replacement); assert.notEqual(replacement.operation, lease.operation);
       assert.equal(replacement.operation.lastProgressAt, undefined);
       finishPublishing();
-      assert.deepEqual(await ownerRun, { total: 2, success: 1, failed: 0, held: 0, repaired: 0, deferred: 0, remaining: 1, heldItems: [] });
+      assert.deepEqual(await ownerRun, { total: 2, success: 1, failed: 0, held: 0, repaired: 0, remaining: 1, heldItems: [] });
       assert.deepEqual(ownerInvocations, [ownerFirst.title]);
       assert.deepEqual(ownerStarts, [ownerFirst.draftId]);
       assert.equal(scheduleRow(ownerFirst.draftId).status, "submitted");

@@ -138,18 +138,17 @@ export async function runPublicationStatusTests(): Promise<void> {
       assert.equal(event.type, cancelled ? "cancelled" : mode === "error" ? "error" : "done");
       assert.equal(result.job.status, event.type);
       const summary = (event.type === "done" ? event.data : (event.data as { summary: WorkerSummary }).summary) as WorkerSummary;
-      assert.equal(summary.total, 3);
-      assert.equal(summary.deferred, 1);
-      assert.equal(summary.remaining, untouched ? 3 : cancelled || mode === "early-stop" ? 2 : 0);
-      assert.equal(summary.success, cancelled && !untouched ? 1 : mode === "success" || mode === "owner" ? 3 : 0);
+      // 하루 발행 개수(3)보다 예약이 많아도 한 실행이 네 건을 전부 대상으로 잡는다.
+      assert.equal(summary.total, 4);
+      assert.equal(summary.remaining, untouched ? 4 : cancelled || mode === "early-stop" ? 3 : 0);
+      assert.equal(summary.success, cancelled && !untouched ? 1 : mode === "success" || mode === "owner" ? 4 : 0);
       assert.equal(summary.failed, mode === "early-stop" ? 1 : 0);
       if (mode !== "error") assert.deepEqual(realSummary, summary, "실제 워커의 반환값에도 미처리 수가 있어야 합니다.");
       if (mode === "before" || mode === "recovery-cancel") assert.equal(sessions + published, 0);
       if (mode === "gap") assert.equal(waited, true);
       const states = scheduleIds.map((id) => (conn.prepare("SELECT status FROM publish_schedules WHERE id=?").get(id) as { status: string }).status);
-      assert.equal(states.at(-1), "pending", "상한 초과분은 항상 보존합니다.");
       assert.equal(states.filter((status) => status === "submitted").length, summary.success);
-      assert.equal(states.filter((status) => status === "pending").length, summary.remaining! + summary.deferred);
+      assert.equal(states.filter((status) => status === "pending").length, summary.remaining!);
       assert.equal(currentNaverOperation(), undefined);
       let record = latestRun("publish")!;
       if (ownerId) {
@@ -238,7 +237,6 @@ export async function runPublicationStatusTests(): Promise<void> {
         assert.equal(summary.preparationRemaining, 3 - held);
         assert.equal(summary.held, held);
         assert.equal(summary.remaining, pending, "워커 미처리는 이미 선택한 예약만 셉니다.");
-        assert.equal(summary.deferred, 0);
         assert.equal(summary.success + summary.failed, 0);
         assert.equal(summary.total, summary.held + summary.remaining! + summary.preparationRemaining!);
         assert.deepEqual(summary.heldItems.map((item) => item.draftId), held ? [prepIds[0]] : []);

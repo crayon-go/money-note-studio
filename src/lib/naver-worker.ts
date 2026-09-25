@@ -23,7 +23,7 @@ import { ensureNaverSession } from "./ensure-naver-session";
 import { parseNaverTags } from "./tags";
 import { dataPath } from "./data-path";
 import { intSetting } from "./settings";
-import { nextPaceMs, publishRegisterPace, publishRegisterPerRun } from "./automation-pace";
+import { nextPaceMs, publishRegisterPace } from "./automation-pace";
 import fs from "node:fs";
 import path from "node:path";
 import { parseKstStamp, SQL_NOW } from "./kst";
@@ -74,16 +74,14 @@ export interface WorkerSummary {
   /** 성공 건수에 포함된 자동 교정 원고 수. 진행 합계에 다시 더하지 않는다. */
   repaired: number;
   heldItems: { draftId: number; title: string; reasons: string[] }[];
-  /** 한 실행 상한에 걸려 다음 실행으로 넘긴 예약 수. 0이면 남은 게 없다. */
-  deferred: number;
-  /** 이번에 고른 대상 중 취소·조기 중단으로 결과가 나지 않은 수. 상한 초과분과 별개다. */
+  /** 이번에 고른 대상 중 취소·조기 중단으로 결과가 나지 않은 수. */
   remaining?: number;
   /** 발행 job이 준비 대상으로 골랐지만 아직 예약을 배정하지 못한 초안. 보류·워커 미처리와 별개다. */
   preparationRemaining?: number;
 }
 
 export interface WorkerHooks {
-  onBatchStart?: (batch: { total: number; deferred: number }) => void;
+  onBatchStart?: (batch: { total: number }) => void;
   onItemStart?: (it: ItemStartEvent) => void;
   onItemStep?: (it: ItemStepEvent) => void;
   onItemDone?: (it: ItemDoneEvent) => void;
@@ -112,19 +110,11 @@ export async function runScheduledRegistrations(
 ): Promise<WorkerSummary> {
   const conn = db();
 
-  // 한 실행에서 올릴 개수 상한과 항목 사이 간격(2026-09-05).
-  //
-  // 이전에는 `pending` 전부를 한 번에 등록했다. 초안이 쌓여 있으면 한 실행이 수십 건이 되고,
-  // 실측으로 35편이 30분 안에 등록된 날이 두 번 있었다(8/22·8/31). 넘긴 예약은 사라지지
-  // 않는다 — `pending`으로 남아 다음 발행 실행이 같은 순서로 이어받는다.
-  // 상한은 하루 발행 개수를 따른다(`publishRegisterPerRun()`).
-  const perRun = publishRegisterPerRun();
+  // `pending` 전부를 예약 시각 순으로 올리되, 항목 사이에 간격을 둔다(2026-09-26).
+  // 간격 없이 연속 등록하던 시절 35편이 30분 안에 올라간 날이 두 번 있었다(8/22·8/31).
+  // 한 실행의 개수 상한(하루치)은 준비된 글의 뒷날짜를 다음 실행까지 비워 둬서 걷어냈다.
   const pace = publishRegisterPace();
   const recoveryBudget = options.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run"));
-
-  const pendingTotal = (conn
-    .prepare(`SELECT COUNT(*) as n FROM publish_schedules WHERE status = 'pending'`)
-    .get() as { n: number }).n;
 
   const items = conn
     .prepare(
@@ -137,10 +127,9 @@ export async function runScheduledRegistrations(
        JOIN topics t ON t.id = d.topic_id
        LEFT JOIN draft_body_images dbi ON dbi.draft_id = d.id
        WHERE ps.status = 'pending'
-       ORDER BY ps.scheduled_at ASC, ps.id ASC
-       LIMIT ?`
+       ORDER BY ps.scheduled_at ASC, ps.id ASC`
     )
-    .all(perRun) as PendingItem[];
+    .all() as PendingItem[];
 
   const updateOk = conn.prepare(
     `UPDATE publish_schedules
@@ -168,17 +157,8 @@ export async function runScheduledRegistrations(
     held: 0,
     repaired: 0,
     heldItems: [],
-    deferred: Math.max(0, pendingTotal - items.length),
   };
-  hooks.onBatchStart?.({ total: items.length, deferred: summary.deferred });
-  if (summary.deferred > 0) {
-    logOperation({
-      kind: "publish",
-      status: "progress",
-      message: `대기 중인 예약 ${pendingTotal}건 중 ${items.length}건만 이번에 등록합니다(나머지 ${summary.deferred}건은 다음 실행).`,
-      detail: { perRun },
-    });
-  }
+  hooks.onBatchStart?.({ total: items.length });
 
   let blogId = "";
   let sessionReady = false;
