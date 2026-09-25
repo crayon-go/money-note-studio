@@ -1,7 +1,9 @@
 import type { NaverPublishInput, NaverPublishResult } from "./naver-publisher";
 
 export interface NaverPublishOutcome {
-  status: "confirmed" | "unverified" | "not-submitted" | "failed";
+  // accepted: 예약 발행 요청이 알림 없이 끝났다. 네이버는 예약 글 주소를 발행 시각 전에는 주지 않아
+  // confirmed(글 주소 확인)와 구분한다 — 주소는 발행 뒤 `post-url-backfill.ts`가 글목록에서 채운다.
+  status: "confirmed" | "accepted" | "unverified" | "not-submitted" | "failed";
   url?: string;
   reason?: string;
 }
@@ -27,7 +29,9 @@ export function classifyNaverPublishResult(
   if (!result || typeof result !== "object" || typeof result.ok !== "boolean" ||
       typeof result.lastStep !== "string" ||
       (result.url !== undefined && typeof result.url !== "string") ||
-      (result.error !== undefined && typeof result.error !== "string")) return unknown;
+      (result.error !== undefined && typeof result.error !== "string") ||
+      (result.alertsAfterSubmit !== undefined &&
+        (!Array.isArray(result.alertsAfterSubmit) || result.alertsAfterSubmit.some((a) => typeof a !== "string")))) return unknown;
 
   const afterSubmission = submissionAttempted ||
     result.lastStep === "click-final-publish" || result.lastStep === "wait-post-url";
@@ -46,6 +50,15 @@ export function classifyNaverPublishResult(
     if (afterSubmission) return unknown;
     const completed = input.mode === "draft" ? result.lastStep === "save-draft" : result.lastStep === "stop-before-final";
     return completed ? { status: "not-submitted" } : unknown;
+  }
+  // 예약 발행은 주소 없이 끝나는 것이 정상이다(2026-09-26 실측: 주소 없이 "보류"된 3건이 전부
+  // 네이버 예약 목록에 올라가 있었다). 클릭 뒤 알림이 하나라도 떴거나 알림 기록 자체가 없으면
+  // 여전히 확인 대기다 — 재등록하면 중복 발행이 되므로 모르는 쪽으로 기운다.
+  if (input.mode === "reserve" && result.lastStep === "wait-post-url" && result.url === undefined) {
+    const alerts = result.alertsAfterSubmit;
+    if (!alerts) return unknown;
+    if (alerts.length) return { ...unknown, reason: `${unknown.reason} (네이버 알림: "${alerts[alerts.length - 1]}")` };
+    return { status: "accepted" };
   }
   if ((input.mode !== "now" && input.mode !== "reserve") || result.lastStep !== "wait-post-url" ||
       typeof input.blogId !== "string" || !/^[A-Za-z0-9_-]+$/.test(input.blogId) ||

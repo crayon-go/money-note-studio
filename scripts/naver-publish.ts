@@ -354,7 +354,8 @@ async function main() {
   }
   const outcome = classifyNaverPublishResult(input, result, submissionAttempted);
   if (receiptId !== null) {
-    const confirmed = outcome.status === "confirmed";
+    // accepted(알림 없이 끝난 예약)도 워커와 같이 'submitted'로 둔다. 주소는 발행 뒤 백필이 채운다.
+    const confirmed = outcome.status === "confirmed" || outcome.status === "accepted";
     const failed = outcome.status === "failed";
     conn.transaction(() => {
       conn.prepare(`UPDATE publish_schedules SET status=?, naver_post_url=?, error_message=?, submitted_at=? WHERE id=?`)
@@ -370,6 +371,10 @@ async function main() {
   }
   if (outcome.status === "confirmed") {
     console.log(`[publish] 완료: ${outcome.url} (글 URL 이동 확인, 본문·예약 시각 검증 아님)`);
+    process.exit(0);
+  }
+  if (outcome.status === "accepted") {
+    console.log("[publish] 예약 등록 완료: 알림 없이 끝남(글 주소는 발행 시각 뒤 글목록에서 확인)");
     process.exit(0);
   }
   console.error(`[publish] ${outcome.status}: ${outcome.reason}`);

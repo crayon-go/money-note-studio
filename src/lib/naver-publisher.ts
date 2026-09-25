@@ -138,6 +138,9 @@ export interface NaverPublishResult {
   // 저장 실패 시 undefined (드라이런 자체는 성공으로 둔다).
   screenshotPath?: string;   // 최종 제출 직전 — 발행 패널 스크린샷(실패 시에는 실패 화면)
   bodyDumpPath?: string;     // 패널 열기 전 — 본문 구조 텍스트 덤프
+  // 최종 발행 클릭 이후에 뜬 네이버 알림. 예약 발행은 글 주소를 주지 않아서, 알림 없이 끝났는지가
+  // 결과를 가르는 유일한 신호다(`naver-publish-result.ts`). 클릭까지 가지 못했으면 undefined.
+  alertsAfterSubmit?: string[];
 
   error?: string;
 }
@@ -311,6 +314,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
       return { ok: true, lastStep, screenshotPath, bodyDumpPath };
     }
 
+    const alertsBeforeSubmit = dialogs.length;
     step("click-final-publish");
     await page.click(SEL.confirmBtn, { timeout: 8000 });
 
@@ -320,6 +324,8 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     let resultUrl: string | undefined;
     if (input.mode === "reserve") {
       await page.waitForTimeout(4_000);
+      // 읽기만 한다. 글 주소로 옮겨 간 드문 경우에만 확인 근거로 싣는다.
+      if (/PostView\.naver|blog\.naver\.com\/[^/]+\/\d+/.test(page.url())) resultUrl = page.url();
     } else {
       try {
         await page.waitForURL((u) => /PostView\.naver|PostList\.naver|blog\.naver\.com\/[^/]+\/\d+/.test(u.toString()), {
@@ -334,7 +340,7 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
 
     await saveNaverSessionSnapshot(context);
     await browser.close();
-    return { ok: true, lastStep, url: resultUrl };
+    return { ok: true, lastStep, url: resultUrl, alertsAfterSubmit: dialogs.slice(alertsBeforeSubmit) };
   } catch (err) {
     const base = err instanceof Error ? err.message : String(err);
     const msg = dialogs.length && !base.includes("네이버 알림")

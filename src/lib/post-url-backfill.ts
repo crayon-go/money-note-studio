@@ -115,10 +115,17 @@ async function collectPostsFromList(page: Page, maxScrolls: number): Promise<Col
   return Array.from(byLogNo.entries()).map(([logNo, title]) => ({ logNo, title }));
 }
 
-// schedule.naver_post_url 갱신.
+// schedule.naver_post_url 갱신. 확인 대기(submitted_unverified)였던 글이 내 글목록에 같은 제목으로
+// 나왔다면 그게 등록됐다는 실제 증거이므로 'submitted'로 올린다 — 제출 시각은 모르므로 비워 둔다.
 function updateUrl(scheduleId: number, url: string) {
   db()
-    .prepare(`UPDATE publish_schedules SET naver_post_url = ? WHERE id = ?`)
+    .prepare(
+      `UPDATE publish_schedules
+       SET naver_post_url = ?,
+           error_message = CASE WHEN status = 'submitted_unverified' THEN NULL ELSE error_message END,
+           status = CASE WHEN status = 'submitted_unverified' THEN 'submitted' ELSE status END
+       WHERE id = ?`
+    )
     .run(url, scheduleId);
 }
 

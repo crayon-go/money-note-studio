@@ -24,8 +24,32 @@ export function runNaverPublishResultTests(): void {
         { status: "confirmed", url: canonical }, `${mode}: ${url}`);
     }
     assert.equal(classifyNaverPublishResult({ ...input, mode }, { ok: true, lastStep: "wait-post-url" }).status,
-      "unverified", "현재 예약 발행기의 URL 없는 정상 반환도 확인 대기다.");
+      "unverified", "클릭 뒤 알림 기록이 없는 URL 없는 반환은 확인 대기다.");
   }
+  // 예약은 주소 없이 끝나는 것이 정상이다 — 알림 없이 끝났으면 등록, 알림이 떴으면 확인 대기.
+  const reserve = { ...input, mode: "reserve" as const };
+  assert.deepEqual(classifyNaverPublishResult(reserve, { ok: true, lastStep: "wait-post-url", alertsAfterSubmit: [] }, true),
+    { status: "accepted" });
+  const alerted = classifyNaverPublishResult(reserve, { ok: true, lastStep: "wait-post-url", alertsAfterSubmit: ["예약 시간을 확인해주세요"] }, true);
+  assert.equal(alerted.status, "unverified");
+  assert.match(alerted.reason!, /예약 시간을 확인해주세요/);
+  assert.equal(classifyNaverPublishResult(input, { ok: true, lastStep: "wait-post-url", alertsAfterSubmit: [] }).status,
+    "unverified", "즉시 발행은 글 주소가 있어야만 확인이다.");
+  assert.equal(classifyNaverPublishResult(reserve, { ok: true, lastStep: "click-final-publish", alertsAfterSubmit: [] }, true).status,
+    "unverified");
+  assert.equal(classifyNaverPublishResult(reserve, { ok: false, lastStep: "wait-post-url", alertsAfterSubmit: [], error: "x" }, true).status,
+    "unverified");
+  for (const alertsAfterSubmit of ["", [1], {}, null]) {
+    assert.equal(classifyNaverPublishResult(reserve,
+      { ok: true, lastStep: "wait-post-url", alertsAfterSubmit } as unknown as NaverPublishResult, true).status, "unverified");
+  }
+  const publisher = readFileSync("src/lib/naver-publisher.ts", "utf8");
+  assert.match(publisher, /const alertsBeforeSubmit = dialogs\.length;\s*step\("click-final-publish"\)/,
+    "최종 클릭 이후의 알림만 결과 판정에 쓴다.");
+  assert.match(publisher, /alertsAfterSubmit: dialogs\.slice\(alertsBeforeSubmit\)/);
+  const backfill = readFileSync("src/lib/post-url-backfill.ts", "utf8");
+  assert.match(backfill, /status = CASE WHEN status = 'submitted_unverified' THEN 'submitted' ELSE status END/,
+    "글목록에서 찾은 확인 대기 글은 등록으로 올린다.");
 
   for (const url of [
     "", "not a URL", "/fixture_blog/123456", "//blog.naver.com/fixture_blog/123456",
@@ -124,7 +148,8 @@ export function runNaverPublishResultTests(): void {
   assert.match(cli, /confirmed \? "submitted" : failed \? "failed" : "submitted_unverified"/);
   assert.match(cli, /confirmed && args\.mode === "now" \? "published"/);
   assert.match(cli, /if \(!writePublication\) \{\s*console\.log\("\[publish\] result:"[\s\S]*?process\.exit\(result\.ok \? 0 : 1\)/);
-  assert.match(cli, /if \(outcome\.status === "confirmed"\) \{[\s\S]*?process\.exit\(0\);\s*\}\s*console\.error[\s\S]*?process\.exit\(1\)/);
+  assert.match(cli, /const confirmed = outcome\.status === "confirmed" \|\| outcome\.status === "accepted";/);
+  assert.match(cli, /if \(outcome\.status === "confirmed"\) \{[\s\S]*?process\.exit\(0\);\s*\}\s*if \(outcome\.status === "accepted"\) \{[\s\S]*?process\.exit\(0\);\s*\}\s*console\.error[\s\S]*?process\.exit\(1\)/);
 
   // 셸의 실제 집계 SQL만 메모리 DB에서 실행한다. 세션 파일을 읽는 라우트는 호출하지 않는다.
   const shell = readFileSync("src/app/api/shell-status/route.ts", "utf8");

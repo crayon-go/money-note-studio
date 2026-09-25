@@ -356,8 +356,9 @@ export async function runScheduledRegistrations(
 
       const outcome = classifyNaverPublishResult({ blogId, mode: "reserve" }, result, submissionAttempted);
       submitted = outcome.status !== "failed";
-      if (outcome.status === "confirmed") {
+      if (outcome.status === "confirmed" || outcome.status === "accepted") {
         submitted = true;
+        // accepted는 주소 없이 'submitted'로 남고, 발행 시각 뒤 글목록 백필이 주소를 채운다.
         updateOk.run(outcome.url ?? null, it.schedule_id);
         summary.success++;
         if (preparation.wasRepaired || wasRecovered) summary.repaired++;
@@ -368,11 +369,13 @@ export async function runScheduledRegistrations(
         logOperation({
           kind: "publish",
           status: "success",
-          message: `네이버 예약 등록 완료: ${it.draft_title}`,
+          message: outcome.status === "accepted"
+            ? `네이버 예약 등록 완료(글 주소는 발행 뒤 확인): ${it.draft_title}`
+            : `네이버 예약 등록 완료: ${it.draft_title}`,
           topicId: it.topic_id,
           draftId: it.draft_id,
           scheduleId: it.schedule_id,
-          detail: { url: result.url, lastStep: result.lastStep },
+          detail: { url: result.url, lastStep: result.lastStep, outcome: outcome.status },
         });
         consecutiveFailures = 0;
         notifyDone({
