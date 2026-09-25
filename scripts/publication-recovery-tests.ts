@@ -187,7 +187,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     conn.prepare("DELETE FROM topics").run();
     // 규칙 기반 교정·보류만 검사한다. 자동 복구는 끄되 발행 안전 검사는 그대로 통과한다.
     for (const [key, value] of Object.entries({
-      recovery_per_run: "0", content_repair_max_attempts: "1", publish_register_per_run: "3",
+      recovery_per_run: "0", content_repair_max_attempts: "1",
       publish_register_pace_min_sec: "1", publish_register_pace_extra_sec: "0",
       daily_publish_count: "3", publish_day_start_hour: "7", publish_day_end_hour: "21",
       publish_rest_day_enabled: "0", publish_lookahead_days: "30",
@@ -265,7 +265,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     }
 
     // 복구가 꺼진 손상 원고는 상한 한 자리를 반복 점유하지 않고 다음 실행에 정상 원고를 넘긴다.
-    setSetting("publish_register_per_run", "1");
+    setSetting("daily_publish_count", "1");
     const corrupt = await fixture(), healthyNext = await fixture();
     conn.prepare("UPDATE draft_body_images SET payload = ? WHERE draft_id = ?")
       .run(JSON.stringify({ images: [null] }), corrupt.draftId);
@@ -285,7 +285,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     assert.equal(schedule(healthyNext).status, "submitted");
     assert.equal(schedule(corrupt).status, "failed");
     clearFixtures();
-    setSetting("publish_register_per_run", "3");
+    setSetting("daily_publish_count", "3");
 
     // 정상·교정·보류를 섞어도 같은 예약/초안 ID 두 건만 발행기로 전달한다.
     const mixed = [await fixture(), await fixture(guidance), await fixture(unsafe)];
@@ -343,7 +343,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     clearFixtures();
 
     // 상한은 성공 건수가 아니라 처음 고른 예약 수다. 보류 자리에 세 번째 글을 끌어오지 않는다.
-    setSetting("publish_register_per_run", "2");
+    setSetting("daily_publish_count", "2");
     for (const firstBody of [clean, unsafe]) {
       const capped = [await fixture(firstBody), await fixture(), await fixture(guidance)];
       const deferredBefore = { draft: draft(capped[2].draftId), schedule: schedule(capped[2]) };
@@ -360,7 +360,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
       assert.equal(schedule(capped[2]).status, "pending");
       clearFixtures();
     }
-    setSetting("publish_register_per_run", "3");
+    setSetting("daily_publish_count", "3");
 
     // 서비스의 구버전 검증에 더해 워커도 최신 형제 원고가 아닌 실제 pending 원고를 쓴다.
     for (const [oldBody, newBody] of [[guidance, unsafe], [unsafe, clean]]) {

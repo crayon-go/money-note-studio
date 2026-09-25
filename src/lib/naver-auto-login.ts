@@ -44,6 +44,8 @@ import { getCredentials } from "./naver-credentials";
 import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
 import { storedNaverSessionExists } from "./naver-session";
 import { recordAccountEvent } from "./account-events";
+import { blogIdLower } from "./blog-id";
+import { matchNaverAccount, NAVER_ACCOUNT_MISMATCH_MESSAGE } from "./naver-account-identity";
 import {
   classifyNaverPage,
   naverPageStateAdvice,
@@ -581,6 +583,23 @@ export async function runAutoLogin(opts: {
         detail: pageEvidence(verifyProbe),
       });
       return { ok: false, code: verifyState === "login-error" ? "bad-credentials" : "error", message };
+    }
+
+    // 다른 계정으로 로그인된 상태면 성공이 아니다. 이어받은 쿠키로 이미 로그인된 화면이면 입력을
+    // 건너뛰므로(위 needsForm) 계정을 바꿀 길이 없다 — 사람이 로그인 창에서 바꿔야 한다.
+    // 입력 없이 끝난 경우는 네이버에 로그인 시도를 보낸 것이 아니라 연속 실패로 세지 않는다.
+    if (matchNaverAccount(finalUrl, blogIdLower()).status === "mismatch") {
+      if (needsForm) recordFailure(opts.nowMs);
+      recordAccountEvent({
+        kind: "login",
+        action: "자동 로그인 후 다른 계정 확인",
+        outcome: "blocked",
+        triggerSource: trigger,
+        pageState: verifyState,
+        message: NAVER_ACCOUNT_MISMATCH_MESSAGE,
+        detail: { typed: needsForm },
+      });
+      return { ok: false, code: "error", message: NAVER_ACCOUNT_MISMATCH_MESSAGE };
     }
 
     // 로그인 상태 유지가 실제로 먹었는지 확인한다(체크박스 상태 ≠ 쿠키 만료 시각).

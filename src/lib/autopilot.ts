@@ -52,6 +52,7 @@ import { recoverDraft, createRecoveryBudget, type RecoveryBudget } from "./draft
 import { startDraftGeneration as defaultStartDraftGeneration } from "./draft-generation";
 import { startImageGeneration as defaultStartImageGeneration } from "./image-generation";
 import { nextPublishDayOpening, type NextPublishDayOpening } from "./scheduler";
+import { publishRegisterPerRun } from "./automation-pace";
 import { fillAutopilotSelection, planAutopilotProduction, type AutopilotProductionPlan } from "./autopilot-plan";
 
 // ---------------------------------------------------------------------
@@ -137,7 +138,7 @@ export function getAutopilotPreview(): AutopilotPreview {
   const production = loadProductionPlan(opening.open);
   const { suggestNeed } = production;
   const pendingRegistrations = (conn.prepare("SELECT COUNT(*) AS cnt FROM publish_schedules WHERE status = 'pending'").get() as { cnt: number }).cnt;
-  const registerPerRun = intSetting("publish_register_per_run");
+  const registerPerRun = publishRegisterPerRun();
   const recoveryLimit = intSetting("recovery_per_run");
   const promotionUpperBound = count("review") + production.productionNeed;
   plan.push({

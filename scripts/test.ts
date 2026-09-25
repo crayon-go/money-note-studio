@@ -386,6 +386,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "home: keeps extracted modules independent from HomeClient", fn: testHomeModuleBoundaries },
   { name: "dashboard observation: refreshes and reconnects without starting work", fn: runDashboardObservationTests },
   { name: "session: every naver entry point ensures the login session", fn: testNaverSessionGuardCoverage },
+  { name: "session: refuses to run naver work as a different account", fn: testNaverAccountIdentity },
   { name: "brand: blog name and tagline never live in source", fn: testBrandNotHardcoded },
   { name: "topic-strategy: scores data-backed angle without hard dedupe", fn: testTopicStrategyScoring },
   { name: "topics: keeps suggestions inside requested categories", fn: testSuggestionCategoryGuard },
@@ -2917,6 +2918,55 @@ async function testHomeModuleBoundaries() {
 // 크래시가 아니라 "0건인 정상 응답"으로 보인다 — 런타임 테스트로는 잡히지 않는 종류다.
 //
 // 새 진입점을 추가하면서 이걸 빼먹는 걸 막는 게 목적이라, 목록을 여기 명시해 둔다.
+// 다른 네이버 계정으로 로그인한 세션을 "정상"으로 통과시키지 않는다(2026-09-25).
+// 세션 확인이 "로그인돼 있는가"만 보던 동안 복제 원본 블로그의 계정으로 수동 로그인한 세션이
+// 통과했고, 발행은 다른 블로그 홈으로 튕겨 제목 칸 시간 초과로만 보였다. 이웃 자동화였다면
+// 다른 계정 이름으로 하트·댓글·신청이 나갔다. ID는 자리표시자만 쓴다(공개 저장소).
+async function testNaverAccountIdentity() {
+  const root = process.cwd();
+  const { loggedInBlogIdFromUrl, matchNaverAccount } = await import("../src/lib/naver-account-identity");
+  assert.equal(loggedInBlogIdFromUrl("https://blog.naver.com/Example-Blog"), "example-blog");
+  assert.equal(loggedInBlogIdFromUrl("https://m.blog.naver.com/example_blog/223000000000"), "example_blog");
+  assert.equal(loggedInBlogIdFromUrl("https://blog.naver.com/PostWriteForm.naver?blogId=example-blog"), "example-blog");
+  assert.equal(loggedInBlogIdFromUrl("https://blog.naver.com/PostList.naver?blogId=Example-Blog&categoryNo=0"), "example-blog");
+  assert.equal(loggedInBlogIdFromUrl("https://blog.naver.com/MyBlog.naver"), null, "리다이렉트 전 주소는 계정을 모른다");
+  assert.equal(loggedInBlogIdFromUrl("https://blog.naver.com/prologue/PrologueList.naver"), null);
+  assert.equal(loggedInBlogIdFromUrl("https://nid.naver.com/nidlogin.login"), null, "블로그 밖 주소는 판정하지 않는다");
+  assert.equal(loggedInBlogIdFromUrl("not a url"), null);
+
+  assert.equal(matchNaverAccount("https://blog.naver.com/example-blog", "Example-Blog").status, "match", "대소문자를 구분하지 않는다");
+  assert.equal(matchNaverAccount("https://blog.naver.com/other-blog", "example-blog").status, "mismatch");
+  assert.equal(matchNaverAccount("https://blog.naver.com/PostWriteForm.naver?blogId=example-blog", "example-blog").status, "match",
+    "발행기가 연 글쓰기 주소 그대로면 막지 않는다");
+  assert.equal(matchNaverAccount("https://blog.naver.com/other-blog", "").status, "unknown", "블로그 ID 미설정은 판정 불가");
+  assert.equal(matchNaverAccount("https://section.blog.naver.com/BlogHome.naver", "example-blog").status, "unknown",
+    "모르는 주소 모양으로 모든 자동화를 멈추지 않는다");
+
+  const read = (rel: string) => fs.readFile(path.join(root, rel), "utf8");
+  const session = await read("src/lib/naver-session.ts");
+  assert.match(session, /matchNaverAccount\(url, blogIdLower\(\)\)\.status === "mismatch"[\s\S]{0,200}accountMismatch: true/,
+    "세션 확인이 로그인한 계정을 비교하지 않는다");
+  const ensure = await read("src/lib/ensure-naver-session.ts");
+  const mismatchAt = ensure.indexOf("verify.accountMismatch");
+  assert.ok(mismatchAt > 0 && mismatchAt < ensure.indexOf("runAutoLogin("),
+    "다른 계정이면 자동 재로그인보다 먼저 멈춰야 한다(입력을 건너뛰는 자동 로그인은 계정을 바꾸지 못한다)");
+  const autoLogin = await read("src/lib/naver-auto-login.ts");
+  const autoMismatch = autoLogin.indexOf("matchNaverAccount(finalUrl, blogIdLower())");
+  assert.ok(autoMismatch > 0 && autoMismatch < autoLogin.indexOf("clearLoginBackoff()", autoMismatch),
+    "자동 로그인이 계정을 확인하기 전에 성공(백오프 해제)으로 기록한다");
+  const manual = await read("scripts/naver-login.ts");
+  assert.match(manual, /matchNaverAccount\(finalUrl, expected\)/, "수동 로그인이 로그인한 계정을 확인하지 않는다");
+  assert.ok(manual.indexOf("matchNaverAccount(") < manual.indexOf("clearProtectionHold()"),
+    "다른 계정 로그인으로 보호조치 홀드를 풀면 안 된다");
+  const publisher = await read("src/lib/naver-publisher.ts");
+  assert.match(publisher, /matchNaverAccount\(page\.url\(\), input\.blogId\)/, "발행기가 다른 블로그로 튕긴 것을 알아보지 못한다");
+  assert.match(publisher, /page\.on\("dialog"[\s\S]{0,300}dialog\.dismiss\(\)/,
+    "알림 리스너는 Playwright 기본 동작과 같게 닫아야 한다");
+  // 안내·로그에 계정 값을 싣지 않는다.
+  const identity = await read("src/lib/naver-account-identity.ts");
+  assert.doesNotMatch(identity, /\$\{/, "계정 식별 안내 문구에 값을 끼워 넣지 않는다");
+}
+
 async function testNaverSessionGuardCoverage() {
   const root = process.cwd();
   // [파일, 이유] — 브라우저를 띄우거나 세션 쿠키로 네이버를 조회하는 진입점.
@@ -4004,7 +4054,7 @@ function testAutopilotPreviewTargetBasis() {
   assert.equal(production.count, preview.selectedQueuedIds.length + preview.newRecommendationUpperBound);
   assert.equal(new Set(preview.selectedQueuedIds).size, preview.selectedQueuedIds.length);
   assert.equal(preview.recoveryLimit, intSetting("recovery_per_run"));
-  assert.equal(preview.registerPerRun, intSetting("publish_register_per_run"));
+  assert.equal(preview.registerPerRun, Math.max(1, intSetting("daily_publish_count")), "한 실행 등록 상한은 하루 발행 개수를 따른다");
   const publish = preview.plan.find((step) => step.type === "publish");
   assert.ok(publish);
   assert.ok(publish.count <= preview.registerPerRun, "하루 제작량과 별개로 한 실행 등록 상한을 지킨다");
@@ -8176,13 +8226,26 @@ function testAccountEventLog() {
  */
 async function testPublishRegistrationPacing() {
   const worker = await fs.readFile(path.join(process.cwd(), "src/lib/naver-worker.ts"), "utf8");
-  assert.match(worker, /publish_register_per_run/, "한 실행 등록 상한을 설정에서 읽지 않는다");
+  assert.match(worker, /publishRegisterPerRun\(\)/, "한 실행 등록 상한을 하루 발행 개수에서 읽지 않는다");
+  const pace = await fs.readFile(path.join(process.cwd(), "src/lib/automation-pace.ts"), "utf8");
+  assert.match(pace, /intSetting\("daily_publish_count"\)/, "등록 상한이 하루 발행 개수와 따로 논다");
+  // 하루 건수를 정하는 자리를 둘로 두면 하루 5건 설정에 3건만 올라가는 일이 되돌아온다.
+  assert.ok(!SETTING_DEFS.some((def) => def.key === "publish_register_per_run"), "별도 등록 상한 설정이 되살아났다");
+  const { publishRegisterPerRun } = await import("../src/lib/automation-pace");
+  const previous = intSetting("daily_publish_count");
+  try {
+    assert.deepEqual(setSettingChecked("daily_publish_count", 5), { ok: true });
+    assert.equal(publishRegisterPerRun(), 5);
+    assert.deepEqual(setSettingChecked("daily_publish_count", 0), { ok: true });
+    assert.equal(publishRegisterPerRun(), 1, "하루 0건이어도 이미 잡힌 예약은 올라가야 한다");
+  } finally {
+    setSettingChecked("daily_publish_count", previous);
+  }
   assert.match(worker, /LIMIT \?/, "pending 예약을 전부 뽑는다 — 한 실행 상한이 없다");
   assert.match(worker, /publishRegisterPace\(\)/, "등록 사이 간격을 설정에서 읽지 않는다");
   assert.match(worker, /nextPaceMs\(pace\)/, "등록 사이에 기다리지 않는다");
   // 숫자를 코드에 박으면 사용자가 지정할 수 없다(레지스트리 계약).
   for (const key of [
-    "publish_register_per_run",
     "publish_register_pace_min_sec",
     "publish_register_pace_extra_sec",
   ]) {

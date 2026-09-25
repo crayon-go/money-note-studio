@@ -27,6 +27,8 @@ import { dataPath } from "./data-path";
 import { openNaverBrowser, saveNaverSessionSnapshot } from "./naver-browser";
 import { storedNaverSessionExists } from "./naver-session";
 import { normalizeNaverTags } from "./tags";
+import { matchNaverAccount } from "./naver-account-identity";
+import { kstStamp } from "./kst";
 
 // ── 해시가 붙은 클래스 셀렉터 ────────────────────────────────────────────────
 //
@@ -134,7 +136,7 @@ export interface NaverPublishResult {
   lastStep: string;
   // stopBeforeFinalSubmit 드라이런에서 남긴 검증용 스크린샷 경로.
   // 저장 실패 시 undefined (드라이런 자체는 성공으로 둔다).
-  screenshotPath?: string;   // 최종 제출 직전 — 발행 패널 스크린샷
+  screenshotPath?: string;   // 최종 제출 직전 — 발행 패널 스크린샷(실패 시에는 실패 화면)
   bodyDumpPath?: string;     // 패널 열기 전 — 본문 구조 텍스트 덤프
 
   error?: string;
@@ -165,6 +167,15 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     lastStep = value;
     input.onStep?.(value);
   };
+  // 네이버 알림창 문구를 실패 사유에 싣는다. Playwright는 리스너가 없으면 알림을 자동으로 닫는데,
+  // 리스너를 달면 직접 닫아야 하므로 똑같이 dismiss한다 — 조작 결과는 이전과 같다.
+  // "삭제되었거나 존재하지 않는 게시물입니다"가 소리 없이 닫힌 뒤 제목 칸 대기 시간 초과로만
+  // 보였던 것이 다른 계정 로그인 사고(2026-09-25)의 유일한 흔적이었다.
+  const dialogs: string[] = [];
+  page.on("dialog", (dialog) => {
+    dialogs.push(dialog.message().replace(/\s+/g, " ").trim().slice(0, 120));
+    dialog.dismiss().catch(() => {});
+  });
 
   try {
     step("navigate");
@@ -179,6 +190,18 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     if (/nid\.naver\.com\/nidlogin/.test(page.url())) {
       throw new Error(
         "네이버 세션이 만료됐습니다. `npm run naver:login`으로 다시 로그인해주세요."
+      );
+    }
+    // 다른 계정으로 로그인돼 있으면 네이버가 **로그인한 계정의 블로그 홈**으로 돌려보낸다. 제목 칸을
+    // 기다려 봐야 시간 초과뿐이다. "글쓰기 주소인가"가 아니라 "다른 블로그인가"로 묻는 이유: 정상
+    // 글쓰기 화면의 주소 모양(PostWriteForm·/postwrite·Redirect=Write)을 전부 단정할 수 없어서,
+    // 모르는 모양은 예전처럼 진행시킨다. 주소에는 계정 ID가 들어 있으므로 실패 사유에 싣지 않는다.
+    if (matchNaverAccount(page.url(), input.blogId).status === "mismatch") {
+      const alert = dialogs.length ? ` 네이버 알림: "${dialogs[dialogs.length - 1]}".` : "";
+      throw new Error(
+        `글쓰기 화면이 열리지 않고 다른 블로그로 이동했습니다.${alert} ` +
+          "다른 네이버 계정으로 로그인돼 있거나 이 블로그에 글쓰기 권한이 없는 상태입니다 — " +
+          "`npm run naver:login`에서 이 블로그의 계정으로 로그인해주세요."
       );
     }
 
@@ -313,17 +336,32 @@ export async function publishToNaver(input: NaverPublishInput): Promise<NaverPub
     await browser.close();
     return { ok: true, lastStep, url: resultUrl };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const base = err instanceof Error ? err.message : String(err);
+    const msg = dialogs.length && !base.includes("네이버 알림")
+      ? `${base} (네이버 알림: "${dialogs[dialogs.length - 1]}")`
+      : base;
+    // 실패 화면을 남긴다. 셀렉터 시간 초과만으로는 "어느 화면에 서 있었나"를 알 수 없다.
+    // 스크린샷 실패는 발행 실패 사유를 가리지 않도록 삼킨다.
+    const failureShot = await saveFailureScreenshot(page, lastStep).catch(() => undefined);
     try {
       await browser.close();
     } catch {
       // ignore
     }
-    return { ok: false, lastStep, error: msg };
+    return { ok: false, lastStep, error: msg, screenshotPath: failureShot ?? screenshotPath };
   }
 }
 
 // ====== 내부 헬퍼 ======
+
+async function saveFailureScreenshot(page: Page, lastStep: string): Promise<string> {
+  const dir = dataPath("publish-failures");
+  await fs.mkdir(dir, { recursive: true });
+  const stamp = kstStamp().replace(/[: ]/g, "-");
+  const filePath = path.join(dir, `failure-${stamp}-${lastStep.replace(/[^a-z0-9-]/gi, "_")}.png`);
+  await page.screenshot({ path: filePath, fullPage: false });
+  return filePath;
+}
 
 // 드라이런(stopBeforeFinalSubmit) 검증용 발행 패널 스크린샷 — 카테고리·공개설정·태그·
 // 예약시각이 한 장에 담긴다. 파일명에 시각을 넣어 여러 번 돌려도 앞선 결과를 덮지 않는다

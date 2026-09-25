@@ -58,7 +58,7 @@ export async function runPublicationStatusTests(): Promise<void> {
   try {
     conn.exec("DELETE FROM topics; DELETE FROM auto_run_history");
     for (const [key, value] of Object.entries({
-      publish_register_per_run: "3", publish_register_pace_min_sec: "1", publish_register_pace_extra_sec: "0",
+      daily_publish_count: "3", publish_register_pace_min_sec: "1", publish_register_pace_extra_sec: "0",
       recovery_per_run: "0", content_repair_max_attempts: "0", autopilot_enabled: "0",
     })) setSetting(key, value);
     const image = await sharp({ create: { width: 2, height: 2, channels: 3, background: "white" } }).png().toBuffer();

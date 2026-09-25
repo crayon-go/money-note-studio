@@ -3,7 +3,7 @@
 // 사용법: `npm run naver:login`
 //   - 헤드 브라우저(설치된 실제 Chrome)가 뜨면 직접 ID/PW를 입력하고 로그인.
 //   - 자동 입력 ❌ — 네이버 자동화 탐지에 걸려 캡차/잠금이 뜨기 때문.
-//   - 로그인 후 스크립트가 글쓰기 페이지(PostWriteForm.naver)에 접근해 세션을
+//   - 로그인 후 스크립트가 내 블로그(MyBlog.naver)에 접근해 세션과 계정을
 //     검증하고, 성공 시 프로필에 남은 세션을 스냅샷(.playwright-session/naver.json)으로도 적는다.
 //   - 이후 자동 발행은 **같은 프로필**을 열어 그 세션을 그대로 쓴다.
 //
@@ -11,10 +11,12 @@
 // 자동화가 서로 다른 브라우저·다른 프로필을 쓰게 되고, 그러면 사람이 등록한 기기가
 // 자동화에 이어지지 않는다 — 그게 보호조치의 가장 큰 재료였다.
 //
-// 검증 로직: 로그인 성공의 가장 신뢰할 수 있는 신호는
-//   - 글쓰기 폼 URL이 그대로 유지되거나(redirect 없음)
-//   - cookie에 NID_SES, NID_AUT 또는 BLOG 도메인 세션이 들어 있는 것.
-// nid.naver.com/nidlogin.login 경로로 리디렉트되면 로그인 안 된 상태.
+// 검증 로직: `MyBlog.naver`는 로그인한 계정의 블로그로 리다이렉트한다.
+//   - nid.naver.com/nidlogin으로 튕기면 로그인 안 된 상태.
+//   - 리다이렉트된 블로그가 이 블로그(`blogId()`)가 아니면 **다른 계정으로 로그인한 것**이다
+//     (2026-09-25). 예전에는 "naver.com 안이면 성공"이라 복제 원본 블로그의 계정으로 로그인해도
+//     성공으로 기록됐고, 이후 발행이 전부 다른 블로그 홈으로 튕겼다. 그 경우 이 창에서
+//     로그아웃한 뒤 한 번 더 로그인할 기회를 주고, 그래도 다르면 세션을 저장하지 않고 끝낸다.
 
 import path from "node:path";
 import fs from "node:fs/promises";
@@ -27,11 +29,17 @@ import {
 import { storedNaverSessionExists } from "../src/lib/naver-session";
 import { clearProtectionHold, readProtectionHold } from "../src/lib/naver-auto-login";
 import { recordAccountEvent } from "../src/lib/account-events";
+import { blogIdLower } from "../src/lib/blog-id";
+import { matchNaverAccount } from "../src/lib/naver-account-identity";
 
 const SESSION_DIR = path.join(process.cwd(), ".playwright-session");
 
 const LOGIN_URL = "https://nid.naver.com/nidlogin.login";
-const VERIFY_URL = "https://blog.naver.com/PostWriteForm.naver";
+const LOGOUT_URL = "https://nid.naver.com/nidlogin.logout";
+// PostWriteForm은 세션이 죽어도 에러 화면에 머물러 검증이 샌다(`naver-auto-login.ts`와 같은 기준).
+const VERIFY_URL = "https://blog.naver.com/MyBlog.naver";
+// 다른 계정이면 로그아웃 후 다시 로그인할 기회. 무한히 돌지 않게 묶는다.
+const ACCOUNT_RETRIES = 1;
 
 async function main() {
   await fs.mkdir(SESSION_DIR, { recursive: true });
@@ -72,37 +80,58 @@ async function main() {
   }
 
   console.log("[naver-login] 로그인 후 스크립트가 자동으로 검증합니다.");
-  console.log("[naver-login] 검증을 위해 잠시 후 글쓰기 페이지로 이동합니다...");
+  console.log("[naver-login] 검증을 위해 잠시 후 내 블로그로 이동합니다...");
 
-  // 사용자가 로그인 완료할 시간 — 최대 5분 대기.
-  // 네이버는 로그인 직후 main 페이지로 리디렉트되므로 nid가 빠지는 순간을 기준 삼는다.
-  try {
-    await page.waitForURL(
-      (url) => !/nid\.naver\.com\/nidlogin/.test(url.toString()),
-      { timeout: 5 * 60 * 1000 }
-    );
-  } catch {
-    console.error("[naver-login] 5분 안에 로그인 완료를 감지하지 못했습니다.");
-    await browser.close();
-    process.exit(1);
+  const expected = blogIdLower();
+  if (!expected) {
+    console.log("[naver-login] ⚠ 블로그 ID가 설정되지 않아 로그인한 계정이 맞는지 확인하지 못합니다.");
   }
 
-  console.log("[naver-login] 로그인 감지 완료. 글쓰기 페이지로 세션 검증 중...");
-  await page.goto(VERIFY_URL, { waitUntil: "domcontentloaded" });
+  for (let round = 0; ; round++) {
+    // 사용자가 로그인 완료할 시간 — 최대 5분 대기.
+    // 네이버는 로그인 직후 main 페이지로 리디렉트되므로 nid가 빠지는 순간을 기준 삼는다.
+    // 프로필에 이미 로그인된 계정이 있으면 로그인 화면이 곧바로 넘어가므로 여기서 기다리지 않는다.
+    try {
+      await page.waitForURL(
+        (url) => !/nid\.naver\.com\/nidlogin/.test(url.toString()),
+        { timeout: 5 * 60 * 1000 }
+      );
+    } catch {
+      console.error("[naver-login] 5분 안에 로그인 완료를 감지하지 못했습니다.");
+      await browser.close();
+      process.exit(1);
+    }
 
-  // 검증: 글쓰기 페이지 접근 후 nidlogin으로 튕기면 실패. 그 외(글쓰기 폼 또는
-  // 블로그 메인 등 blog.naver.com 도메인 안)이면 성공으로 간주.
-  const finalUrl = page.url();
-  const ok =
-    !/nid\.naver\.com\/nidlogin/.test(finalUrl) &&
-    /naver\.com/.test(finalUrl);
+    console.log("[naver-login] 로그인 감지 완료. 내 블로그로 세션 검증 중...");
+    await page.goto(VERIFY_URL, { waitUntil: "domcontentloaded" });
+    const finalUrl = page.url();
+    if (/nid\.naver\.com\/nidlogin/.test(finalUrl) || !/naver\.com/.test(finalUrl)) {
+      // 주소에 계정 ID가 들어 있을 수 있어 출력하지 않는다.
+      console.error("[naver-login] 검증 실패: 로그인 상태가 확인되지 않습니다. 다시 시도해주세요.");
+      await browser.close();
+      process.exit(1);
+    }
 
-  if (!ok) {
-    console.error(
-      `[naver-login] 검증 실패: 최종 URL = ${finalUrl}. 다시 시도해주세요.`
-    );
-    await browser.close();
-    process.exit(1);
+    if (matchNaverAccount(finalUrl, expected).status !== "mismatch") break;
+
+    // 계정 값은 출력하지 않는다(공개 저장소·로그 마스킹 규칙).
+    console.error("[naver-login] ✖ 이 블로그와 다른 네이버 계정으로 로그인돼 있습니다.");
+    recordAccountEvent({
+      kind: "login",
+      action: "수동 로그인 — 다른 계정 확인",
+      outcome: "blocked",
+      triggerSource: "manual",
+      detail: { round },
+    });
+    if (round >= ACCOUNT_RETRIES) {
+      console.error("[naver-login]   세션을 저장하지 않고 종료합니다. 이 블로그의 계정으로 다시 실행해주세요.");
+      await browser.close();
+      process.exit(1);
+    }
+    console.log("[naver-login]   이 창의 계정을 로그아웃합니다. 이 블로그의 계정으로 다시 로그인해주세요.");
+    await page.goto(LOGOUT_URL, { waitUntil: "domcontentloaded" }).catch(() => {});
+    await page.goto(LOGIN_URL, { waitUntil: "domcontentloaded" });
+    await clickKeepLogin(page);
   }
 
   await saveNaverSessionSnapshot(context);

@@ -94,7 +94,7 @@ export async function runImageIntegrityTests(): Promise<void> {
   try {
     conn.prepare("DELETE FROM topics").run();
     setSetting("recovery_per_run", "0");
-    setSetting("publish_register_per_run", "1");
+    setSetting("daily_publish_count", "1");
     const item = await fixture();
     const payload = stored(item.draftId);
     for (const bytes of [TINY_PNG, await sharp(TINY_PNG).jpeg().toBuffer(), await sharp(TINY_PNG).webp().toBuffer()]) {

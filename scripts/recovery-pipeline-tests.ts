@@ -162,7 +162,7 @@ export async function runRecoveryPipelineTests(): Promise<void> {
     for (const [key, value] of Object.entries({
       recovery_per_run: "1", recovery_write_max_attempts: "2", recovery_images_max_attempts: "2",
       recovery_attempt_timeout_min: "15", content_repair_max_attempts: "1",
-      publish_register_per_run: "3", publish_register_pace_min_sec: "1", publish_register_pace_extra_sec: "0",
+      publish_register_pace_min_sec: "1", publish_register_pace_extra_sec: "0",
       daily_publish_count: "3", publish_day_start_hour: "7", publish_day_end_hour: "21", publish_rest_day_enabled: "0", publish_lookahead_days: "30",
     })) setSetting(key, value);
     const client = anthropic();

@@ -23,7 +23,7 @@ import { ensureNaverSession } from "./ensure-naver-session";
 import { parseNaverTags } from "./tags";
 import { dataPath } from "./data-path";
 import { intSetting } from "./settings";
-import { nextPaceMs, publishRegisterPace } from "./automation-pace";
+import { nextPaceMs, publishRegisterPace, publishRegisterPerRun } from "./automation-pace";
 import fs from "node:fs";
 import path from "node:path";
 import { parseKstStamp, SQL_NOW } from "./kst";
@@ -117,7 +117,8 @@ export async function runScheduledRegistrations(
   // 이전에는 `pending` 전부를 한 번에 등록했다. 초안이 쌓여 있으면 한 실행이 수십 건이 되고,
   // 실측으로 35편이 30분 안에 등록된 날이 두 번 있었다(8/22·8/31). 넘긴 예약은 사라지지
   // 않는다 — `pending`으로 남아 다음 발행 실행이 같은 순서로 이어받는다.
-  const perRun = intSetting("publish_register_per_run");
+  // 상한은 하루 발행 개수를 따른다(`publishRegisterPerRun()`).
+  const perRun = publishRegisterPerRun();
   const pace = publishRegisterPace();
   const recoveryBudget = options.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run"));
 
@@ -399,7 +400,7 @@ export async function runScheduledRegistrations(
           topicId: it.topic_id,
           draftId: it.draft_id,
           scheduleId: it.schedule_id,
-          detail: { error: result.error, lastStep: result.lastStep },
+          detail: { error: result.error, lastStep: result.lastStep, screenshotPath: result.screenshotPath },
         });
         summary.failed++;
         consecutiveFailures++;

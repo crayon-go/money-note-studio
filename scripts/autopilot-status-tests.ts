@@ -76,7 +76,6 @@ export async function runAutopilotStatusTests(): Promise<void> {
     clear();
     setSetting("daily_publish_count", "3");
     setSetting("publish_rest_day_enabled", "false");
-    setSetting("publish_register_per_run", "2");
     setSetting("recovery_per_run", "2");
 
     let preview = await readonlyPreview();
@@ -85,7 +84,8 @@ export async function runAutopilotStatusTests(): Promise<void> {
     assert.equal(preview.pipelineReserved, 0);
     assert.equal(preview.recoveryLimit, 2);
     assert.equal(step(preview, "promote-review").count, 3);
-    assert.equal(step(preview, "publish").count, 2);
+    assert.equal(preview.registerPerRun, 3, "한 실행 등록 상한은 하루 발행 개수를 따릅니다.");
+    assert.equal(step(preview, "publish").count, 3);
 
     const queued = Array.from({ length: 35 }, () => topic("queued"));
     preview = await readonlyPreview();
@@ -94,7 +94,7 @@ export async function runAutopilotStatusTests(): Promise<void> {
     assert.equal(step(preview, "draft-images").count, 3);
     assert.equal(step(preview, "promote-review").enabled, true, "대기 주제만 있어도 생성 후 검사합니다.");
     assert.equal(step(preview, "publish").enabled, true, "대기 주제의 생성·검사 통과분도 등록할 수 있습니다.");
-    assert.equal(step(preview, "publish").count, 2);
+    assert.equal(step(preview, "publish").count, 3);
 
     topic("review");
     preview = await readonlyPreview();
@@ -144,10 +144,9 @@ export async function runAutopilotStatusTests(): Promise<void> {
     for (let i = 0; i < 4; i++) schedule("pending", day);
     preview = await readonlyPreview();
     assert.equal(preview.pendingRegistrations, 4);
-    assert.equal(preview.registerPerRun, 2);
-    assert.equal(step(preview, "publish").count, 2, "하루 제작 0건이어도 기존 예약은 등록 상한까지 처리합니다.");
+    assert.equal(preview.registerPerRun, 1, "하루 0건이어도 이미 잡힌 예약은 한 건씩 올립니다.");
+    assert.equal(step(preview, "publish").count, 1, "하루 제작 0건이어도 기존 예약은 등록 상한까지 처리합니다.");
     assert.equal(step(preview, "draft-images").enabled, false);
-    setSetting("publish_register_per_run", "1");
     setSetting("recovery_per_run", "0");
     preview = await readonlyPreview();
     assert.equal(step(preview, "publish").count, 1);

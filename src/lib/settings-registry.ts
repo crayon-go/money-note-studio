@@ -185,7 +185,7 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     group: "publish",
     label: "하루 발행 개수",
     unit: "건",
-    help: "발행 가능 시간대를 이 개수만큼 균등 분할하고 각 구간에서 시각 하나를 고른다. 0이면 새 예약을 잡지 않는다.",
+    help: "발행 가능 시간대를 이 개수만큼 균등 분할하고 각 구간에서 시각 하나를 고른다. 예약 등록도 한 번에 이 개수까지 네이버에 올리고, 남은 예약은 다음 실행이 이어받는다. 0이면 새 예약을 잡지 않는다.",
   },
   {
     key: "publish_headed",
@@ -246,17 +246,8 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     unit: "회",
     help: "독자에게 확인을 안내하는 일부 표현만 고칩니다. 제목·수치·수익 보장은 고치지 않습니다. 0이면 끄며, 안전하게 고칠 수 없는 원문은 다시 시도하지 않습니다.",
   },
-  {
-    key: "publish_register_per_run",
-    type: "int",
-    default: 3,
-    min: 1,
-    max: 20,
-    group: "publish",
-    label: "한 번에 등록할 예약 개수",
-    unit: "건",
-    help: "예약 등록은 네이버 에디터를 한 건마다 새로 열고 닫는다. 남은 예약이 많아도 한 실행에서는 이 개수까지만 올리고 나머지는 다음 실행이 이어받는다.",
-  },
+  // publish_register_per_run은 없다(2026-09-25). 한 실행의 등록 개수는 하루 발행 개수를 따른다
+  // (`publishRegisterPerRun()`) — 두 숫자가 어긋나면 하루 5건 설정에 3건만 올라갔다.
   {
     key: "publish_register_pace_min_sec",
     type: "int",

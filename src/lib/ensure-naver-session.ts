@@ -85,6 +85,21 @@ export async function ensureNaverSession(
     return { ok: true, message: "세션 유효.", reloggedIn: false };
   }
 
+  // 2-0) 다른 계정으로 로그인돼 있으면 재로그인하지 않는다. 자동 로그인은 이어받은 쿠키로 이미
+  // 로그인된 화면이면 입력을 건너뛰므로 같은 계정으로 "성공"하고, 발행은 다른 블로그로 튕기며
+  // 이웃 작업은 다른 계정의 이름으로 나간다. 사람이 로그인 창에서 계정을 바꾸는 것만이 해법이다.
+  if (verify.accountMismatch) {
+    step(verify.detail);
+    recordAccountEvent({
+      kind: "session",
+      action: "다른 계정 로그인으로 작업 시작 거부",
+      outcome: "blocked",
+      pageState: verify.state,
+      message: verify.detail,
+    });
+    return { ok: false, message: verify.detail, reloggedIn: false };
+  }
+
   // 2-a) 보호조치 화면을 봤다면 재로그인하지 않는다. 홀드를 세워 다른 경로까지 멈춘다.
   if (verify.state === "protection") {
     const advice = naverPageStateAdvice(verify.state);
