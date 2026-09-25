@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { anthropic, DRAFT_MODEL_ID, DRAFT_SYSTEM_PROMPT, categoryGuide } from "./anthropic";
+import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG, DRAFT_SYSTEM_PROMPT, categoryGuide } from "./anthropic";
 import { buildTitleCandidates } from "./content-quality";
 import { generateContentStudioSelection } from "./content-studio-generation";
 import {
@@ -302,7 +302,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       evidence,
       brief
     ) + (prevention ? `\n\n[반복 실패 예방]\n${prevention}` : "");
-    // Opus 5는 thinking이 기본 on이고 max_tokens는 thinking+본문 합계 상한이다.
+    // Opus 5.x는 thinking이 기본 on이고 max_tokens는 thinking+본문 합계 상한이다.
     // 본문 JSON만 2만 토큰 가까이 쓰므로 thinking 몫을 더 얹어야 잘리지 않는다
     // (잘리면 아래에서 에러로 폐기 → 초안 1편이 통째로 버려진다).
     const maxTokens = 40000;
@@ -318,6 +318,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
         {
           model: DRAFT_MODEL_ID,
           max_tokens: maxTokens,
+          output_config: DRAFT_OUTPUT_CONFIG,
           system: [{ type: "text", text: DRAFT_SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
           messages: [{ role: "user", content: userPrompt }],
         },

@@ -5,6 +5,7 @@ import { intSetting } from "@/lib/settings";
 import {
   anthropic,
   DRAFT_MODEL_ID,
+  DRAFT_OUTPUT_CONFIG,
   SUGGEST_CATEGORIES,
   allocateCategoryCounts,
   categoryGuide,
@@ -170,9 +171,10 @@ export async function POST(req: Request) {
 
     const stream = anthropic().messages.stream({
       model: DRAFT_MODEL_ID,
-      // Opus 5는 thinking이 기본 on이고 max_tokens는 thinking+응답 합계 상한 →
+      // Opus 5.x는 thinking이 기본 on이고 max_tokens는 thinking+응답 합계 상한 →
       // 추천 목록이 잘리면 파싱 실패로 전량 폐기되므로 thinking 몫을 얹어둔다.
       max_tokens: 32000,
+      output_config: DRAFT_OUTPUT_CONFIG,
       system: SUGGESTION_SYSTEM,
       messages: [{ role: "user", content: userPrompt }],
     });

@@ -1,5 +1,5 @@
 import { imageFileIsUsable } from "./draft-image-integrity";
-import { anthropic, DRAFT_MODEL_ID, DRAFT_SYSTEM_PROMPT } from "./anthropic";
+import { anthropic, DRAFT_MODEL_ID, DRAFT_OUTPUT_CONFIG, DRAFT_SYSTEM_PROMPT } from "./anthropic";
 import { db, type BodyImage, type BodyImagesPayload } from "./db";
 import { buildDraftUserPrompt, extractDraftJSON } from "./draft-generation";
 import { createContentStudioSelection } from "./content-studio";
@@ -22,7 +22,7 @@ export { buildRecoveryPreventionPrompt } from "./recovery-model";
 
 export interface RecoveryCandidateDependencies {
   write?: (request: {
-    model: string; max_tokens: number;
+    model: string; max_tokens: number; output_config: typeof DRAFT_OUTPUT_CONFIG;
     system: { type: "text"; text: string; cache_control: { type: "ephemeral" } }[];
     messages: { role: "user"; content: string }[];
   }, options: { signal: AbortSignal; maxRetries: 0 }) => Promise<{
@@ -81,7 +81,7 @@ export async function generateRecoveryCandidate(
   const write: NonNullable<RecoveryCandidateDependencies["write"]> = dependencies.write ??
     ((request, options) => anthropic().messages.stream(request, options).finalMessage());
   const message = await write({
-    model: DRAFT_MODEL_ID, max_tokens: 40000,
+    model: DRAFT_MODEL_ID, max_tokens: 40000, output_config: DRAFT_OUTPUT_CONFIG,
     system: [{ type: "text", text: DRAFT_SYSTEM_PROMPT, cache_control: { type: "ephemeral" } }],
     messages: [{ role: "user", content: userPrompt }],
   }, { signal, maxRetries: 0 });

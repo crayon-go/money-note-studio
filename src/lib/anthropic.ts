@@ -35,13 +35,18 @@ export function anthropic(): AnthropicBedrock {
 // 우선순위는 그래도 `.env.local`이 위다: 이 앱이 어느 모델을 쓰는지는 이 앱의 설정에
 // 적혀 있어야 하고, 기계 쪽 선언이 바뀌었을 때 앱이 조용히 따라가면 안 된다.
 //
-// ⚠️ Opus 5 / Sonnet 5는 `thinking`을 생략하면 adaptive thinking이 켜진다
+// ⚠️ Opus 5.x / Sonnet 5는 `thinking`을 생략하면 adaptive thinking이 켜진다
 // (Opus 4.7·Haiku 4.5는 꺼짐이 기본이었음). max_tokens가 thinking + 응답 텍스트
 // 합계 상한이므로, 호출부 max_tokens에 thinking 몫의 여유를 둬야 잘리지 않는다.
+// Opus 5.5는 thinking을 끌 수 없다(`{type:"disabled"}`가 400) — 초안 호출에 thinking을 넣지 않는다.
 export const DRAFT_MODEL_ID =
   process.env.BEDROCK_MODEL_ID ??
   process.env.ANTHROPIC_DEFAULT_OPUS_MODEL ??
-  "global.anthropic.claude-opus-5";
+  "global.anthropic.claude-opus-5-5";
+
+// Opus 5.5는 effort 기본값이 Opus 5의 high에서 medium으로 내려갔다. 생략하면 모델 교체만으로
+// 원문 근거 계약을 지키는 깊이가 조용히 줄어들므로 Opus 5 때의 기본값을 명시해 둔다.
+export const DRAFT_OUTPUT_CONFIG = { effort: "high" } as const;
 
 // 댓글·콘텐츠 스튜디오용. Haiku 계열에서 Sonnet 5로 상향(2026-08).
 export const COMMENT_MODEL_ID =

@@ -164,7 +164,7 @@ NAVER_CLIENT_ID / NAVER_CLIENT_SECRET  # 데이터랩 검색어트렌드 + 뉴�
 NAVER_SEARCHAD_ACCESS_LICENSE / NAVER_SEARCHAD_SECRET_KEY / NAVER_SEARCHAD_CUSTOMER_ID
                                        # 검색광고 키워드 도구(월간 조회량). 비우면 해당 소스만 비활성화
 AWS_REGION / AWS_BEARER_TOKEN_BEDROCK  # Bedrock(Claude) API key 인증
-BEDROCK_MODEL_ID                       # 예: global.anthropic.claude-opus-5
+BEDROCK_MODEL_ID                       # 예: global.anthropic.claude-opus-5-5 (Opus 5.5)
                                        # SCP가 foundation-model 직접 호출을 막은 계정이면
                                        # application inference profile ARN을 넣는다(403 방지).
                                        # 셸의 ANTHROPIC_DEFAULT_OPUS_MODEL/…_SONNET_MODEL이
