@@ -63,7 +63,7 @@ export function repairPreservesImageSegments(before: string, after: string): boo
   });
 }
 
-function assess(draftId: number, at?: Date): Assessment {
+function assess(draftId: number): Assessment {
   const conn = db();
   const draft = conn.prepare(`SELECT d.*, t.status AS topic_status, t.title AS topic_title, t.keyword
     FROM drafts d JOIN topics t ON t.id = d.topic_id WHERE d.id = ?`).get(draftId) as DraftRow | undefined;
@@ -92,7 +92,7 @@ function assess(draftId: number, at?: Date): Assessment {
   }
   result.wasRepaired = records.some((r) => r.outcome === "repaired" && r.after.title === draft.title && r.after.body_md === draft.body_md);
   const issues = contentProhibitionIssues(draft.title, draft.body_md);
-  const readiness = reviewCompletionIssues(draft.topic_id, draftId, at).filter((issue) => !issues.includes(issue));
+  const readiness = reviewCompletionIssues(draft.topic_id, draftId).filter((issue) => !issues.includes(issue));
   result.status = "held";
   if (issues.length === 0) {
     result.status = readiness.length ? "held" : "ready";
@@ -130,30 +130,30 @@ function assess(draftId: number, at?: Date): Assessment {
   return state;
 }
 
-export function inspectDraftForPublication(draftId: number, at?: Date): PreparationResult {
+export function inspectDraftForPublication(draftId: number): PreparationResult {
   if (currentDraftImageOperation(draftId)) {
     const row = db().prepare("SELECT topic_id FROM drafts WHERE id = ?").get(draftId) as { topic_id: number } | undefined;
     return { draftId, topicId: row?.topic_id ?? 0, status: "skipped", reasons: ["이미지 작업 중입니다."], wasRepaired: false };
   }
-  return assess(draftId, at).result;
+  return assess(draftId).result;
 }
 
-export async function inspectDraftForPublicationAsync(draftId: number, at?: Date): Promise<PreparationResult> {
+export async function inspectDraftForPublicationAsync(draftId: number): Promise<PreparationResult> {
   const issues = await draftImageIntegrityIssues(draftId);
-  const result = inspectDraftForPublication(draftId, at);
+  const result = inspectDraftForPublication(draftId);
   return result.status === "skipped" || !issues.length ? result :
     { ...result, status: "held", reasons: [...new Set([...result.reasons, ...issues])] };
 }
 
-export async function prepareDraftForPublicationAsync(draftId: number, at?: Date): Promise<PreparationResult> {
+export async function prepareDraftForPublicationAsync(draftId: number): Promise<PreparationResult> {
   const issues = await draftImageIntegrityIssues(draftId);
   if (issues.length) {
-    const result = inspectDraftForPublication(draftId, at);
+    const result = inspectDraftForPublication(draftId);
     return result.status === "skipped" ? result :
       { ...result, status: "held", reasons: [...new Set([...result.reasons, ...issues])] };
   }
   // 디코딩 뒤 동기 교정·트랜잭션 사이에는 대기하지 않는다. 교정은 사진 파일을 바꾸지 않는다.
-  return prepareDraftForPublication(draftId, at);
+  return prepareDraftForPublication(draftId);
 }
 
 // 원문은 초안 삭제/재생성과 무관하게 남긴다. 보관 실패 시 DB 변경도 하지 않는다.
@@ -168,13 +168,13 @@ function archiveRecord(draft: DraftRow, record: ContentRepairRecord): void {
   } finally { fs.closeSync(fd); }
 }
 
-export function prepareDraftForPublication(draftId: number, at?: Date): PreparationResult {
+export function prepareDraftForPublication(draftId: number): PreparationResult {
   const lease = tryAcquireDraftImageLock(draftId, "독자 안내 문구 교정");
-  if (!lease) return inspectDraftForPublication(draftId, at);
+  if (!lease) return inspectDraftForPublication(draftId);
   try {
     // await가 없는 즉시 트랜잭션 안에서 원문·예약을 다시 읽는다. 사람의 저장/예약 claim과 섞이지 않는다.
     return db().transaction(() => {
-      const state = assess(draftId, at);
+      const state = assess(draftId);
       const { result, draft } = state;
       if (!draft || result.status === "skipped" || result.status === "ready") return result;
       const conn = db();
@@ -192,7 +192,7 @@ export function prepareDraftForPublication(draftId: number, at?: Date): Preparat
           }
         }
         conn.prepare("UPDATE drafts SET body_md = ? WHERE id = ?").run(state.body!, draftId);
-        const reasons = reviewCompletionIssues(draft.topic_id, draftId, at);
+        const reasons = reviewCompletionIssues(draft.topic_id, draftId);
         if (reasons.length) {
           conn.prepare("UPDATE drafts SET body_md = ? WHERE id = ?").run(draft.body_md, draftId);
           if (savedImages) conn.prepare("UPDATE draft_body_images SET payload=? WHERE draft_id=?").run(savedImages.payload, draftId);

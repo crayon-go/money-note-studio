@@ -46,7 +46,7 @@ export async function runTopicRecommendationUiTests(): Promise<void> {
   for (const text of [
     context.brief.question, ...context.brief.answerScope, "월간 검색량 1,234회", "PC 234회", "모바일 1,000회",
     "광고 경쟁: 높음", "블로그 경쟁 아님", "표본 4개 제목 중복 참고", context.blogTitles.summary,
-    "소재 발견 단서", "사실 확인을 마친 자료가 아닙니다", "작성 전 확인할 자료", "공식 청약통장 해지 안내",
+    "소재 발견 단서", "사실 확인을 마친 자료가 아닙니다", "기준 시점을 밝힐 값", "공식 청약통장 해지 안내",
     "네이버 뉴스", "청약통장 관련 보도", "조회어: 청약통장", "한국시간",
     "NEW", "초안 생성",
   ]) assert.ok(html.includes(text), `카드 표시 누락: ${text}`);

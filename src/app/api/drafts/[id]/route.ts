@@ -4,27 +4,17 @@ import { buildTitleCandidates } from "@/lib/content-quality";
 import { buildNarrativeMetadata, getNarrativeProfile, type NarrativeMetadata } from "@/lib/narrative-archetypes";
 import type { TopicBlueprintShadow } from "@/lib/topic-universe";
 import { loadTopicBlueprint } from "@/lib/topic-universe-store";
-import { SQL_NOW, parseKstStamp } from "@/lib/kst";
+import { SQL_NOW } from "@/lib/kst";
 import { draftContentRevision, type DraftRevisionFields } from "@/lib/content-repair";
 import { parseContentRepairHistory } from "@/lib/content-repair-rules";
 import { tryAcquireDraftImageLock, releaseDraftImageLock } from "@/lib/draft-image-lock";
-import { evidenceIssuesForDraft, parseEvidenceRecord } from "@/lib/draft-evidence-record";
 import { getRecoverySummary } from "@/lib/recovery-store";
 
-interface EvidenceDraftFields {
+interface TopicDraftFields {
   topic_title: string;
   keyword: string | null;
   topic_category: string;
-  topic_recommendation_context: string | null;
   generation_choices: string | null;
-  evidence_scheduled_at?: string | null;
-}
-
-function evidenceIssues(draft: DraftRevisionFields & EvidenceDraftFields) {
-  return evidenceIssuesForDraft({ title: draft.title, bodyMd: draft.body_md, generationChoices: draft.generation_choices,
-    topic: { title: draft.topic_title, keyword: draft.keyword, category: draft.topic_category,
-      recommendation_context: draft.topic_recommendation_context },
-    at: draft.evidence_scheduled_at ? parseKstStamp(draft.evidence_scheduled_at) : undefined });
 }
 
 function metadataForBlueprint(blueprint: TopicBlueprintShadow | null): NarrativeMetadata | null {
@@ -46,17 +36,15 @@ export async function GET(
   const draft = conn
     .prepare(
        `SELECT d.*, t.title as topic_title, t.keyword, t.category as topic_category, t.status as topic_status,
-           t.recommendation_context AS topic_recommendation_context,
-           (SELECT scheduled_at FROM publish_schedules WHERE draft_id=d.id AND status='pending') AS evidence_scheduled_at,
           EXISTS (SELECT 1 FROM publish_schedules ps JOIN drafts other ON other.id=ps.draft_id
-            WHERE other.topic_id=t.id AND ps.status IN ('processing','submitted','submitted_unverified')) AS evidence_locked
+            WHERE other.topic_id=t.id AND ps.status IN ('processing','submitted','submitted_unverified')) AS registration_locked
        FROM drafts d JOIN topics t ON t.id = d.topic_id
        WHERE d.id = ?`
     )
-    .get(Number(id)) as (DraftRevisionFields & EvidenceDraftFields & { topic_id: number } & Record<string, unknown>) | undefined;
+    .get(Number(id)) as (DraftRevisionFields & TopicDraftFields & { topic_id: number } & Record<string, unknown>) | undefined;
   if (!draft) return NextResponse.json({ error: "not found" }, { status: 404 });
   const narrativeMetadata = metadataForBlueprint(loadTopicBlueprint(conn, draft.topic_id));
-  return NextResponse.json({ ...draft, recoverySummary: getRecoverySummary(Number(id)), evidenceIssues: evidenceIssues(draft), revision: draftContentRevision(draft), narrative_metadata: narrativeMetadata });
+  return NextResponse.json({ ...draft, recoverySummary: getRecoverySummary(Number(id)), revision: draftContentRevision(draft), narrative_metadata: narrativeMetadata });
 }
 
 export async function PATCH(
@@ -75,22 +63,18 @@ export async function PATCH(
   try {
     return conn.transaction(() => {
       const current = conn.prepare(
-        `SELECT d.*, t.title AS topic_title, t.keyword, t.status AS topic_status, t.category AS topic_category,
-          t.recommendation_context AS topic_recommendation_context
+        `SELECT d.*, t.title AS topic_title, t.keyword, t.status AS topic_status, t.category AS topic_category
          FROM drafts d JOIN topics t ON t.id = d.topic_id WHERE d.id = ?`
-      ).get(draftId) as (DraftRevisionFields & EvidenceDraftFields & {
+      ).get(draftId) as (DraftRevisionFields & TopicDraftFields & {
         topic_id: number; title_candidates: string | null;
         topic_status: string; generation_choices: string | null;
       }) | undefined;
       if (!current) return NextResponse.json({ error: "not found" }, { status: 404 });
       const revision = draftContentRevision(current);
       let hasHistory: boolean;
-      try {
-        const evidence = parseEvidenceRecord(current.generation_choices);
-        hasHistory = (parseContentRepairHistory(current.generation_choices)?.records.length ?? 0) > 0 || evidence !== null;
-      }
-      catch { return NextResponse.json({ error: "자동 교정 또는 원문 근거 기록을 읽을 수 없어 저장을 중단했습니다." }, { status: 409 }); }
-      // 교정·근거 기록이 있는 원고는 토큰 없는 저장도 거절한다. 초 단위 수정 시각은 비교하지 않는다.
+      try { hasHistory = (parseContentRepairHistory(current.generation_choices)?.records.length ?? 0) > 0; }
+      catch { return NextResponse.json({ error: "자동 교정 기록을 읽을 수 없어 저장을 중단했습니다." }, { status: 409 }); }
+      // 교정 기록이 있는 원고는 토큰 없는 저장도 거절한다. 초 단위 수정 시각은 비교하지 않는다.
       if (("expectedRevision" in body && body.expectedRevision !== revision) ||
           (!("expectedRevision" in body) && hasHistory)) {
         return NextResponse.json({ error: "서버의 원문이 변경되었거나 교정 이력이 있습니다. 입력 내용은 유지됩니다. 별도 탭에서 최신 원문과 비교한 뒤 다시 편집해주세요." }, { status: 409 });
@@ -126,7 +110,7 @@ export async function PATCH(
         conn.prepare("UPDATE topics SET status = 'review' WHERE id = ? AND status = 'review_done'").run(current.topic_id);
       }
       return NextResponse.json({ ok: true, ...titlePayload, generation_choices: current.generation_choices,
-        evidenceIssues: evidenceIssues(next), topic_status: current.topic_status === "review_done" ? "review" : current.topic_status,
+        topic_status: current.topic_status === "review_done" ? "review" : current.topic_status,
         revision: draftContentRevision(next), narrative_metadata: narrativeMetadata });
     }).immediate();
   } finally { releaseDraftImageLock(lease); }

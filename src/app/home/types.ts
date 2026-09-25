@@ -64,7 +64,7 @@ export type Section = "candidates" | "review_done" | "scheduled" | "published";
 export interface CreatingState {
   topicId: number;
   draftId: number | null;
-  phase: "evidence" | "drafting" | "title" | "thumbnailing" | "recovery";
+  phase: "preparing" | "drafting" | "title" | "thumbnailing" | "recovery";
   canCancel?: boolean;
   statusText?: string;
   abort: AbortController;

@@ -23,7 +23,6 @@ import { setSetting } from "../src/lib/settings-store";
 import { removeJob, waitForJobFinal } from "../src/lib/job-registry";
 import { PATCH as review } from "../src/app/api/topics/[id]/route";
 import { GET as preflight } from "../src/app/api/publish/preflight/route";
-import { attachEvidenceForFixture } from "./evidence-fixture-store";
 import { TINY_PNG } from "./image-fixture";
 
 // 실제 파일 디코딩과 운영 게이트를 실행하되 임시 DB·오프라인 공급자만 사용한다.
@@ -40,10 +39,10 @@ export async function runImageIntegrityTests(): Promise<void> {
   const lockedExpression = editorSource.match(/const editingLocked = ([^;]+);/)?.[1];
   assert.ok(lockedExpression);
   for (const status of ["review", "review_done", "scheduled", "published"]) {
-    assert.equal(runInNewContext(lockedExpression, { draft: { topic_status: status, evidence_locked: 0 } }),
+    assert.equal(runInNewContext(lockedExpression, { draft: { topic_status: status, registration_locked: 0 } }),
       status === "scheduled" || status === "published");
   }
-  assert.equal(runInNewContext(lockedExpression, { draft: { topic_status: "review", evidence_locked: 1 } }), true);
+  assert.equal(runInNewContext(lockedExpression, { draft: { topic_status: "review", registration_locked: 1 } }), true);
   const contentLockedExpression = editorSource.match(/const contentLocked = ([^;]+);/)?.[1];
   assert.ok(contentLockedExpression);
   for (const editingLocked of [false, true]) for (const completing of [false, true])
@@ -79,7 +78,6 @@ export async function runImageIntegrityTests(): Promise<void> {
       VALUES (?,?,'review',${SQL_NOW})`).run(title, category).lastInsertRowid);
     const draftId = Number(conn.prepare(`INSERT INTO drafts(topic_id,title,body_md,generated_at,updated_at)
       VALUES (?,?,?,${SQL_NOW},${SQL_NOW})`).run(id, title, body).lastInsertRowid);
-    attachEvidenceForFixture(draftId);
     const directory = dataPath("thumbnails", String(draftId));
     assert.equal(await fs.stat(directory).then(() => true, () => false), false);
     await fs.mkdir(directory, { recursive: true });

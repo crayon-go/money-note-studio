@@ -161,7 +161,7 @@ export function getAutopilotPreview(): AutopilotPreview {
     label: "검토 자동 승격",
     count: promotionUpperBound,
     enabled: promotionUpperBound > 0,
-    detail: `현재 검토 ${count("review")}건과 이번 생성 완료분 중 원문·금지 표현·이미지 검사를 통과한 글만 승격. 자동 복구는 생성·검토·발행 합쳐 실행당 최대 ${recoveryLimit}편`,
+    detail: `현재 검토 ${count("review")}건과 이번 생성 완료분 중 금지 표현·이미지 검사를 통과한 글만 승격. 자동 복구는 생성·검토·발행 합쳐 실행당 최대 ${recoveryLimit}편`,
     warnings: [],
   });
   // 다음 날 빈자리는 제작 예산이지 등록 상한이 아니다. 기존 pending은 하루 0건이어도 처리한다.
@@ -368,13 +368,13 @@ export async function runAutopilotOnce(
   // ② queued 토픽 → 초안 + 썸네일 생성 ---------------------------------------
   try {
     note(`초안·이미지 생성 대상 ${selectedIds.length}건 (토픽: ${selectedIds.join(", ") || "없음"})`);
-    let evidenceHeld = 0;
+    let heldCount = 0;
     const failed = await generate(selectedIds, { recoveryBudget, onHeld: (id, reasons) => {
-      evidenceHeld++;
+      heldCount++;
       note(`작성·이미지 확인 보류(토픽 ${id}): ${reasons.join(" / ")}`);
     } });
-    if (failed > 0 || evidenceHeld > 0) hasFailures = true;
-    note(`초안·이미지 생성 종료: 실패 ${failed}건, 확인 보류 ${evidenceHeld}건`);
+    if (failed > 0 || heldCount > 0) hasFailures = true;
+    note(`초안·이미지 생성 종료: 실패 ${failed}건, 확인 보류 ${heldCount}건`);
   } catch (err) {
     hasFailures = true;
     logFail("초안·이미지 생성", err);
@@ -524,13 +524,11 @@ async function runSuggest(need: number): Promise<number[]> {
 
 // 실행 시작 때 선택한 ID만 처리한다. 의존 함수는 테스트에서 실제 생성 없이 호출 범위를 검증한다.
 export function generationWaitLimitMs(): number {
-  const collection = (intSetting("evidence_query_limit") + intSetting("evidence_source_limit")) *
-    intSetting("evidence_fetch_attempts") * intSetting("evidence_timeout_sec") * 1000;
   const recovery = intSetting("recovery_per_run") > 0
-    ? (intSetting("recovery_collect_max_attempts") + intSetting("recovery_write_max_attempts") + intSetting("recovery_images_max_attempts")) *
+    ? (intSetting("recovery_write_max_attempts") + intSetting("recovery_images_max_attempts")) *
       intSetting("recovery_attempt_timeout_min") * 60_000 : 0;
-  // 기존 작성 대기에 원문 수집과 원인별 복구의 설정 상한을 더한다. 복구 중인데 6분만 기다리지 않는다.
-  return 6 * 60_000 + collection + recovery;
+  // 기존 작성 대기에 원인별 복구의 설정 상한을 더한다. 복구 중인데 6분만 기다리지 않는다.
+  return 6 * 60_000 + recovery;
 }
 
 export async function generateQueuedDrafts(
@@ -546,7 +544,7 @@ export async function generateQueuedDrafts(
     recover = recoverDraft,
     generationTimeout = generationWaitLimitMs,
     onHeld = (topicId: number, reasons: string[]) => logOperation({ kind: "draft", status: "warn", topicId,
-      message: "원문 근거 확인 대기: 이미지 생성을 시작하지 않습니다.", detail: { reasons } }),
+      message: "원고 확인 보류: 이미지 생성을 시작하지 않습니다.", detail: { reasons } }),
   } = {}
 ): Promise<number> {
   let failed = 0;
@@ -562,7 +560,7 @@ export async function generateQueuedDrafts(
       await wait(draftJob.job, generationTimeout(), `초안·복구(토픽 ${t.id})`);
       const outcome = draftJob.job.finalEvent?.data as { held?: boolean; reasons?: string[]; imagesReady?: boolean } | undefined;
       if (outcome?.held) {
-        onHeld(t.id, outcome.reasons ?? ["원문 근거 확인이 필요합니다."]);
+        onHeld(t.id, outcome.reasons ?? ["현재 원고의 확인이 필요합니다."]);
         continue;
       }
       if (outcome?.imagesReady) continue;

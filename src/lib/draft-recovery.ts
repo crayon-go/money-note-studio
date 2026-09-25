@@ -2,9 +2,6 @@ import fs from "node:fs";
 import { dataPath } from "./data-path";
 import { db, type BodyImagesPayload } from "./db";
 import { imagePayloadIssues } from "./draft-image-integrity";
-import { collectDraftEvidence, readEvidenceLimits } from "./draft-evidence";
-import { isDraftEvidence, type DraftEvidence } from "./evidence-contract";
-import { createEvidenceRecord, evidenceContentHash, evidenceIssuesForDraft, evidenceTopicKey, parseEvidenceRecord, type EvidenceRecord, type EvidenceTopic } from "./draft-evidence-record";
 import { contentProhibitionIssues } from "./content-prohibitions";
 import { inspectDraftForPublication, prepareDraftForPublication } from "./content-repair";
 import { currentDraftImageOperation, releaseDraftImageLock, tryAcquireDraftImageLock } from "./draft-image-lock";
@@ -12,11 +9,11 @@ import { reviewCompletionIssues } from "./topic-state";
 import { parseRecommendationContext, rebindRecommendationTitle } from "./topic-editorial";
 import { imageSlotsForBody } from "./markdown";
 import { intSetting } from "./settings";
-import { kstStamp, parseKstStamp, SQL_NOW } from "./kst";
+import { kstStamp, SQL_NOW } from "./kst";
 import { createRecoveryBudget, isRecoveryCause, recoveryImageSourceKey, type RecoveryAction, type RecoveryAttempt, type RecoveryBudget,
   type RecoveryCandidate, type RecoveryCause, type RecoveryImageInput, type RecoveryResult, type RecoveryWriteInput } from "./recovery-model";
 import { archiveRecovery, assertRecoveryOwner, claimRecovery, getRecoverySummary, readRecoverySession, recoveryHash,
-  recoveryImagePath, recoveryLeaseUntil, recoveryLimits, recoverySummary, releaseRecovery, saveRecoverySession, type RecoverySession } from "./recovery-store";
+  recoveryImagePath, recoveryLeaseUntil, recoveryLimits, recoverySummary, releaseRecovery, saveRecoverySession } from "./recovery-store";
 
 export { createRecoveryBudget, buildRecoveryPreventionPrompt, RecoveryCause, RECOVERY_CAUSE_LABELS, recoveryImageSourceKey } from "./recovery-model";
 export type { RecoveryBudget, RecoveryCandidate, RecoveryImageInput, RecoveryResult, RecoverySummary, RecoveryWriteInput } from "./recovery-model";
@@ -87,113 +84,11 @@ class RecoveryValidationError extends Error {
   constructor(readonly cause: RecoveryCause, reasons: string[]) { super(reasons.join("\n")); }
 }
 
-interface EvidenceRecheck {
-  schemaVersion: 1; draftId: number; inputKey: string; topicKey: string; contentHash: string;
-  collectionHash: string; collectedAt: string;
-}
-
-type EvidenceRequest = DraftEvidence["request"];
-
-function normalizedRequirements(values: string[]): string[] {
-  return [...new Set(values.map((value) => value.replace(/\s+/g, " ").trim()).filter(Boolean))];
-}
-
-function sameRequestFields(previous: EvidenceRequest, current: EvidenceRequest): boolean {
-  return (["title", "keyword", "category", "question", "kind", "requestedPeriod"] as const)
-    .every((key) => previous[key] === current[key]);
-}
-
-function requestForms(topic: Topic): { legacy: string[]; current: string[]; question: string; kind: EvidenceRequest["kind"] } {
-  const context = parseRecommendationContext(topic.recommendation_context);
-  evidenceTopicKey(topic);
-  if (!context) {
-    const current = normalizedRequirements([`기존 주제 질문: ${topic.title}${topic.keyword ? ` (키워드: ${topic.keyword})` : ""}`]);
-    return { legacy: current, current, question: topic.title, kind: "search" };
-  }
-  const current = normalizedRequirements(context.brief.answerScope);
-  return { legacy: normalizedRequirements([...context.brief.answerScope, ...context.brief.evidenceNeeded]), current,
-    question: context.brief.question, kind: context.brief.kind };
-}
-
-function requestBelongsToTopic(request: EvidenceRequest, topic: Topic): boolean {
-  const context = parseRecommendationContext(topic.recommendation_context);
-  evidenceTopicKey(topic);
-  if (request.title !== topic.title || request.keyword !== (topic.keyword?.trim() || null) || request.category !== topic.category) return false;
-  if (!context) return request.question === topic.title && request.kind === "search";
-  const forms = requestForms(topic);
-  const requirements = normalizedRequirements(request.requirements);
-  return request.question === forms.question && request.kind === forms.kind &&
-    [forms.legacy, forms.current].some((form) => recoveryHash(requirements) === recoveryHash(form));
-}
-
-function compatibleRecheckRequest(previous: EvidenceRequest, current: EvidenceRequest, topic: Topic): boolean {
-  if (!sameRequestFields(previous, current)) return false;
-  const before = normalizedRequirements(previous.requirements);
-  const after = normalizedRequirements(current.requirements);
-  if (recoveryHash(before) === recoveryHash(after)) return true;
-  if (!requestBelongsToTopic(previous, topic) || !requestBelongsToTopic(current, topic)) return false;
-  const forms = requestForms(topic);
-  // 수집기 변경 전의 answerScope+evidenceNeeded에서 새 answerScope만 정확히 제거한 한 방향만 허용한다.
-  return recoveryHash(before) === recoveryHash(forms.legacy) && recoveryHash(after) === recoveryHash(forms.current);
-}
-
-export function isEvidenceRequestFamily(collection: DraftEvidence, reference: DraftEvidence, topic: EvidenceTopic): boolean {
-  if (!isDraftEvidence(collection) || !isDraftEvidence(reference)) return false;
-  return compatibleRecheckRequest(reference.request, collection.request, topic as Topic) ||
-    compatibleRecheckRequest(collection.request, reference.request, topic as Topic);
-}
-
-export function isEvidenceCollectionForTopic(collection: unknown, topic: EvidenceTopic): collection is DraftEvidence {
-  return isDraftEvidence(collection) && requestBelongsToTopic(collection.request, topic as Topic);
-}
-
-export function recoveryCachedEvidenceCollection(draftId: number): DraftEvidence | undefined {
-  const summary = getRecoverySummary(draftId);
-  const session = summary && readRecoverySession(summary.inputKey);
-  if (!session) return undefined;
-  const collection = (JSON.parse(session.cache_json) as { collection?: unknown }).collection;
-  return isDraftEvidence(collection) ? collection : undefined;
-}
-
-function recheckBinding(current: Snapshot, session: RecoverySession, collection: DraftEvidence, at: Date): EvidenceRecheck | null {
-  const original = JSON.parse(session.original_json) as Snapshot;
-  const cached = JSON.parse(session.cache_json) as { collection?: unknown };
-  const choices = objectChoices(original.draft.generation_choices);
-  const pending = choices.recoveryPending as { collection?: unknown } | undefined;
-  const previous = parseEvidenceRecord(original.draft.generation_choices)?.collection ?? pending?.collection ?? cached.collection;
-  const contentHash = evidenceContentHash(current.draft.title ?? "", current.draft.body_md ?? "");
-  const topicKey = evidenceTopicKey(current.topic);
-  if (current.draft.body_md?.trim() || original.draft.body_md?.trim() || current.topic.status !== "review" ||
-      current.draft.id !== session.draft_id || current.draft.id !== original.draft.id || current.topic.id !== session.topic_id ||
-      topicKey !== evidenceTopicKey(original.topic) ||
-      contentHash !== evidenceContentHash(original.draft.title ?? "", original.draft.body_md ?? "") ||
-      recoveryHash(current.schedules.map((s) => [s.draft_id, s.scheduled_at])) !== recoveryHash(original.schedules.map((s) => [s.draft_id, s.scheduled_at])) ||
-      !isDraftEvidence(previous) || !isDraftEvidence(collection) || collection.status !== "ready" ||
-      !compatibleRecheckRequest(previous.request, collection.request, original.topic) ||
-      Date.parse(collection.collectedAt) < Date.parse(previous.collectedAt) ||
-      Date.parse(collection.collectedAt) > Math.min(Date.now(), at.getTime()) ||
-      Date.parse(collection.collectedAt) + intSetting("draft_staleness_days") * 86_400_000 <= at.getTime()) return null;
-  return { schemaVersion: 1, draftId: current.draft.id, inputKey: session.input_key, topicKey, contentHash,
-    collectionHash: recoveryHash(collection), collectedAt: collection.collectedAt };
-}
-
-// 실제 수집을 마친 원문 POST만 호출한다. 횟수·원본은 그대로 두고 서버 기록으로 재개 근거를 묶는다.
-export function createRecoveryEvidenceRecheck(draftId: number, collection: DraftEvidence): EvidenceRecheck | null {
-  const current = snapshot(draftId);
-  const summary = getRecoverySummary(draftId);
-  const session = summary && readRecoverySession(summary.inputKey);
-  if (!current || !eligible(current) || !session || session.owner_token || session.status !== "held" ||
-      intSetting("recovery_per_run") === 0 || !summary.exhausted ||
-      !summary.attempts.some((attempt) => attempt.action === "collect") ||
-      JSON.parse(session.cache_json).blockedAction !== "collect") return null;
-  return recheckBinding(current, session, collection, new Date());
-}
-
 export async function recoverDraft(
   draftId: number,
-  options: { signal?: AbortSignal; at?: Date; budget?: RecoveryBudget; force?: { cause: RecoveryCause; reasons: string[] }; collection?: DraftEvidence;
+  options: { signal?: AbortSignal; budget?: RecoveryBudget; force?: { cause: RecoveryCause; reasons: string[] };
     onStep?: (message: string) => void } = {},
-  deps: { collect?: typeof collectDraftEvidence; write?: (input: RecoveryWriteInput) => Promise<RecoveryCandidate>;
+  deps: { write?: (input: RecoveryWriteInput) => Promise<RecoveryCandidate>;
     images?: (input: RecoveryImageInput) => Promise<BodyImagesPayload> } = {},
 ): Promise<RecoveryResult> {
   const original = snapshot(draftId);
@@ -203,25 +98,19 @@ export async function recoverDraft(
   if (options.signal?.aborted) return finish("deferred", ["복구 실행이 취소되었습니다."]);
   if (currentDraftImageOperation(draftId)) return finish("deferred", ["이미지 작업이 끝나기를 기다립니다."]);
   const planned = original.schedules.find((s) => s.draft_id === draftId && ["pending", "failed"].includes(s.status))?.scheduled_at;
-  const requestedAt = options.at ?? new Date();
-  const plannedAt = planned ? parseKstStamp(planned) : requestedAt;
-  const at = new Date(Math.max(requestedAt.getTime(), plannedAt.getTime()));
-  if (!Number.isFinite(at.getTime())) return finish("held", ["발행 기준 시각을 확인할 수 없습니다."]);
-  let record: EvidenceRecord | null;
   let previousImages: BodyImagesPayload | undefined;
   let originalChoices: Record<string, unknown>;
   let context: ReturnType<typeof parseRecommendationContext>;
   try {
     originalChoices = objectChoices(original.draft.generation_choices);
-    record = parseEvidenceRecord(original.draft.generation_choices);
     context = parseRecommendationContext(original.topic.recommendation_context);
-    evidenceTopicKey(original.topic);
     previousImages = imagePayload(original);
   } catch (error) { return finish("held", [error instanceof Error ? error.message : "복구 기록을 확인할 수 없습니다."]); }
-  const pending = originalChoices.recoveryPending as { cause?: unknown; reasons?: unknown; collection?: unknown } | undefined;
+  const pending = originalChoices.recoveryPending as { cause?: unknown; reasons?: unknown } | undefined;
+  // 예전 원문 수집 원인(source_gap 등)으로 남은 대기는 원인을 버리고 현재 원고 상태로 다시 판정한다.
+  // 그 대기는 대부분 본문이 비어 있어 write_failed로, 본문이 있으면 금지 표현·이미지 검사로 이어진다.
   const forced = options.force ?? (pending && isRecoveryCause(pending.cause) && Array.isArray(pending.reasons) && pending.reasons.every((reason) => typeof reason === "string")
     ? { cause: pending.cause, reasons: pending.reasons as string[] } : undefined);
-  if (pending && !forced) return finish("held", ["복구 대기 원인 기록을 읽을 수 없습니다."]);
   const recoveryInfo = originalChoices.recovery as { status?: string } | undefined;
   result.recovered = recoveryInfo?.status === "ready";
   const current: RecoveryCandidate = { title: original.draft.title ?? "", bodyMd: original.draft.body_md ?? "",
@@ -230,29 +119,30 @@ export async function recoverDraft(
     choices: original.draft.generation_choices ?? "{}" };
   const textIssues = (candidate: RecoveryCandidate) => [
     ...contentProhibitionIssues(candidate.title, candidate.bodyMd),
-    ...evidenceIssuesForDraft({ title: candidate.title, bodyMd: candidate.bodyMd, generationChoices: candidate.choices, topic: candidate.topic, at }),
+    ...(candidate.title.trim() ? [] : ["초안 제목이 비어 있습니다."]),
+    ...(candidate.bodyMd.trim() ? [] : ["초안 본문이 비어 있습니다."]),
   ];
   const initialIssues = textIssues(current);
   result.imagesReady = await validImages(previousImages, current, draftId);
   if (options.signal?.aborted) return finish("deferred", ["복구 실행이 취소되었습니다."]);
   if (JSON.stringify(snapshot(draftId)) !== JSON.stringify(original)) return finish("skipped", ["검사 중 원고가 변경되었습니다."]);
   if (!forced && initialIssues.length === 0) {
-    const issues = [...reviewCompletionIssues(original.topic.id, draftId, at), ...await imagePayloadIssues(draftId, previousImages)];
+    const issues = [...reviewCompletionIssues(original.topic.id, draftId), ...await imagePayloadIssues(draftId, previousImages)];
     if (options.signal?.aborted) return finish("deferred", ["복구 실행이 취소되었습니다."]);
     if (JSON.stringify(snapshot(draftId)) !== JSON.stringify(original)) return finish("skipped", ["검사 중 원고가 변경되었습니다."]);
     if (issues.length === 0) {
       // 기존의 정상 원고는 새 복구용 키가 없다는 이유만으로 다시 생성하지 않는다.
       result.imagesReady = true;
-      result.wasRepaired = inspectDraftForPublication(draftId, at).wasRepaired;
+      result.wasRepaired = inspectDraftForPublication(draftId).wasRepaired;
       return finish("ready", []);
     }
   }
   // 기존 좁은 독자 안내 교정만 먼저 쓴다. 강제 재작성 실패를 건강한 옛 원고로 숨기지 않는다.
-  if (!forced && inspectDraftForPublication(draftId, at).status === "repairable") {
-    const repaired = prepareDraftForPublication(draftId, at);
+  if (!forced && inspectDraftForPublication(draftId).status === "repairable") {
+    const repaired = prepareDraftForPublication(draftId);
     if (repaired.status === "repaired") {
       const repairedSnapshot = snapshot(draftId);
-      const issues = [...reviewCompletionIssues(original.topic.id, draftId, at),
+      const issues = [...reviewCompletionIssues(original.topic.id, draftId),
         ...await imagePayloadIssues(draftId, repairedSnapshot ? imagePayload(repairedSnapshot) : undefined)];
       if (options.signal?.aborted) issues.push("복구 실행이 취소되었습니다.");
       if (JSON.stringify(snapshot(draftId)) !== JSON.stringify(repairedSnapshot)) issues.push("검사 중 원고가 변경되었습니다.");
@@ -269,54 +159,31 @@ export async function recoverDraft(
   if (forced) {
     if (!isRecoveryCause(forced.cause)) return finish("held", ["알 수 없는 복구 원인입니다."]);
     cause = forced.cause;
-  } else if (!record) cause = "evidence_missing";
-  else if (record.collection.status !== "ready") cause = "source_gap";
-  else if (record.expiresAt && at.getTime() >= Date.parse(record.expiresAt)) cause = "evidence_stale";
-  else if (record.gaps.length || record.binding.contentHash !== evidenceContentHash(current.title, current.bodyMd) ||
-      record.binding.topicKey !== evidenceTopicKey(original.topic) || !current.bodyMd.trim() || !current.title.trim()) cause = "binding_failed";
+  } else if (!current.bodyMd.trim() || !current.title.trim()) cause = "write_failed";
   else if (contentProhibitionIssues(current.title, current.bodyMd).length) cause = "prohibited_content";
-  else if (initialIssues.length) cause = "binding_failed";
   else cause = "images_missing";
   if (["input_changed", "record_invalid"].includes(cause)) return finish("held", forced?.reasons ?? ["원고를 직접 확인해야 합니다."]);
-  let key = recoveryHash([
+  const key = recoveryHash([
     original.topic.id,
     original.topic.title, original.topic.keyword, original.topic.category, context?.brief ?? null,
     current.bodyMd.trim() ? current.title : "", current.bodyMd.trim() ? current.bodyMd : "",
     original.schedules.filter((s) => s.draft_id === draftId && ["pending", "failed"].includes(s.status)).map((s) => s.scheduled_at),
-    record?.expiresAt && at.getTime() >= Date.parse(record.expiresAt) ? record.expiresAt : null,
+    // 원문 만료 시각이 있던 자리다. 대부분 null이었으므로 그대로 두어 기존 세션의 소진 횟수를 이어받는다.
+    null,
   ]);
-  const recheck = originalChoices.evidenceRecheck as EvidenceRecheck | undefined;
-  if (recheck !== undefined) {
-    // 바뀐 질문·본문·수집 기록은 새 입력 키로 우회하지 않는다. 서버에 저장된 실제 재확인만 허용한다.
-    try {
-      const session = recheck && typeof recheck.inputKey === "string" ? readRecoverySession(recheck.inputKey) : undefined;
-      const expected = session && record && recheckBinding(original, session, record.collection, at);
-      if (!expected || recoveryHash(recheck) !== recoveryHash(expected) || options.force || options.collection ||
-          (pending?.collection !== undefined && recoveryHash(pending.collection) !== recheck.collectionHash)) {
-        return finish("held", ["원문 재확인 기록이 현재 원고·질문·복구 입력과 일치하지 않습니다."]);
-      }
-      key = recheck.inputKey;
-    } catch { return finish("held", ["원문 재확인 기록을 확인할 수 없습니다."]); }
-  }
   // 추가된 교정·복구 진단은 재작성 입력이 아니다. 진행 중 CAS는 여전히 전체 스냅샷을 대조한다.
   const cacheRevision = recoveryHash([
     current.title, current.bodyMd, current.tags, current.metaDescription,
     original.topic.id, original.topic.title, original.topic.keyword, original.topic.category, original.topic.difficulty,
     original.topic.topic_intent, original.topic.topic_cluster, original.topic.suggestion_reason, context?.brief ?? null,
-    record, forced ? [forced.cause, options.collection ?? (isDraftEvidence(pending?.collection) ? pending.collection : null)] : null,
+    forced?.cause ?? null,
     previousImages, planned,
   ]);
   const priorSession = readRecoverySession(key);
   let resumeOnly = false;
-  let revalidatedCollect = false;
   if (priorSession) {
     const priorSummary = recoverySummary(priorSession);
     resumeOnly = !priorSummary.active && (priorSummary.exhausted || priorSummary.disabled);
-    revalidatedCollect = !!recheck && !priorSession.owner_token && priorSession.status === "held" && priorSummary.exhausted &&
-      JSON.parse(priorSession.cache_json).blockedAction === "collect" &&
-      priorSummary.attempts.some((attempt) => attempt.action === "collect") &&
-      priorSummary.remaining.write > 0 && priorSummary.remaining.images > 0;
-    if (revalidatedCollect) resumeOnly = false;
     const cached = JSON.parse(priorSession.cache_json) as { revision?: string; candidate?: RecoveryCandidate; images?: BodyImagesPayload };
     if (priorSession.status === "held" && !priorSession.owner_token && resumeOnly &&
         !(cached.revision === cacheRevision && cached.candidate && typeof cached.candidate.title === "string" &&
@@ -329,7 +196,7 @@ export async function recoverDraft(
   }
   const budget = options.budget ?? createRecoveryBudget(intSetting("recovery_per_run"));
   if (!budget.used.has(key) && budget.remaining <= 0) return finish("deferred", ["이번 실행의 자동 복구 상한에 도달했습니다."]);
-  const imageLease = tryAcquireDraftImageLock(draftId, "원문 및 원고 복구");
+  const imageLease = tryAcquireDraftImageLock(draftId, "원고 복구");
   if (!imageLease) return finish("deferred", ["이미지 작업이 끝나기를 기다립니다."]);
   let session: ReturnType<typeof claimRecovery>;
   try { session = claimRecovery(key, draftId, original.topic.id, original); }
@@ -343,12 +210,8 @@ export async function recoverDraft(
   let reasons = forced?.reasons ?? initialIssues;
   const attempts = JSON.parse(session.attempts_json) as RecoveryAttempt[];
   const used = (action: RecoveryAction) => attempts.filter((item) => item.action === action).length;
-  let cache = JSON.parse(session.cache_json) as { revision?: string; collection?: DraftEvidence; candidate?: RecoveryCandidate; images?: BodyImagesPayload; blockedAction?: RecoveryAction };
+  let cache = JSON.parse(session.cache_json) as { revision?: string; candidate?: RecoveryCandidate; images?: BodyImagesPayload; blockedAction?: RecoveryAction };
   if (cache.revision !== cacheRevision) cache = { revision: cacheRevision, ...(resumeOnly ? { blockedAction: cache.blockedAction } : {}) };
-  if (revalidatedCollect) {
-    // 수집 차단은 한 번만 해소한다. 이후 작성·이미지 소진을 이 표식으로 다시 열지 않는다.
-    cache = { revision: cacheRevision, collection: record!.collection, blockedAction: "write" };
-  }
   const assertUnchanged = () => {
     try { assertRecoveryOwner(session); }
     catch { throw new RecoveryStopped("복구 실행 권한이 만료되거나 다른 실행으로 바뀌었습니다."); }
@@ -370,11 +233,10 @@ export async function recoverDraft(
     consumeBudget();
     const attempt: RecoveryAttempt = { phase, action: phase, cause, outcome: "running", attempt: used(phase) + 1, startedAt: kstStamp(), reasons: [...reasons] };
     attempts.push(attempt);
-    if (recheck) cache.blockedAction = phase;
     const timeout = intSetting("recovery_attempt_timeout_min") * 60_000;
     session.lease_until = recoveryLeaseUntil();
     save();
-    try { options.onStep?.(`${phase === "collect" ? "원문 재탐색" : phase === "write" ? "원고 재작성" : "이미지 보완"} ${attempt.attempt}회차`); }
+    try { options.onStep?.(`${phase === "write" ? "원고 재작성" : "이미지 보완"} ${attempt.attempt}회차`); }
     catch { /* 진행 표시 실패가 예약한 복구 횟수나 실제 작업을 바꾸지는 않는다. */ }
     let rejectStop: (error: Error) => void = () => {};
     const stopped = new Promise<never>((_, reject) => { rejectStop = reject; });
@@ -429,29 +291,18 @@ export async function recoverDraft(
       try { save(); } catch { /* 실행 권한이 사라진 이력은 새 소유자가 보존한다. */ }
     }
   };
-  const fresh = (value: DraftEvidence | undefined): boolean => !!value && isDraftEvidence(value) && value.status === "ready" &&
-    Date.parse(value.collectedAt) <= Math.min(Date.now(), at.getTime()) &&
-    (!value.timeSensitive || Date.parse(value.collectedAt) + intSetting("draft_staleness_days") * 86_400_000 > at.getTime()) &&
-    value.request.title === original.topic.title && value.request.keyword === original.topic.keyword && value.request.category === original.topic.category;
-  const validateCandidate = (value: RecoveryCandidate, collection: DraftEvidence): RecoveryCandidate => {
+  const validateCandidate = (value: RecoveryCandidate): RecoveryCandidate => {
     if (!value || ![value.title, value.bodyMd, value.tags, value.metaDescription, value.choices].every((field) => typeof field === "string") || !value.title.trim() || !value.bodyMd.trim()) {
       throw new Error("재작성 후보의 제목·본문·필드가 유효하지 않습니다.");
     }
     const topic = { title: value.title, keyword: original.topic.keyword, category: original.topic.category,
       recommendation_context: rebindRecommendationTitle(original.topic.recommendation_context, value.title) };
-    if (!value.topic || evidenceTopicKey(value.topic) !== evidenceTopicKey(topic)) throw new Error("재작성 후보가 원래 독자 질문을 변경했습니다.");
-    const choices = objectChoices(value.choices);
-    const candidateRecord = parseEvidenceRecord(value.choices);
-    if (!candidateRecord || JSON.stringify(candidateRecord.collection) !== JSON.stringify(collection)) throw new Error("재작성 후보가 수집한 원문과 다른 근거를 사용했습니다.");
+    const topicKey = (item: RecoveryCandidate["topic"]) => recoveryHash([item.title, item.keyword, item.category, item.recommendation_context ?? null]);
+    if (!value.topic || topicKey(value.topic) !== topicKey(topic)) throw new Error("재작성 후보가 원래 독자 질문을 변경했습니다.");
+    objectChoices(value.choices);
     const prohibited = contentProhibitionIssues(value.title, value.bodyMd);
     if (prohibited.length) throw new RecoveryValidationError("prohibited_content", prohibited);
-    const originalBindingIssues = textIssues(value);
-    if (originalBindingIssues.length) throw new RecoveryValidationError("binding_failed", originalBindingIssues);
-    const checked = { ...value, topic, choices: JSON.stringify({ ...choices,
-      evidence: createEvidenceRecord(collection, value.title, value.bodyMd, topic, candidateRecord.uses, intSetting("draft_staleness_days")) }) };
-    const issues = textIssues(checked);
-    if (issues.length) throw new RecoveryValidationError("binding_failed", issues);
-    return checked;
+    return { ...value, topic };
   };
   const install = (candidate: RecoveryCandidate, images: BodyImagesPayload) => {
     const summary = recoverySummary(session);
@@ -461,6 +312,8 @@ export async function recoverDraft(
     // 교정 원문·기존 진단은 재작성 공급자가 덮어쓰지 못한다.
     if (Object.hasOwn(originalChoices, "contentRepair")) choices.contentRepair = originalChoices.contentRepair;
     delete (choices as Record<string, unknown>).recoveryPending;
+    // 예전 원문 근거 기록은 새 원고에 대응하지 않으므로 옮겨 적지 않는다.
+    delete choices.evidence;
     delete choices.evidenceRecheck;
     db().prepare(`UPDATE drafts SET title=?,body_md=?,tags=?,meta_description=?,generation_choices=?,title_candidates=NULL,quality_report=NULL,updated_at=${SQL_NOW} WHERE id=?`)
       .run(candidate.title, candidate.bodyMd, candidate.tags, candidate.metaDescription, JSON.stringify(choices), draftId);
@@ -484,7 +337,7 @@ export async function recoverDraft(
         }
         if (options.signal?.aborted) throw new RecoveryStopped("복구 실행이 취소되었습니다.");
         install(candidate, images);
-        const issues = reviewCompletionIssues(original.topic.id, draftId, at);
+        const issues = reviewCompletionIssues(original.topic.id, draftId);
         if (issues.length) throw new Error(issues.join("\n"));
         if (!commit) throw rollback;
         session.status = "ready"; reasons = []; save();
@@ -495,51 +348,21 @@ export async function recoverDraft(
     assertUnchanged();
     archiveRecovery(session, draftId, original, (previousImages?.images ?? []).flatMap((image) => image.imageUrl ? [image.imageUrl] : []));
     assertUnchanged();
-    let collection = cache.collection ?? options.collection ?? (isDraftEvidence(pending?.collection) ? pending.collection : undefined) ?? record?.collection;
-    if (collection && isDraftEvidence(collection)) { cache.collection = collection; save(); }
     let candidate: RecoveryCandidate | undefined;
     if (!resumeOnly && !forced && initialIssues.length === 0) candidate = current;
-    if (cache.candidate && collection) {
-      try { candidate = validateCandidate(cache.candidate, collection); } catch { delete cache.candidate; delete cache.images; }
+    if (cache.candidate) {
+      try { candidate = validateCandidate(cache.candidate); } catch { delete cache.candidate; delete cache.images; }
     }
-    while (!resumeOnly && !candidate && !fresh(collection) && used("collect") < limits.collect) {
+    while (!resumeOnly && !candidate && used("write") < limits.write) {
       try {
-        collection = await action("collect", async (signal, attempt) => {
-          const input = { title: original.topic.title, keyword: original.topic.keyword, category: original.topic.category,
-            brief: context?.brief, signal, sourceUrls: record?.collection.sources.map((source) => source.url),
-            recovery: { attempt, missingRequirements: collection?.requirements.filter((item) => item.status !== "available").map((item) => item.text) ?? context?.brief.evidenceNeeded ?? [], previous: collection } };
-          const value = await (deps.collect ?? collectDraftEvidence)(input, { limits: readEvidenceLimits(intSetting) });
+        candidate = await action("write", async (signal) => {
+          const write = deps.write ?? (await import("./recovery-candidate")).generateRecoveryCandidate;
+          const value = await write({ topic: original.topic, previous: { title: current.title, bodyMd: current.bodyMd }, feedback: { cause, reasons }, signal });
           signal.throwIfAborted();
-          assertUnchanged();
-          if (!isDraftEvidence(value)) throw new Error("수집한 원문 근거 계약이 유효하지 않습니다.");
-          cache.collection = value; collection = value;
-          if (!fresh(value)) throw new RecoveryValidationError("source_gap", ["필수 원문을 확보하지 못했습니다.", ...value.requirements.filter((item) => item.status !== "available").map((item) => item.text), ...value.failures.map((item) => item.message)]);
-          return value;
+          return validateCandidate(value);
         });
+        cache.candidate = candidate; save();
       } catch (error) { if (error instanceof RecoveryConflict || error instanceof RecoveryStopped) throw error; }
-    }
-    if (!resumeOnly && !candidate && collection && fresh(collection)) {
-      // 유효했던 연결만 같은 본문에서 재확인한다. 미기록·변경 바인딩은 새 작성자를 거친다.
-      if (!forced && cause === "evidence_stale" && record && record.gaps.length === 0 &&
-          createEvidenceRecord(record.collection, current.title, current.bodyMd, current.topic, record.uses, intSetting("draft_staleness_days")).gaps.length === 0 &&
-          record.binding.contentHash === evidenceContentHash(current.title, current.bodyMd) && record.binding.topicKey === evidenceTopicKey(original.topic)) {
-        const refreshed = { ...current, choices: JSON.stringify({ ...originalChoices,
-          evidence: createEvidenceRecord(collection, current.title, current.bodyMd, current.topic, record.uses, intSetting("draft_staleness_days")) }) };
-        const refreshIssues = textIssues(refreshed);
-        if (!refreshIssues.length) candidate = refreshed;
-        else { cause = "binding_failed"; reasons = refreshIssues; }
-      }
-      while (!candidate && used("write") < limits.write) {
-        try {
-          candidate = await action("write", async (signal) => {
-            const write = deps.write ?? (await import("./recovery-candidate")).generateRecoveryCandidate;
-            const value = await write({ topic: original.topic, evidence: collection!, previous: { title: current.title, bodyMd: current.bodyMd }, feedback: { cause, reasons }, signal });
-            signal.throwIfAborted();
-            return validateCandidate(value, collection!);
-          });
-          cache.candidate = candidate; cache.collection = collection; save();
-        } catch (error) { if (error instanceof RecoveryConflict || error instanceof RecoveryStopped) throw error; }
-      }
     }
     if (candidate) {
       cache.candidate = candidate; save();
@@ -614,7 +437,7 @@ export async function recoverDraft(
       }
     }
     // 완료 재개 실패를 다른 단계의 새 예산으로 바꾸지 않는다. 다음 호출도 같은 소진 경계를 지킨다.
-    if (!resumeOnly) cache.blockedAction = candidate ? "images" : fresh(collection) ? "write" : "collect";
+    if (!resumeOnly) cache.blockedAction = candidate ? "images" : "write";
     reasons = [...reasons, "이 원고의 자동 복구 시도 상한에 도달했거나 필요한 단계가 꺼져 있습니다."];
     db().transaction(() => {
       assertUnchanged(); session.status = "held"; save();

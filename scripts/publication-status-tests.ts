@@ -31,7 +31,6 @@ export async function runPublicationStatusTests(): Promise<void> {
   assert.equal(await fs.realpath(conn.name), database);
   const { SQL_NOW } = await import("../src/lib/kst");
   const { CATEGORY_OPTIONS } = await import("../src/lib/anthropic");
-  const { attachEvidenceForFixture } = await import("./evidence-fixture-store");
   const { setSetting } = await import("../src/lib/settings-store");
   const { runScheduledRegistrations } = await import("../src/lib/naver-worker");
   const { startPublishJob, cancelPublishJob, runningPublishJob, publishSseResponse } = await import("../src/lib/publish-job");
@@ -70,7 +69,6 @@ export async function runPublicationStatusTests(): Promise<void> {
       const draftId = Number(conn.prepare(`INSERT INTO drafts(topic_id,title,body_md,tags,meta_description,tistory_category,generated_at,updated_at)
         VALUES (?,'예금 조건 확인','예금의 적용 금리는 가입 시점의 약관에서 확인한다.','','',?,${SQL_NOW},${SQL_NOW})`)
         .run(topicId, CATEGORY_OPTIONS[0]).lastInsertRowid);
-      attachEvidenceForFixture(draftId);
       const imageDir = path.join(root, "thumbnails", String(draftId));
       for (const dir of [path.join(root, "thumbnails"), imageDir]) {
         if (!await fs.stat(dir).catch(() => null)) { await fs.mkdir(dir); createdDirs.push(dir); }

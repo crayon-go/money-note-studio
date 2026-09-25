@@ -688,7 +688,7 @@ export default function HomeClient({
     const state: CreatingState = {
       topicId,
       draftId: null,
-      phase: "evidence",
+      phase: "preparing",
       abort,
       startedAt: now0,
       outputTokens: 0,
@@ -729,7 +729,7 @@ export default function HomeClient({
       }
 
       let draftCancelled = false;
-      let evidenceHold: string[] | null = null;
+      let heldReasons: string[] | null = null;
       let imagesReady = false;
       let terminalSeen = false;
       try { await consumeSseResponse(res, async ({ type, data }) => {
@@ -760,7 +760,7 @@ export default function HomeClient({
           const outcome = data as { draft_id: number; held?: boolean; reasons?: string[]; imagesReady?: boolean };
           draftIdForThumbs = outcome.draft_id;
           imagesReady = outcome.imagesReady === true;
-          if (outcome.held) evidenceHold = outcome.reasons ?? ["현재 원고의 확인이 필요합니다."];
+          if (outcome.held) heldReasons = outcome.reasons ?? ["현재 원고의 확인이 필요합니다."];
           return false;
         } else if (type === "error") {
           terminalSeen = true;
@@ -777,8 +777,8 @@ export default function HomeClient({
       }
       if (!terminalSeen) throw new ObservationError("작성 종료 응답을 받지 못했습니다. 서버 작업을 다시 조회합니다.");
       if (draftCancelled) return "skipped";
-      if (evidenceHold) {
-        if (!opts?.silent) setNotice({ tone: "warn", title: "이 글은 확인 보류 상태입니다", lines: evidenceHold });
+      if (heldReasons) {
+        if (!opts?.silent) setNotice({ tone: "warn", title: "이 글은 확인 보류 상태입니다", lines: heldReasons });
         await fetchTopics();
         return "held";
       }

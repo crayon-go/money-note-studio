@@ -16,7 +16,6 @@ import { startPublishJob } from "../src/lib/publish-job";
 import { removeJob, waitForJobFinal } from "../src/lib/job-registry";
 import { revertScheduledTopics } from "../src/lib/schedule-revert";
 import { currentNaverOperation } from "../src/lib/naver-operation-lock";
-import { attachEvidenceForFixture } from "./evidence-fixture-store";
 import { getSetting, setSetting } from "../src/lib/settings-store";
 import { TINY_PNG } from "./image-fixture";
 
@@ -67,7 +66,6 @@ export async function testContentPublicationGate() {
   const draftId = Number(conn.prepare(
     `INSERT INTO drafts (topic_id, title, body_md, generated_at, updated_at) VALUES (?, '금융 설명', '안전한 설명이다.', ${SQL_NOW}, ${SQL_NOW})`
   ).run(topicId).lastInsertRowid);
-  attachEvidenceForFixture(draftId);
   const imageDir = dataPath("thumbnails", String(draftId));
   await fs.mkdir(imageDir, { recursive: true });
   await fs.writeFile(path.join(imageDir, "gate.jpg"), TINY_PNG);
@@ -77,7 +75,6 @@ export async function testContentPublicationGate() {
   // 각 금지 표현을 독립적으로 검사하는 픽스처 교체이며 사용자 편집 경로가 아니다.
   const setBody = (body: string) => {
     conn.prepare("UPDATE drafts SET body_md = ? WHERE id = ?").run(body, draftId);
-    attachEvidenceForFixture(draftId);
   };
   const setStatus = (status: string) => conn.prepare("UPDATE topics SET status = ? WHERE id = ?").run(status, topicId);
   const status = () => (conn.prepare("SELECT status FROM topics WHERE id = ?").get(topicId) as { status: string }).status;
@@ -107,7 +104,6 @@ export async function testContentPublicationGate() {
     assert.equal(status(), "review_done");
     // 구버전 검토 완료 글도 이 원고만 보류하고 전체 작업은 요약으로 종료한다.
     conn.prepare("UPDATE drafts SET title = '확실한 수익을 준다.' WHERE id = ?").run(draftId);
-    attachEvidenceForFixture(draftId);
     assert.ok(reviewCompletionIssues(topicId).some((reason) => reason.startsWith("제목:")));
     conn.prepare("UPDATE drafts SET title = '금융 설명' WHERE id = ?").run(draftId);
     setBody("확실한 수익을 준다.");
@@ -123,7 +119,6 @@ export async function testContentPublicationGate() {
     const newerId = Number(conn.prepare(
       `INSERT INTO drafts (topic_id, title, body_md, generated_at, updated_at) VALUES (?, '새 원고', '안전한 설명이다.', ${SQL_NOW}, ${SQL_NOW})`
     ).run(topicId).lastInsertRowid);
-    attachEvidenceForFixture(newerId);
     conn.prepare(`INSERT INTO publish_schedules (draft_id, scheduled_at, slot_kind, status, created_at)
       VALUES (?, '2030-01-01 10:00:00', 'morning', 'pending', ${SQL_NOW})`).run(draftId);
     const response = await preflight();

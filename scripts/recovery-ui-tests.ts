@@ -52,14 +52,14 @@ export async function runRecoveryUiTests(): Promise<void> {
   const { RecoveryPanel, editableDraftKey } = editorFunctions(source);
   const summary: RecoverySummary = {
     inputKey: "a".repeat(64), archivePath: `content-recoveries/${"a".repeat(64)}`,
-    status: "held", disabled: false, exhausted: true, remaining: { collect: 0, write: 1, images: 2 },
-    reasons: ["공식 자료를 확보하지 못했습니다."],
-    attempts: [{ phase: "collect", action: "collect", cause: "source_gap", outcome: "failed", attempt: 1,
-      startedAt: "2026-09-20 09:00:00", finishedAt: "2026-09-20 09:00:01", reasons: ["자료 응답 없음"] }],
+    status: "held", disabled: false, exhausted: true, remaining: { write: 0, images: 2 },
+    reasons: ["복구 작가 응답이 비어 있었습니다."],
+    attempts: [{ phase: "write", action: "write", cause: "write_failed", outcome: "failed", attempt: 1,
+      startedAt: "2026-09-20 09:00:00", finishedAt: "2026-09-20 09:00:01", reasons: ["작가 응답 없음"] }],
   };
   const props = { summary, dirty: false, busy: false, disabled: false, locked: false, onRecover() {}, message: null, error: null };
   const html = renderToStaticMarkup(createElement(RecoveryPanel, props));
-  for (const text of ["복구 시도 소진", "원문 수집", "1회 사용 / 0회 남음", "필수 원문 부족", "자료 응답 없음",
+  for (const text of ["복구 시도 소진", "원고 재작성", "1회 사용 / 0회 남음", "원고 작성 실패", "작가 응답 없음",
     summary.reasons[0], summary.archivePath, "자동 복구 실행", "횟수를 초기화하지 않습니다", "예약 등록이나 발행을 실행하지 않습니다"]) {
     assert.ok(html.includes(text), `복구 패널 표시 누락: ${text}`);
   }
@@ -91,7 +91,7 @@ export async function runRecoveryUiTests(): Promise<void> {
     topic: { ...topic, recoverySummary }, creating: null, now: 0, isNew: false, selected: false, publishProgress: null,
     onGenerate() {}, onCancel() {}, onRevertScheduled() {},
   }));
-  assert.match(renderCard(summary), /필수 원문 부족 · 마지막 조치: 원문 수집/);
+  assert.match(renderCard(summary), /원고 작성 실패 · 마지막 조치: 원고 재작성/);
   assert.match(renderCard(summary), /추천 근거 미기록/);
   assert.match(renderCard(summary), /1회 사용 \/ 0회 남음/);
   assert.doesNotMatch(renderCard(), /복구 보류|복구 시도 소진|마지막 조치/);
@@ -103,7 +103,7 @@ export async function runRecoveryUiTests(): Promise<void> {
   // 실제 핸들러를 모의 fetch로 실행해 재조회와 대기 중 편집 보존을 함께 확인한다.
   for (const changed of [false, true]) {
     const captured = { id: 1, title: "이전 제목", body_md: "이전 본문", tags: "", meta_description: "",
-      tistory_category: "금융", revision: "before", topic_status: "review", evidence_locked: 0 };
+      tistory_category: "금융", revision: "before", topic_status: "review", registration_locked: 0 };
     const latest = { ...captured, title: "복구 제목", body_md: "복구 본문", revision: "after", recoverySummary: summary };
     let current = { ...captured };
     let savedContent = editableDraftKey(captured);
@@ -113,7 +113,7 @@ export async function runRecoveryUiTests(): Promise<void> {
     const calls: string[] = [];
     const functions = editorFunctions(source, {
       id: "1", draft: captured, savedContent, recovering: false, saving: false, completing: false,
-      recheckingEvidence: false, imgGenerating: false, imgRegen: new Set(),
+      imgGenerating: false, imgRegen: new Set(),
       setRecovering: (value: boolean) => { busy = value; }, setRecoveryMessage() {},
       setRecoveryError: (value: unknown) => { error = value; }, setImageError() {}, setImageQuality() {},
       setImages: (value: unknown) => { images = value; },

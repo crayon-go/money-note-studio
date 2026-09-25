@@ -2,8 +2,6 @@ import { db, type BodyImagesPayload, type TopicStatus } from "./db";
 import { imageSlotsForBody } from "./markdown";
 import { dataPath } from "./data-path";
 import { contentProhibitionIssues } from "./content-prohibitions";
-import { evidenceIssuesForDraft } from "./draft-evidence-record";
-import { parseKstStamp } from "./kst";
 import { recoveryImageSourceKey } from "./recovery-model";
 import { imagePayloadIssues } from "./draft-image-integrity";
 import fs from "node:fs";
@@ -38,7 +36,7 @@ export function canTransitionTopicStatus(from: TopicStatus, to: TopicStatus): bo
   return from === to || ALLOWED_TRANSITIONS[from].includes(to);
 }
 
-export function reviewCompletionIssues(topicId: number, draftId?: number, at?: Date): string[] {
+export function reviewCompletionIssues(topicId: number, draftId?: number): string[] {
   const row = db()
     .prepare(
        `SELECT d.id AS draft_id, d.title, d.body_md, d.generation_choices, dbi.payload AS images_payload
@@ -64,7 +62,6 @@ export function reviewCompletionIssues(topicId: number, draftId?: number, at?: D
   const issues = contentProhibitionIssues(row.title, row.body_md);
   const choices = parseJson<{ recoveryPending?: unknown }>(row.generation_choices);
   if (choices?.recoveryPending) issues.push("차단 원인에 대한 자동 복구가 대기 중입니다.");
-  issues.push(...draftEvidenceIssues(row.draft_id, at));
   if (!row.title?.trim()) issues.push("초안 제목이 비어 있습니다.");
   if (!row.body_md?.trim()) issues.push("초안 본문이 비어 있습니다.");
 
@@ -110,30 +107,14 @@ export async function draftImageIntegrityIssues(draftId: number): Promise<string
   return issues;
 }
 
-export async function reviewCompletionIssuesAsync(topicId: number, draftId?: number, at?: Date): Promise<string[]> {
+export async function reviewCompletionIssuesAsync(topicId: number, draftId?: number): Promise<string[]> {
   const current = () => db().prepare("SELECT id FROM drafts WHERE topic_id=? ORDER BY id DESC LIMIT 1")
     .get(topicId) as { id: number } | undefined;
   const id = draftId ?? current()?.id;
   if (id === undefined) return ["초안이 없습니다."];
   const files = await draftImageIntegrityIssues(id);
   if (draftId === undefined && current()?.id !== id) files.push("검사 중 새 초안이 생겼습니다. 다시 확인해 주세요.");
-  return [...new Set([...reviewCompletionIssues(topicId, id, at), ...files])];
-}
-
-// 조회만 한다. 기존 예약은 최신 초안이 아니라 등록할 draft_id와 예정 공개 시각으로 검사한다.
-export function draftEvidenceIssues(draftId: number, at?: Date): string[] {
-  const row = db().prepare(`SELECT d.title, d.body_md, d.generation_choices,
-    t.title AS topic_title, t.keyword, t.category, t.recommendation_context,
-    (SELECT scheduled_at FROM publish_schedules WHERE draft_id=d.id AND status='pending') AS scheduled_at
-    FROM drafts d JOIN topics t ON t.id=d.topic_id WHERE d.id=?`).get(draftId) as {
-      title: string | null; body_md: string | null; generation_choices: string | null;
-      topic_title: string; keyword: string | null; category: string; recommendation_context: string | null;
-      scheduled_at: string | null;
-    } | undefined;
-  if (!row) return ["초안이 없습니다."];
-  return evidenceIssuesForDraft({ title: row.title, bodyMd: row.body_md, generationChoices: row.generation_choices,
-    topic: { title: row.topic_title, keyword: row.keyword, category: row.category, recommendation_context: row.recommendation_context },
-    at: at ?? (row.scheduled_at ? parseKstStamp(row.scheduled_at) : undefined) });
+  return [...new Set([...reviewCompletionIssues(topicId, id), ...files])];
 }
 
 function imageFileExists(url: string, draftId: number): boolean {

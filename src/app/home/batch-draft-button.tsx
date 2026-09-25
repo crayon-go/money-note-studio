@@ -50,7 +50,7 @@ export function BatchDraftButton({
           aria-live="polite"
         >
           <div className="truncate font-semibold text-ink">생성 중: {progress.currentTitle}</div>
-          <div className="mt-0.5 text-ink-mid">원문 확인 후 작성·제목 선정·이미지 준비로 진행합니다. 해결되지 않은 문제는 해당 글만 이유와 함께 보류합니다.</div>
+          <div className="mt-0.5 text-ink-mid">작성·제목 선정·이미지 준비로 진행합니다. 해결되지 않은 문제는 해당 글만 이유와 함께 보류합니다.</div>
         </div>
       )}
     </div>

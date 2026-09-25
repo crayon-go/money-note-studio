@@ -35,41 +35,6 @@ export interface TopicSuggestion {
   brief: EditorialBrief;
 }
 
-const OFFICIAL_DOCUMENT_INSTITUTIONS = [
-  "한국은행", "금융감독원", "금융위원회", "국세청", "국가법령정보센터", "예금보험공사",
-  "대한민국 정책브리핑", "정책브리핑", "국토교통부", "K-Startup", "한국거래소", "은행연합회",
-  "한국주택금융공사", "주택금융공사", "주택도시보증공사", "청약홈", "기획재정부", "통계청",
-  "고용노동부", "고용24", "농림축산식품부", "한국부동산원", "금융투자협회", "일본거래소그룹",
-  "닛케이지수", "Nikkei Indexes",
-] as const;
-
-/** 새 추천 후보에만 적용한다. 저장된 과거 브리프의 파싱 계약은 바꾸지 않는다. */
-export function editorialBriefStaticIssues(brief: EditorialBrief): string[] {
-  const issues: string[] = [];
-  for (const needed of brief.evidenceNeeded) {
-    const institutions = OFFICIAL_DOCUMENT_INSTITUTIONS.filter((name) =>
-      needed.toLowerCase().includes(name.toLowerCase()));
-    if (!institutions.length) {
-      issues.push(`확인 자료에 공식 기관명이 없습니다: ${needed}`);
-      continue;
-    }
-    const distinct = new Set(institutions.filter((name) =>
-      !institutions.some((other) => other !== name && other.includes(name))));
-    if (distinct.size > 1) issues.push(`확인 자료 한 항목에는 공식 기관 하나만 지정해야 합니다: ${needed}`);
-    if (!/(?:법|시행령|시행규칙|고시|공고|보도자료|통계|보고서|백서|회의록|의결문|결정문|공시|지침|매뉴얼|안내|가이드|FAQ|자료집|원문)/i.test(needed)) {
-      issues.push(`확인 자료의 문서 종류나 이름이 없습니다: ${needed}`);
-    }
-    if (/해당\s*(?:기관|부처|공고|문서|자료|안내)|관계\s*(?:기관|부처)|관련\s*(?:기관|부처)(?![가-힣])/.test(needed)) {
-      issues.push(`확인 자료에 이름 없는 기관이나 문서가 포함되어 있습니다: ${needed}`);
-    }
-    const documentParts = needed.match(/(?:법|시행령|시행규칙|고시|공고|보도자료|통계|보고서|백서|회의록|의결문|결정문|공시|지침|매뉴얼|안내|가이드|FAQ|자료집|원문)/gi) ?? [];
-    if (documentParts.length > 1 && /(?:및|·|와|과)/.test(needed)) {
-      issues.push(`확인 자료 한 항목에 여러 문서를 묶지 마세요: ${needed}`);
-    }
-  }
-  return [...new Set(issues)];
-}
-
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -85,7 +50,7 @@ function texts(value: unknown, allowEmpty = false): value is string[] {
 export function isEditorialBrief(value: unknown): value is EditorialBrief {
   if (!record(value) || !["search", "news"].includes(value.kind as string) ||
       !text(value.reader) || !text(value.question) || !texts(value.answerScope) ||
-      !texts(value.exclude, true) || !texts(value.evidenceNeeded) ||
+      !texts(value.exclude, true) || !texts(value.evidenceNeeded, true) ||
       Object.keys(value).some((key) => !["kind", "reader", "question", "answerScope", "exclude", "evidenceNeeded", "followUp"].includes(key))) return false;
   if (!("followUp" in value)) return true;
   const follow = value.followUp;
@@ -179,9 +144,9 @@ export const EDITORIAL_BRIEF_OUTPUT = `<topic>
   <category>청약·분양</category>
   <difficulty>1</difficulty>
   <rationale>독자가 결정 전에 확인할 사항</rationale>
-  <brief>{"kind":"search","reader":"청약통장 해지를 고민하는 가입자","question":"청약통장을 해지하면 납입 이력은 어떻게 되는가?","answerScope":["해지 후 납입 이력 처리","재가입 시 인정 범위"],"exclude":["주택 가격 전망"],"evidenceNeeded":["청약홈 주택청약종합저축 해지 안내"]}</brief>
+  <brief>{"kind":"search","reader":"청약통장 해지를 고민하는 가입자","question":"청약통장을 해지하면 납입 이력은 어떻게 되는가?","answerScope":["해지 후 납입 이력 처리","재가입 시 인정 범위"],"exclude":["주택 가격 전망"],"evidenceNeeded":["해지 후 재가입 시 납입 인정 기준"]}</brief>
 </topic>
-brief는 version 없는 JSON 객체다. kind는 search 또는 news, reader·question은 비어 있지 않은 문자열, answerScope·evidenceNeeded는 비어 있지 않은 문자열 배열, exclude는 문자열 배열(빈 배열 허용)이다. evidenceNeeded 각 항목은 공식 기관 하나와 식별 가능한 문서 하나를 적고 여러 기관·문서를 묶거나 이름 없는 '해당 기관'·'해당 공고'를 쓰지 않는다.
+brief는 version 없는 JSON 객체다. kind는 search 또는 news, reader·question은 비어 있지 않은 문자열, answerScope는 비어 있지 않은 문자열 배열, exclude·evidenceNeeded는 문자열 배열(빈 배열 허용)이다. evidenceNeeded는 글을 쓰며 기준 시점을 밝히거나 단정을 피해야 할 값의 메모다. 기관 이름이나 문서 제목을 채울 의무는 없다.
 question에는 keyword의 구체적인 소재를 명시한다. 금융 일반어·날짜·독자만 겹치는 것은 안 된다.
 후속 글이면 followUp: {"previousTopicId":발행된 기존 주제 ID,"changedAnswer":"달라졌다고 보는 답변과 확인할 근거","sourceUrl":원문 URL 또는 null}을 추가한다. URL이나 변경 주장 자체는 검증이 아니다.`;
 
@@ -189,11 +154,11 @@ export function buildEditorialBriefPrompt(brief: EditorialBrief): string {
   if (!isEditorialBrief(brief)) throw new Error("편집 브리프 필드가 유효하지 않습니다.");
   return `[편집 브리프: 독자 질문 우선]
 ${JSON.stringify(brief, null, 2)}
-이 브리프는 작성 계획이며 검증된 사실이 아니다. answerScope는 답할 범위, evidenceNeeded는 확인해야 할 자료이지 확보·검증한 근거가 아니다.
+이 브리프는 작성 계획이며 검증된 사실이 아니다. answerScope는 답할 범위, evidenceNeeded는 기준 시점을 밝히거나 단정을 피해야 할 값의 메모이지 확인한 근거가 아니다.
 독자 질문·답변 범위·제외 범위가 Blueprint 각도·서술 방향·카테고리의 일반 지시보다 우선한다. 관련 뉴스로 독자 질문을 대체하지 않는다.
 ${brief.kind === "search"
     ? "검색형은 독자의 상황과 질문에서 시작한다. 현재 날짜나 최신 사건 도입을 강제하지 않으며, 질문과 무관한 뉴스를 끌어오지 않는다."
     : "뉴스형은 확인된 사건과 그 의미에서 시작하되, 날짜·사건·수치를 지어내지 않는다. 확인할 수 없는 사건은 단정하지 않는다."}
-followUp.changedAnswer는 출처 원문을 확인하기 전에는 미검증 주장이다. sourceUrl이 있다는 이유만으로 답변이 바뀌었다고 단정하지 않는다.
-확보한 자료가 질문에 답하지 못하면 확인되지 않은 내용을 만들지 말고 확인 한계를 밝힌다.`;
+followUp.changedAnswer는 미검증 주장이다. sourceUrl이 있다는 이유만으로 답변이 바뀌었다고 단정하지 않는다.
+확실하지 않은 내용은 만들지 말고 기준 시점과 확인할 곳을 밝힌다.`;
 }

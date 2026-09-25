@@ -8,8 +8,7 @@ import {
 } from "./content-studio";
 import { dataPath } from "./data-path";
 import { db } from "./db";
-import { buildEvidencePrompt, collectDraftEvidence, readEvidenceLimits, type DraftEvidence } from "./draft-evidence";
-import { appendEvidenceCitations, createEvidenceRecord, evidenceContentHash, evidenceIssuesForDraft, evidenceTopicKey, parseEvidenceRecord } from "./draft-evidence-record";
+import { draftContentHash } from "./content-hash";
 import { intSetting } from "./settings";
 import { recoverDraft, createRecoveryBudget, readKnownRecoveryCauses, buildRecoveryPreventionPrompt, type RecoveryBudget } from "./draft-recovery";
 import { contentProhibitionIssues } from "./content-prohibitions";
@@ -57,7 +56,6 @@ interface DraftJSON {
   meta_description: string;
   tags: string[];
   body_md: string;
-  source_uses: unknown;
 }
 
 class DraftInputChangedError extends Error {}
@@ -146,9 +144,6 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
   const draftSnapshot = () => JSON.stringify(conn.prepare(`SELECT d.*, i.payload AS image_payload, i.generated_at AS image_generated_at
     FROM drafts d LEFT JOIN draft_body_images i ON i.draft_id=d.id WHERE d.topic_id=? ORDER BY d.id`).all(topic.id));
   const originalDraftSnapshot = draftSnapshot();
-  const previous = conn.prepare("SELECT generation_choices FROM drafts WHERE topic_id=? ORDER BY id DESC LIMIT 1").get(topic.id) as { generation_choices: string | null } | undefined;
-  const previousEvidence = parseEvidenceRecord(previous?.generation_choices);
-  const reusableSources = previousEvidence?.binding.topicKey === evidenceTopicKey(topic) ? previousEvidence.collection.sources : [];
   const assertCurrentTopic = () => {
     const current = conn.prepare("SELECT title, keyword, category, status, recommendation_context FROM topics WHERE id=?").get(topic.id) as TopicRow | undefined;
     if (!current || current.status !== "drafting" || current.title !== topic.title || current.keyword !== topic.keyword || current.category !== topic.category ||
@@ -213,10 +208,9 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
   const abortController = new AbortController();
   job.meta.abort = abortController;
   const recoveryBudget = options.recoveryBudget ?? createRecoveryBudget(intSetting("recovery_per_run"));
-  let collectedEvidence: DraftEvidence | null = null;
   let writing = false;
 
-  const preserveFailure = (collection: DraftEvidence, cause: RecoveryCause, reasons: string[], candidate?: {
+  const preserveFailure = (cause: RecoveryCause, reasons: string[], candidate?: {
     title: string; bodyMd: string; tags: string; meta: string; choices: string;
   }) => conn.transaction(() => {
     assertCurrentTopic();
@@ -225,9 +219,8 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     const choices = old?.generation_choices ? JSON.parse(old.generation_choices) as Record<string, unknown> : candidate ? JSON.parse(candidate.choices) as Record<string, unknown> : {};
     const title = old?.title ?? candidate?.title ?? topic.title;
     const body = old?.body_md ?? candidate?.bodyMd ?? "";
-    // 실패한 후보가 건강한 기존 원고·근거·이미지를 덮지 않는다. 실패 정보만 별도로 남긴다.
-    if (!choices.evidence) choices.evidence = createEvidenceRecord(collection, title, body, topic, [], intSetting("draft_staleness_days"));
-    choices.recoveryPending = { cause, reasons, collection };
+    // 실패한 후보가 건강한 기존 원고·이미지를 덮지 않는다. 실패 정보만 별도로 남긴다.
+    choices.recoveryPending = { cause, reasons };
     const raw = JSON.stringify(choices);
     let id = old?.id;
     if (id) conn.prepare(`UPDATE drafts SET generation_choices=?,updated_at=${SQL_NOW} WHERE id=?`).run(raw, id);
@@ -237,8 +230,8 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     return id;
   }).immediate();
 
-  const recoverAndFinish = async (draftId: number, collection: DraftEvidence, cause: RecoveryCause, reasons: string[]) => {
-    const result = await (options.recover ?? recoverDraft)(draftId, { collection, force: { cause, reasons }, budget: recoveryBudget,
+  const recoverAndFinish = async (draftId: number, cause: RecoveryCause, reasons: string[]) => {
+    const result = await (options.recover ?? recoverDraft)(draftId, { force: { cause, reasons }, budget: recoveryBudget,
       signal: abortController.signal,
       onStep: (message) => emitProgress(job, "notice", { message: `자동 복구: ${message}`, recovery: true }),
     });
@@ -270,27 +263,6 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       narrativeArchetype: narrativePlan.archetype,
       recentSnapshots: loadRecentDraftTitleIntroSnapshots(conn, 30, topic.id),
     };
-    // 필수 원문을 먼저 찾는다. 뉴스 요약·조회 실패를 일반론으로 바꿔 작성하지 않는다.
-    emitProgress(job, "notice", { message: "독자 질문에 필요한 공식 원문을 확인합니다." });
-    const evidence = await collectDraftEvidence({ title: topic.title, keyword: topic.keyword, category: topic.category,
-      brief, today: new Date(), signal: abortController.signal,
-      sourceUrls: reusableSources.filter((source) => source.excerpts.length > 0).map((source) => source.url),
-      discoveryUrls: reusableSources.filter((source) => source.excerpts.length === 0).map((source) => source.requestedUrl),
-    }, { limits: readEvidenceLimits(intSetting) });
-    collectedEvidence = evidence;
-    abortController.signal.throwIfAborted();
-    if (evidence.status !== "ready") {
-      const reasons = [...evidence.requirements.filter((item) => item.status === "missing").map((item) => `원문 미확보: ${item.text}`), ...evidence.failures.map((item) => item.message)];
-      const draftId = preserveFailure(evidence, "source_gap", reasons);
-      await recoverAndFinish(draftId, evidence, "source_gap", reasons);
-      return;
-    }
-    logOperation({ kind: "draft", status: evidence.failures.length ? "warn" : "progress", topicId: topic.id,
-      message: `필수 원문 구절 확보: 자료 ${evidence.sources.filter((source) => source.excerpts.length > 0).length}건`, detail: { failures: evidence.failures } });
-    // 두 LLM 호출이 **같은 근거 문자열**을 본다. 따로 만들면 도입과 본문이 서로 다른
-    // 수치 집합을 근거로 삼아 글 안에서 숫자가 어긋난다.
-    const evidencePrompt = buildEvidencePrompt(evidence);
-
     let studioSelection: ContentStudioSelection | null = null;
 
     const prevention = buildRecoveryPreventionPrompt(readKnownRecoveryCauses());
@@ -299,7 +271,6 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       blueprint,
       narrativePrompt,
       recentArchetypes,
-      evidence,
       brief
     ) + (prevention ? `\n\n[반복 실패 예방]\n${prevention}` : "");
     // Opus 5.x는 thinking이 기본 on이고 max_tokens는 thinking+본문 합계 상한이다.
@@ -388,24 +359,17 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     writing = false;
     const normalizedBodyMd = normalizeGeneratedMarkdown(parsed.body_md);
     // 먼저 작가 원고를 검사한다. 잘못된 본문을 제목 후보로 포장하거나 도입으로 덮지 않는다.
-    const writerTopic = { ...topic, title: parsed.title,
-      recommendation_context: rebindRecommendationTitle(topic.recommendation_context, parsed.title) };
-    const writerEvidence = createEvidenceRecord(evidence, parsed.title, normalizedBodyMd, writerTopic, parsed.source_uses, intSetting("draft_staleness_days"));
-    const writerChoices = JSON.stringify({ evidence: writerEvidence });
     const writerProhibited = contentProhibitionIssues(parsed.title, normalizedBodyMd);
-    const writerIssues = [...writerProhibited, ...evidenceIssuesForDraft({ title: parsed.title, bodyMd: normalizedBodyMd,
-      topic: writerTopic, generationChoices: writerChoices })];
-    if (writerIssues.length) {
-      const cause: RecoveryCause = writerProhibited.length ? "prohibited_content" : "binding_failed";
-      const draftId = preserveFailure(evidence, cause, writerIssues, { title: parsed.title, bodyMd: normalizedBodyMd,
-        tags: normalizeNaverTags(parsed.tags).join(","), meta: parsed.meta_description, choices: writerChoices });
-      await recoverAndFinish(draftId, evidence, cause, writerIssues);
+    if (writerProhibited.length) {
+      const draftId = preserveFailure("prohibited_content", writerProhibited, { title: parsed.title, bodyMd: normalizedBodyMd,
+        tags: normalizeNaverTags(parsed.tags).join(","), meta: parsed.meta_description, choices: "{}" });
+      await recoverAndFinish(draftId, "prohibited_content", writerProhibited);
       return;
     }
     emitProgress(job, "notice", { phase: "title", message: "완성된 본문에 맞는 제목을 확인합니다. 도입과 본문은 그대로 보존합니다." });
     studioSelection = await generateContentStudioSelection({
       context: { ...studioContext, draft: { title: parsed.title, bodyMd: normalizedBodyMd } },
-      signal: abortController.signal, evidencePrompt,
+      signal: abortController.signal,
     });
     abortController.signal.throwIfAborted();
     if (studioSelection.fallback) {
@@ -414,22 +378,14 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       logOperation({ kind: "draft", status: "warn", message: "본문 기반 제목 후보 미채택", topicId: topic.id, detail: { reason } });
     }
     const finalTitle = studioSelection?.selectedTitle ?? parsed.title;
-    const assembledBody = normalizedBodyMd;
+    const bodyMd = normalizedBodyMd;
     const finalContext = rebindRecommendationTitle(topic.recommendation_context, finalTitle);
-    const finalTopic = { ...topic, title: finalTitle, recommendation_context: finalContext };
-    // 자동 출처 목록이 아니라 실제 본문에서 사용한 문장을 먼저 대조한다.
-    const evidenceRecord = createEvidenceRecord(evidence, finalTitle, assembledBody, finalTopic, parsed.source_uses, intSetting("draft_staleness_days"));
-    const bodyMd = appendEvidenceCitations(assembledBody, evidence, parsed.source_uses);
-    evidenceRecord.binding.contentHash = evidenceContentHash(finalTitle, bodyMd);
-    const generationChoices = JSON.stringify({ ...studioSelection, appliedContentHash: evidenceRecord.binding.contentHash, evidence: evidenceRecord });
-    const evidenceIssues = evidenceIssuesForDraft({ title: finalTitle, bodyMd, topic: finalTopic, generationChoices });
+    const generationChoices = JSON.stringify({ ...studioSelection, appliedContentHash: draftContentHash(finalTitle, bodyMd) });
     const prohibited = contentProhibitionIssues(finalTitle, bodyMd);
-    if (evidenceIssues.length || prohibited.length) {
-      const cause: RecoveryCause = prohibited.length ? "prohibited_content" : "binding_failed";
-      const reasons = [...prohibited, ...evidenceIssues];
-      const draftId = preserveFailure(evidence, cause, reasons, { title: finalTitle, bodyMd,
+    if (prohibited.length) {
+      const draftId = preserveFailure("prohibited_content", prohibited, { title: finalTitle, bodyMd,
         tags: normalizeNaverTags(parsed.tags).join(","), meta: parsed.meta_description, choices: generationChoices });
-      await recoverAndFinish(draftId, evidence, cause, reasons);
+      await recoverAndFinish(draftId, "prohibited_content", prohibited);
       return;
     }
     // 초안 채점을 하지 않는다(content-quality.ts 위쪽 주석). 제목 후보만 만들어 편집
@@ -473,7 +429,7 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
       // '8월 금통위 기준금리 동결 관건은 무엇인가', 초안은 '금통위 기준금리, 기대와 실제 차이'로
       // 갈렸다. 발행되는 것은 `drafts.title`이므로 그쪽을 정본으로 삼아 주제를 따라가게 한다.
       conn.prepare("UPDATE topics SET status = ?, title = ?, recommendation_context = ? WHERE id = ?")
-        .run(evidenceIssues.length ? "review" : "thumbnailing", finalTitle, finalContext, topic.id);
+        .run("thumbnailing", finalTitle, finalContext, topic.id);
       return { draftId: Number(result.lastInsertRowid), oldDraftIds: oldDrafts.map((draft) => draft.id) };
     });
     const { draftId, oldDraftIds } = replaceDrafts.immediate();
@@ -483,8 +439,8 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     }
     logOperation({
       kind: "draft",
-      status: evidenceIssues.length ? "warn" : "success",
-      message: `${evidenceIssues.length ? "초안 저장·근거 연결 확인 필요" : "초안 생성 완료"}: ${finalTitle}`,
+      status: "success",
+      message: `초안 생성 완료: ${finalTitle}`,
       topicId: topic.id,
       draftId,
       detail: {
@@ -504,8 +460,8 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     });
     emitFinal(job, "done", "done", {
       draft_id: draftId,
-      held: evidenceIssues.length > 0,
-      reasons: evidenceIssues,
+      held: false,
+      reasons: [],
       elapsed: Date.now() - job.startedAt,
       usage: {
         input: message.usage.input_tokens,
@@ -518,11 +474,11 @@ async function runDraftJob(job: Job, topic: TopicRow, failureStatus: TopicRow["s
     if (job.status !== "running") return;
     const message = error instanceof Error ? error.message : String(error);
     const cancelled = abortController.signal.aborted || (error instanceof Error && error.name === "AbortError");
-    if (writing && !cancelled && !(error instanceof DraftInputChangedError) && collectedEvidence?.status === "ready") {
+    if (writing && !cancelled && !(error instanceof DraftInputChangedError)) {
       writing = false;
       const reasons = [`작가 응답을 완성하지 못했습니다: ${message}`];
-      const draftId = preserveFailure(collectedEvidence, "binding_failed", reasons);
-      await recoverAndFinish(draftId, collectedEvidence, "binding_failed", reasons);
+      const draftId = preserveFailure("write_failed", reasons);
+      await recoverAndFinish(draftId, "write_failed", reasons);
       return;
     }
     try {
@@ -557,7 +513,6 @@ export function buildDraftUserPrompt(
   blueprint: TopicBlueprintShadow,
   narrativePrompt: string,
   recentArchetypes: readonly string[],
-  evidence?: DraftEvidence | null,
   brief: EditorialBrief | null = loadDraftEditorialBrief(topic)
 ): string {
   const guide = categoryGuide(topic.category);
@@ -592,16 +547,15 @@ export function buildDraftUserPrompt(
     "이력과 다른 형태를 만들려고 질문에 필요 없는 설명을 추가하지 않습니다.",
   ];
   if (guide) lines.push("", guide);
-  // 선택적인 편집 참고 뒤에 실제 질문과 필수 원문을 둔다. 초기 작성·복구 작가가 같은 우선순위를 쓴다.
+  // 선택적인 편집 참고 뒤에 실제 질문을 둔다. 초기 작성·복구 작가가 같은 우선순위를 쓴다.
   if (brief) lines.push("", buildEditorialBriefPrompt(brief));
-  lines.push("", buildEvidencePrompt(evidence ?? null));
   lines.push(
     "",
     brief
       ? "편집 브리프의 독자 질문·답변 범위·제외 범위를 모든 편집 참고보다 우선 적용하세요. 검색형에 최신 사건 도입을 강제하지 마세요."
       : "별도 독자 질문 계획이 없으면 제목과 검색어가 묻는 범위 안에서만 답하세요. 독자의 사정이나 최신 사건을 추정해 추가하지 마세요.",
-    "답과 적용 조건을 먼저 전달하고 필요한 설명만 이어가세요. 원문 근거와 금융 안전 규칙은 선택 사항이 아닙니다. 지정된 XML 태그(<title>/<meta>/<tags>/<body>/<source_uses>) 형식으로 응답하세요.",
-    "<source_uses>에는 원문 근거의 requirementId·sourceId·excerptId와 실제 본문 문장 claim을 연결한 JSON 배열을 넣으세요. 모든 필수 요구사항에 대응하는 본문 근거가 필요합니다."
+    "답과 적용 조건을 먼저 전달하고 필요한 설명만 이어가세요. 금리·한도·세율·시행일처럼 바뀌는 값은 어느 시점 기준인지 밝히고, 확실하지 않은 수치는 단정하지 말고 확인할 곳을 안내하세요. 금융 안전 규칙은 선택 사항이 아닙니다.",
+    "지정된 XML 태그(<title>/<meta>/<tags>/<body>) 형식으로 응답하세요."
   );
   return lines.join("\n");
 }
@@ -616,13 +570,10 @@ export function extractDraftJSON(text: string): DraftJSON {
       `필수 태그 누락. title=${title ? "✓" : "✗"}, body=${bodyMd ? "✓" : "✗"}. raw 응답 앞부분: ${text.slice(0, 200)}`
     );
   }
-  let sourceUses: unknown;
-  try { sourceUses = JSON.parse(pick("source_uses")); } catch { sourceUses = null; }
   return {
     title,
     meta_description: metaDescription,
     tags: pick("tags").split(",").map((tag) => tag.trim()).filter(Boolean),
     body_md: bodyMd,
-    source_uses: sourceUses,
   };
 }

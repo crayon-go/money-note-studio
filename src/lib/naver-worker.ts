@@ -211,14 +211,14 @@ export async function runScheduledRegistrations(
     let wasRecovered = false;
     try {
       const recovered = await (dependencies.recover ?? recoverDraft)(it.draft_id, {
-        signal: options.signal, at: parseKstStamp(it.scheduled_at), budget: recoveryBudget,
+        signal: options.signal, budget: recoveryBudget,
         onStep: (step) => { touchNaverOperation(); hooks.onItemStep?.({ schedule_id: it.schedule_id, draft_id: it.draft_id, step: `자동 복구: ${step}` }); },
       });
       if (stopping()) break;
       if (recovered.status !== "ready") {
         // 좁은 문구 교정의 원문·보류 이력은 AI 복구 설정과 별개로 유지한다.
         const checked = recovered.status === "held"
-          ? await prepareDraftForPublicationAsync(it.draft_id, parseKstStamp(it.scheduled_at)) : undefined;
+          ? await prepareDraftForPublicationAsync(it.draft_id) : undefined;
         if (stopping()) break;
         const retryLater = recovered.status === "deferred" ||
           checked?.status === "skipped" ||
@@ -227,7 +227,7 @@ export async function runScheduledRegistrations(
         continue;
       }
       wasRecovered = recovered.recovered || recovered.wasRepaired;
-      preparation = await prepareDraftForPublicationAsync(it.draft_id, parseKstStamp(it.scheduled_at));
+      preparation = await prepareDraftForPublicationAsync(it.draft_id);
     }
     catch (error) {
       if (stopping()) break;
@@ -264,7 +264,7 @@ export async function runScheduledRegistrations(
     }
     if (stopping()) break;
     // 로그인·간격 대기 중 원고가 바뀌었을 수 있다. 같은 예약 ID를 다시 확인하고 최신 본문을 읽는다.
-    try { preparation = await prepareDraftForPublicationAsync(it.draft_id, parseKstStamp(it.scheduled_at)); }
+    try { preparation = await prepareDraftForPublicationAsync(it.draft_id); }
     catch (error) { if (stopping()) break; holdItem(it, [error instanceof Error ? error.message : String(error)]); continue; }
     if (stopping()) break;
     if (preparation.status !== "ready" && preparation.status !== "repaired") {

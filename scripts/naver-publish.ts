@@ -32,7 +32,6 @@ import { contentProhibitionIssues } from "../src/lib/content-prohibitions";
 import { prepareDraftForPublicationAsync, inspectDraftForPublication, draftContentRevision } from "../src/lib/content-repair";
 import { reviewCompletionIssuesAsync } from "../src/lib/topic-state";
 import { kstStamp, SQL_NOW } from "../src/lib/kst";
-import { draftEvidenceIssues } from "../src/lib/topic-state";
 import { recoverDraft } from "../src/lib/draft-recovery";
 
 interface CliArgs {
@@ -147,13 +146,13 @@ async function main() {
       console.error("이미 예약됐거나 등록 중인 글입니다. CLI로 다시 등록하지 않고 대시보드에서 상태를 확인하세요.");
       process.exit(1);
     }
-    const recovered = await recoverDraft(draft.id, { at: args.at ? parseScheduleAt(args.at) : undefined,
+    const recovered = await recoverDraft(draft.id, {
       onStep: (message) => console.log(`[recovery] ${message}`) });
     if (recovered.status !== "ready") {
       printChecks([{ label: "자동 복구 확인 필요", status: "down", detail: recovered.reasons.join("\n") }]);
       process.exit(1);
     }
-    const prepared = await prepareDraftForPublicationAsync(draft.id, args.at ? parseScheduleAt(args.at) : undefined);
+    const prepared = await prepareDraftForPublicationAsync(draft.id);
     if (prepared.status !== "ready" && prepared.status !== "repaired") {
       printChecks([{ label: "이 글만 보류", status: "down", detail: prepared.reasons.join("\n") }]);
       process.exit(1);
@@ -173,10 +172,7 @@ async function main() {
     status: contentIssues.length ? "down" : "ok",
     detail: contentIssues.length ? contentIssues.join("\n") : "금지 표현 없음(사실검증 완료를 뜻하지 않음)",
   });
-  const evidenceIssues = draftEvidenceIssues(draft.id, args.at ? parseScheduleAt(args.at) : undefined);
-  checks.push({ label: "원문 근거", status: evidenceIssues.length ? "down" : "ok",
-    detail: evidenceIssues.length ? evidenceIssues.join("\n") : "원문 확보·핵심 문장 연결 기록 있음(글 전체 사실검증 아님)" });
-  const readiness = await reviewCompletionIssuesAsync(draft.topic_id, draft.id, args.at ? parseScheduleAt(args.at) : undefined);
+  const readiness = await reviewCompletionIssuesAsync(draft.topic_id, draft.id);
   checks.push({ label: "원고·이미지 준비", status: readiness.length ? "down" : "ok",
     detail: readiness.length ? readiness.join("\n") : "현재 원고와 이미지 파일 검사 통과" });
   // 점검·임시저장·dry-run은 원고를 바꾸지 않는다. 차단된 글은 로그인도 시작하지 않는다.
@@ -326,7 +322,7 @@ async function main() {
   // 실제 발행은 먼저 등록 중 기록을 남겨 다음 실행의 중복 등록을 막는다.
   let receiptId: number | null = null;
   if (writePublication) {
-    const finalIssues = await reviewCompletionIssuesAsync(draft.topic_id, draft.id, scheduledAt);
+    const finalIssues = await reviewCompletionIssuesAsync(draft.topic_id, draft.id);
     if (finalIssues.length) throw new Error(finalIssues.join("\n"));
     receiptId = conn.transaction(() => {
       if (conn.prepare(`SELECT ps.id FROM publish_schedules ps JOIN drafts d ON d.id=ps.draft_id
@@ -335,7 +331,7 @@ async function main() {
       }
       const current = conn.prepare(`SELECT d.*, t.category AS topic_category FROM drafts d JOIN topics t ON t.id=d.topic_id WHERE d.id=?`)
         .get(draft.id) as typeof draft | undefined;
-      const ready = inspectDraftForPublication(draft.id, scheduledAt);
+      const ready = inspectDraftForPublication(draft.id);
       const currentImages = conn.prepare("SELECT payload FROM draft_body_images WHERE draft_id=?").get(draft.id) as { payload: string } | undefined;
       if (!current || draftContentRevision(current) !== expectedRevision || current.topic_category !== draft.topic_category ||
           ready.status !== "ready" || (currentImages?.payload ?? null) !== bodyImagesPayload) {

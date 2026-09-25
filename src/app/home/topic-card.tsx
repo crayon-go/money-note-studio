@@ -22,7 +22,7 @@ const STRATEGY_LABELS: Record<string, string> = {
 };
 
 export const RECOVERY_ACTION_LABELS: Record<RecoveryAction, string> = {
-  collect: "원문 수집", write: "원고 재작성", images: "이미지 보완",
+  write: "원고 재작성", images: "이미지 보완",
 };
 
 export function recoveryStatusLabel(summary: RecoverySummary): string {
@@ -38,7 +38,7 @@ function TopicRecovery({ summary }: { summary?: RecoverySummary }) {
   const last = summary.attempts.at(-1);
   return <details className="mt-3 space-y-1 border-t border-line-soft pt-2 text-[11px] text-ink-mid">
     <summary className="cursor-pointer rounded py-1 font-semibold hover:bg-ink/5 focus-visible:outline-2 focus-visible:outline-accent">최근 복구 결과 · {summary.status === "ready" ? "복구 완료" : recoveryStatusLabel(summary)}</summary>
-    {last && <p>{RECOVERY_CAUSE_LABELS[last.cause]} · 마지막 조치: {RECOVERY_ACTION_LABELS[last.action]}</p>}
+    {last && <p>{RECOVERY_CAUSE_LABELS[last.cause] ?? "이전 원인"} · 마지막 조치: {RECOVERY_ACTION_LABELS[last.action] ?? "이전 조치"}</p>}
     <p>{(Object.keys(RECOVERY_ACTION_LABELS) as RecoveryAction[]).map((phase) =>
       `${RECOVERY_ACTION_LABELS[phase]} ${summary.attempts.filter((attempt) => attempt.phase === phase).length}회 사용 / ${summary.remaining[phase]}회 남음`).join(" · ")}</p>
     {summary.reasons.length > 0 && <p className="break-words text-warn-fg">{summary.reasons.join(" / ")}</p>}
@@ -158,14 +158,14 @@ function TopicRecommendation({ topic }: { topic: TopicRow }) {
             ))}</ul> : <p>기록된 단서 없음</p>}
           </div>
           <div>
-            <p className="font-medium text-ink">작성 전 확인할 자료</p>
+            <p className="font-medium text-ink">기준 시점을 밝힐 값</p>
             <ul className="list-disc pl-4">{brief.evidenceNeeded.map((item, i) => <li key={i}>{item}</li>)}</ul>
           </div>
           {brief.exclude.length > 0 && <p>다루지 않을 범위: {brief.exclude.join(" · ")}</p>}
           {brief.followUp && <div>
             <p>후속 글 대상: 주제 #{brief.followUp.previousTopicId}</p>
             <p>달라진 답변 (확인 전 주장): {brief.followUp.changedAnswer}</p>
-            {brief.followUp.sourceUrl && <p>확인할 원문: {brief.followUp.sourceUrl}</p>}
+            {brief.followUp.sourceUrl && <p>참고 링크: {brief.followUp.sourceUrl}</p>}
           </div>}
         </div>
       </details>
@@ -236,7 +236,7 @@ export function TopicCard({
     (topic.status === "scheduled" ? workflow.canRevert : workflow.state === "queued");
   const currentLabel = creating ? creating.cancelRequested ? "취소 요청 중"
     : creating.phase === "thumbnailing" ? "이미지 준비 중" : creating.phase === "title" ? "제목 선정 중"
-       : creating.phase === "recovery" ? "자동 복구 중" : creating.phase === "evidence" ? "원문 확인 중" : "초안 작성 중" : workflow.label;
+       : creating.phase === "recovery" ? "자동 복구 중" : creating.phase === "preparing" ? "작성 준비 중" : "초안 작성 중" : workflow.label;
   return (
     <div
       className={cn(
@@ -348,8 +348,8 @@ function DraftProgressBar({ creating, now }: { creating: CreatingState; now: num
   const elapsed = Math.max(0, (now - creating.startedAt) / 1000);
   const sinceLastToken = Math.max(0, (now - creating.lastTokenAt) / 1000);
 
-  if (creating.phase === "evidence" || creating.phase === "title" || creating.phase === "recovery") {
-    return <p className="mt-3 text-[11px] text-info-fg" role="status">{creating.statusText ?? (creating.phase === "title" ? "본문에 맞는 제목 선정 중" : creating.phase === "recovery" ? "자동 복구 중" : "공식 원문 확인·작성 준비 중")} · {elapsed.toFixed(0)}초</p>;
+  if (creating.phase === "preparing" || creating.phase === "title" || creating.phase === "recovery") {
+    return <p className="mt-3 text-[11px] text-info-fg" role="status">{creating.statusText ?? (creating.phase === "title" ? "본문에 맞는 제목 선정 중" : creating.phase === "recovery" ? "자동 복구 중" : "작성 준비 중")} · {elapsed.toFixed(0)}초</p>;
   }
 
   if (creating.phase === "thumbnailing") {
@@ -442,7 +442,7 @@ function CardAction({
   if (isWorking) {
     const phase: CreatingState["phase"] =
       creating?.phase ?? (topic.status === "thumbnailing" ? "thumbnailing" : "drafting");
-    const label = phase === "thumbnailing" ? "이미지 준비 중" : phase === "title" ? "제목 선정 중" : phase === "recovery" ? "자동 복구 중" : phase === "evidence" ? "원문 확인 중" : workflow.label;
+    const label = phase === "thumbnailing" ? "이미지 준비 중" : phase === "title" ? "제목 선정 중" : phase === "recovery" ? "자동 복구 중" : phase === "preparing" ? "작성 준비 중" : workflow.label;
     if (creating?.canCancel === false || phase === "thumbnailing" || workflow.state === "images" || workflow.state === "recovering" || workflow.state === "processing") {
       return <span className="text-xs text-info-fg" role="status">{workflow.active ? workflow.label : label}</span>;
     }

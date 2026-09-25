@@ -250,7 +250,7 @@ export async function runTopicRecommendationStoreTests(): Promise<void> {
     assert.equal(listTopics().find((item) => item.id === legacy)?.recommendation_context, null);
 
     const corrupt = insertTopicRecommendation(shared, input, 12);
-    for (const invalid of ["{}", JSON.stringify({ ...context, brief: { ...brief, evidenceNeeded: [] } }),
+    for (const invalid of ["{}", JSON.stringify({ ...context, brief: { ...brief, answerScope: [] } }),
       JSON.stringify({ ...context, volume: { ...context.volume, monthlyTotal: 0 } })]) {
       shared.prepare("UPDATE topics SET recommendation_context = ? WHERE id = ?").run(invalid, corrupt);
       assert.throws(() => loadDraftEditorialBrief(read(corrupt)), /추천 맥락/);

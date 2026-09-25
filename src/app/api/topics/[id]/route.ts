@@ -38,7 +38,7 @@ export async function PATCH(req: Request, { params }: { params: Promise<{ id: st
       }
       if (body.status === "review_done") {
         if (["title", "keyword", "category"].some((key) => key in body && body[key] !== current[key as "title" | "keyword" | "category"])) {
-          return NextResponse.json({ error: "주제 수정과 검토 완료는 함께 처리할 수 없습니다. 수정 후 원문 근거를 다시 확인해주세요." }, { status: 422 });
+          return NextResponse.json({ error: "주제 수정과 검토 완료는 함께 처리할 수 없습니다. 수정한 내용을 저장한 뒤 다시 검토 완료해주세요." }, { status: 422 });
         }
         const reasons = [...new Set([...imageReasons, ...reviewCompletionIssues(topicId)])];
         if (reasons.length > 0) {

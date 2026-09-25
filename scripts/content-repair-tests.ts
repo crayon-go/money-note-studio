@@ -14,7 +14,6 @@ import { parseContentRepairHistory, repairReaderPerspective } from "../src/lib/c
 import { tryAcquireDraftImageLock, releaseDraftImageLock } from "../src/lib/draft-image-lock";
 import { GET as getDraft, PATCH as patchDraft } from "../src/app/api/drafts/[id]/route";
 import { createProjectBackup, verifyProjectBackup } from "./backup-utils";
-import { attachEvidenceForFixture } from "./evidence-fixture-store";
 
 // 메인 러너가 이미 격리한 임시 DB만 사용한다. 발행/모델 모듈을 실행하지 않는다.
 export async function runContentRepairTests(): Promise<void> {
@@ -40,7 +39,6 @@ export async function runContentRepairTests(): Promise<void> {
       (topic_id, title, body_md, tags, meta_description, tistory_category, generation_choices, generated_at, updated_at)
       VALUES (?, ?, ?, '', '', '금융::예적금·파킹통장', ?, ${SQL_NOW}, ${SQL_NOW})`).run(topicId, title, body, choices).lastInsertRowid);
     draftIds.push(draftId);
-    attachEvidenceForFixture(draftId);
     const imageDir = dataPath("thumbnails", String(draftId));
     artifacts.push(imageDir);
     await fs.mkdir(imageDir, { recursive: true });
@@ -128,7 +126,6 @@ export async function runContentRepairTests(): Promise<void> {
     const stored = JSON.parse(row(good.draftId).generation_choices!);
     delete stored.contentRepair;
     assert.deepEqual(stored, JSON.parse(unchanged.generation_choices!));
-    delete stored.evidence;
     assert.deepEqual(stored, choices);
     const [original] = records(good.draftId);
     assert.deepEqual(original.before, { title: "금융 안내", body_md: guidance });
@@ -149,9 +146,8 @@ export async function runContentRepairTests(): Promise<void> {
     assert.equal(edited.status, 200);
     assert.equal(topicStatus(good.topicId), "review");
     assert.deepEqual(records(good.draftId)[0], original);
-    assert.deepEqual(JSON.parse(row(good.draftId).generation_choices!).evidence, JSON.parse(unchanged.generation_choices!).evidence);
     assert.equal((await patch(good.draftId, { tags: "새 태그", expectedRevision: currentRevision })).status, 409);
-    // 근거·교정 이력이 모두 없는 구버전 저장 계약은 별도 원고로 검증한다.
+    // 교정 이력이 없는 구버전 저장 계약은 별도 원고로 검증한다.
     const legacy = await fixture("구버전 원고다.");
     conn.prepare("UPDATE drafts SET generation_choices = NULL WHERE id = ?").run(legacy.draftId);
     assert.equal((await patch(legacy.draftId, { body_md: "옛 호출도 이력이 없으면 저장된다." })).status, 200);
@@ -172,7 +168,6 @@ export async function runContentRepairTests(): Promise<void> {
     assert.equal(records(unsafe.draftId).filter((r) => r.attempted).length, 1);
     conn.prepare("UPDATE drafts SET body_md = ? WHERE id = ?").run(guidance, unsafe.draftId);
     // 다른 원문의 시도 횟수 검증용 교체다. 실제 사람 편집의 근거 갱신이 아니다.
-    attachEvidenceForFixture(unsafe.draftId);
     const priorRecords = records(unsafe.draftId);
     assert.equal(prepareDraftForPublication(unsafe.draftId).status, "repaired");
     assert.equal(records(unsafe.draftId).length, 2);

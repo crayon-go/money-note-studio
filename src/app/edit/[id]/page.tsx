@@ -9,10 +9,9 @@ import { extractBodyIntro, type ContentStudioSelection } from "@/lib/content-stu
 import { parseContentRepairHistory } from "@/lib/content-repair-rules";
 import { RECOVERY_CAUSE_LABELS, recoveryImageSourceKey, type RecoveryAction, type RecoveryResult, type RecoverySummary } from "@/lib/recovery-model";
 import { RECOVERY_ACTION_LABELS, recoveryStatusLabel } from "@/app/home/topic-card";
-import { evidenceContentHash, evidenceIssuesForDraft, parseEvidenceRecord, type EvidenceRecord } from "@/lib/draft-evidence-record";
+import { draftContentHash } from "@/lib/content-hash";
 import type { SectionStructurePlan } from "@/lib/topic-universe";
 import { cn } from "@/lib/utils";
-import { parseKstStamp } from "@/lib/kst";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonClass } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
@@ -39,10 +38,7 @@ interface DraftFull {
   topic_status: string;
   title_candidates: string | null;
   generation_choices: string | null;
-  topic_recommendation_context: string | null;
-  evidenceIssues: string[];
-  evidence_locked: number;
-  evidence_scheduled_at?: string | null;
+  registration_locked: number;
   revision: string;
   recoverySummary?: RecoverySummary;
   narrative_metadata: NarrativeMetadata | null;
@@ -120,9 +116,6 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
   const [saveError, setSaveError] = useState<string | null>(null);
   const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [savedContent, setSavedContent] = useState<string | null>(null);
-  const [recheckingEvidence, setRecheckingEvidence] = useState(false);
-  const [evidenceMessage, setEvidenceMessage] = useState<string | null>(null);
-  const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [recovering, setRecovering] = useState(false);
   const [recoveryMessage, setRecoveryMessage] = useState<string | null>(null);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
@@ -363,7 +356,6 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
           title_candidates: data.title_candidates ?? prev.title_candidates,
           narrative_metadata: data.narrative_metadata === undefined ? prev.narrative_metadata : data.narrative_metadata,
           generation_choices: data.generation_choices === undefined ? prev.generation_choices : data.generation_choices,
-          evidenceIssues: data.evidenceIssues ?? prev.evidenceIssues,
           topic_status: data.topic_status ?? prev.topic_status,
         } : prev);
       }
@@ -390,46 +382,9 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
     }
   }
 
-  async function recheckEvidence(retryGeneration = false) {
-    if (!draft || recheckingEvidence || recovering || completing || imgGenerating || imgRegen.size > 0 || draft.recoverySummary?.active || editableDraftKey(draft) !== savedContent) return;
-    const captured = draft;
-    const content = editableDraftKey(captured);
-    setRecheckingEvidence(true);
-    setEvidenceMessage(null);
-    setEvidenceError(null);
-    try {
-      const response = await fetch(`/api/drafts/${id}/evidence`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ expectedRevision: captured.revision, ...(retryGeneration ? { retryGeneration: true } : {}) }),
-      });
-      const result = await response.json() as { error?: string; queuedForGeneration?: boolean; sourceRevalidated?: boolean; message?: string };
-      if (!response.ok) throw new Error(result.error ?? "원문 재확인에 실패했습니다.");
-      const refreshed = await fetch(`/api/drafts/${id}`, { cache: "no-store" });
-      if (!refreshed.ok) throw new Error("원문 확인 결과를 다시 불러오지 못했습니다.");
-      const latest = await refreshed.json() as DraftFull;
-      // 조회를 기다리는 동안 쓴 내용은 보존하고 서버의 근거 기록만 함께 보여준다.
-      setDraft((current) => {
-        if (!current || current.id !== captured.id) return current;
-        if (editableDraftKey(current) !== content || current.revision !== captured.revision) {
-          return { ...current, generation_choices: latest.generation_choices, evidenceIssues: latest.evidenceIssues,
-            evidence_locked: latest.evidence_locked, evidence_scheduled_at: latest.evidence_scheduled_at, topic_status: latest.topic_status };
-        }
-        return latest;
-      });
-      setSavedContent(editableDraftKey(latest));
-      setEvidenceMessage(result.message ?? (result.sourceRevalidated
-        ? "원문을 재확인했습니다. 자동 복구를 실행하면 같은 초안에서 남은 횟수와 설정 안의 작성·이미지 단계를 이어갑니다. 사용한 복구 횟수는 유지됩니다."
-        : result.queuedForGeneration
-        ? "원문을 확보했습니다. 홈에서 생성하거나 다음 자동실행을 기다려주세요."
-        : "원문 조회 결과를 저장했습니다. 본문과 이미지는 변경하지 않았으며, 핵심 문장 연결과 확인 필요 항목을 검토해주세요."));
-    } catch (error) {
-      setEvidenceError(error instanceof Error ? error.message : "원문 재확인에 실패했습니다.");
-    } finally { setRecheckingEvidence(false); }
-  }
-
   async function runRecovery() {
-    if (!draft || recovering || saving || completing || recheckingEvidence || imgGenerating || imgRegen.size > 0 || draft.recoverySummary?.active ||
-        editableDraftKey(draft) !== savedContent || draft.evidence_locked ||
+    if (!draft || recovering || saving || completing || imgGenerating || imgRegen.size > 0 || draft.recoverySummary?.active ||
+        editableDraftKey(draft) !== savedContent || draft.registration_locked ||
         !["review", "review_done", "scheduled"].includes(draft.topic_status)) return;
     const captured = draft;
     const content = editableDraftKey(captured);
@@ -450,7 +405,7 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
         if (!current || current.id !== captured.id) return current;
         if (editableDraftKey(current) !== content || current.revision !== captured.revision) {
           return { ...current, recoverySummary: latest.recoverySummary,
-            evidence_locked: latest.evidence_locked, topic_status: latest.topic_status };
+            registration_locked: latest.registration_locked, topic_status: latest.topic_status };
         }
         return latest;
       });
@@ -538,10 +493,10 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
     );
   }
 
-  const editingLocked = Boolean(draft.evidence_locked) || draft.topic_status === "scheduled" || draft.topic_status === "published";
+  const editingLocked = Boolean(draft.registration_locked) || draft.topic_status === "scheduled" || draft.topic_status === "published";
   // 이미지 관찰 유실도 종료는 아니다. 승인 응답과 이미지 작업 종료 확인까지 원고를 유지한다.
   const contentLocked = editingLocked || completing || imgGenerating || imgRegen.size > 0 || draft.recoverySummary?.active === true;
-  const reviewBlocked = contentLocked || recovering || saving || recheckingEvidence || imgGenerating || imgRegen.size > 0;
+  const reviewBlocked = contentLocked || recovering || saving || imgGenerating || imgRegen.size > 0;
 
   // 세 오류를 **모두** 보여준다. 복제 원본은 `completeError ?? saveError ?? imageError`로
   // 하나만 띄웠는데 실제로 함께 발생한다 — 이미지가 실패한 상태에서 검토 완료를 누르면
@@ -672,12 +627,9 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
             <NarrativePlanPanel metadata={draft.narrative_metadata} />
             <StructurePlanPanel plan={draft.narrative_metadata?.structure.sectionPlan} />
             <GenerationChoicesPanel choices={generationChoices} draft={draft} />
-            <EvidencePanel draft={draft} dirty={editableDraftKey(draft) !== savedContent}
-              busy={recheckingEvidence} disabled={recovering || saving || completing || imgGenerating || imgRegen.size > 0 || draft.recoverySummary?.active === true}
-              onRecheck={() => recheckEvidence()} onRetryGeneration={() => recheckEvidence(true)} message={evidenceMessage} error={evidenceError} />
             <RecoveryPanel summary={draft.recoverySummary} dirty={editableDraftKey(draft) !== savedContent}
-              busy={recovering} disabled={saving || completing || recheckingEvidence || imgGenerating || imgRegen.size > 0}
-              locked={Boolean(draft.evidence_locked) || !["review", "review_done", "scheduled"].includes(draft.topic_status)}
+              busy={recovering} disabled={saving || completing || imgGenerating || imgRegen.size > 0}
+              locked={Boolean(draft.registration_locked) || !["review", "review_done", "scheduled"].includes(draft.topic_status)}
               onRecover={runRecovery} message={recoveryMessage} error={recoveryError} />
             <ContentRepairPanel raw={draft.generation_choices} />
           </div>
@@ -822,79 +774,6 @@ function parseTitleCandidates(raw: string | null | undefined): TitleCandidate[] 
   }
 }
 
-function EvidencePanel({ draft, dirty, busy, disabled, onRecheck, onRetryGeneration, message, error }: {
-  draft: DraftFull; dirty: boolean; busy: boolean; disabled: boolean;
-  onRecheck: () => void; onRetryGeneration: () => void; message: string | null; error: string | null;
-}) {
-  const [confirmRetry, setConfirmRetry] = useState(false);
-  let record: EvidenceRecord | null = null;
-  let parseError: string | null = null;
-  try { record = parseEvidenceRecord(draft.generation_choices); }
-  catch (error) { parseError = error instanceof Error ? error.message : "원문 근거 기록을 읽을 수 없습니다."; }
-  const issues = evidenceIssuesForDraft({ title: draft.title, bodyMd: draft.body_md, generationChoices: draft.generation_choices,
-    topic: { title: draft.topic_title, keyword: draft.keyword, category: draft.topic_category,
-      recommendation_context: draft.topic_recommendation_context },
-    at: draft.evidence_scheduled_at ? parseKstStamp(draft.evidence_scheduled_at) : undefined });
-  const locked = Boolean(draft.evidence_locked) || !["review", "review_done", "scheduled"].includes(draft.topic_status);
-  const canRetry = issues.length > 0 && !locked && !dirty && !busy && !disabled && ["review", "review_done"].includes(draft.topic_status);
-  return (
-    <details className="rounded-xl border border-line bg-surface p-3 text-xs text-ink">
-      <summary className="cursor-pointer rounded-sm font-semibold focus-visible:outline-2 focus-visible:outline-accent">
-        원문 근거 · {issues.length ? `확인 필요 ${issues.length}건` : "원문 확보 · 핵심 문장 연결 기록"}
-      </summary>
-      <p className="mt-3 text-ink-mid">원문 확보와 문장 연결은 글 전체의 사실검증이나 현행 규정 인증이 아닙니다. 발표일·시행일·귀속기간을 따로 확인해주세요.</p>
-      {draft.evidence_scheduled_at && <p className="mt-2 text-ink-mid">예정 공개 시각 기준: {draft.evidence_scheduled_at}</p>}
-      {dirty && <p className="mt-2 text-warn-fg">저장하지 않은 편집 내용이 있습니다. 아래 확인 항목은 현재 편집 내용과 비교한 결과입니다.</p>}
-      {(parseError || error) && <p className="mt-2 text-fail-fg" role="alert">{parseError || error}</p>}
-      {issues.length > 0 && <ul className="mt-2 space-y-1 text-warn-fg">{issues.map((issue) => <li key={issue}>{issue}</li>)}</ul>}
-      {record && <>
-        <p className="mt-3 text-ink-mid">수집 시각: {record.collection.collectedAt}<br />재확인 기한: {record.expiresAt ?? "시점 의존 자료로 분류되지 않음"}</p>
-        <p className="mt-2 font-semibold">원문 확보 {record.collection.sources.filter((s) => s.status === "retrieved").length}건 · 핵심 문장 연결 기록 {record.uses.length}건</p>
-        {record.collection.sources.map((source) => (
-          <details key={source.id} className="mt-3 border-t border-line-soft pt-2">
-            <summary className="cursor-pointer rounded-sm font-semibold">{source.publisher} · {source.title || "원문"} · {source.status === "retrieved" ? "원문 확보" : "확인 필요"}</summary>
-            <a href={source.url} target="_blank" rel="noreferrer" className="mt-2 block cursor-pointer break-all text-info-fg underline">{source.url}</a>
-            <dl className="mt-2 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-ink-mid">
-              <dt>발표일</dt><dd>{source.publishedOn.raw ?? "미확인"}</dd>
-              <dt>시행일</dt><dd>{source.effectiveOn.raw ?? "미확인"}</dd>
-              <dt>귀속·적용기간</dt><dd>{source.applicablePeriod.raw ?? "미확인"}</dd>
-              <dt>문서 구분</dt><dd>{source.documentStatus === "proposal" ? "제안·개정안" : source.documentStatus === "final" ? "확정 표현이 있는 자료" : "미확인"}</dd>
-              <dt>원문 조회</dt><dd className="break-all">{source.retrievedAt}</dd>
-            </dl>
-            {source.excerpts.map((excerpt) => <div key={excerpt.id} className="mt-3">
-              <p className="font-semibold">확보한 원문 구절</p>
-              <blockquote className="mt-1 whitespace-pre-wrap break-words border-l-2 border-line pl-2 text-ink-mid">{excerpt.text}</blockquote>
-              {record.uses.filter((item) => item.sourceId === source.id && item.excerptId === excerpt.id).map((item, index) =>
-                <p key={`${item.requirementId}-${index}`} className="mt-2 break-words">연결된 핵심 문장: {item.claim}</p>)}
-            </div>)}
-          </details>
-        ))}
-        {record.collection.failures.length > 0 && <details className="mt-3">
-          <summary className="cursor-pointer">조회 중 확인 필요 항목</summary>
-          {record.collection.failures.map((failure, index) => <p key={index} className="mt-1 text-warn-fg">{failure.message}</p>)}
-        </details>}
-      </>}
-      <Button type="button" variant="secondary" className="mt-3" disabled={dirty || busy || disabled || locked || Boolean(parseError)} onClick={onRecheck}>
-        <RefreshCw size={13} aria-hidden="true" />{busy ? "원문 확인 중…" : "공식 원문 다시 확인"}
-      </Button>
-      {canRetry && <div className="mt-3">
-        {!confirmRetry ? <Button type="button" variant="outline" onClick={() => setConfirmRetry(true)}>
-          자료부터 확인해 재작성 대기
-        </Button> : <div className="rounded-lg border border-line bg-raised p-3">
-          <p className="font-semibold">자료부터 다시 확인하고 재작성 대기로 보낼까요?</p>
-          <p className="mt-2 text-ink-mid">새 원고 생성이 성공할 때까지 기존 본문·근거·이미지는 유지됩니다. 홈에서 생성하거나 다음 자동실행에서 자료부터 다시 확인합니다. 지금 글을 생성하거나 발행하지는 않습니다. 미등록 예약은 먼저 되돌려야 합니다.</p>
-          <div className="mt-3 flex flex-wrap gap-2">
-            <Button type="button" onClick={() => { setConfirmRetry(false); onRetryGeneration(); }}>확인하고 재작성 대기</Button>
-            <Button type="button" variant="ghost" onClick={() => setConfirmRetry(false)}>취소</Button>
-          </div>
-        </div>}
-      </div>}
-      {locked && <p className="mt-2 text-ink-mid">검토 중 또는 미등록 예약 원고만 원문을 다시 확인할 수 있습니다.</p>}
-      {message && <p className="mt-2 text-ink-mid" role="status">{message}</p>}
-    </details>
-  );
-}
-
 function RecoveryPanel({ summary, dirty, busy, disabled, locked, onRecover, message, error }: {
   summary?: RecoverySummary; dirty: boolean; busy: boolean; disabled: boolean; locked: boolean;
   onRecover: () => void; message: string | null; error: string | null;
@@ -905,8 +784,8 @@ function RecoveryPanel({ summary, dirty, busy, disabled, locked, onRecover, mess
     : summary ? recoveryStatusLabel(summary) : "실행 기록 없음";
   return <section className="rounded-xl border border-line bg-surface p-3 text-xs text-ink" aria-label="자동 복구">
     <h2 className="font-semibold">자동 복구 · {running ? "복구 실행 중" : label}</h2>
-    <p className="mt-2 text-ink-mid">공식 원문 수집, 원고 재작성, 이미지 보완 중 필요한 단계를 실행합니다. 원문만 다시 확인하는 기능과 다르며 제목·본문·이미지가 바뀔 수 있습니다.</p>
-    <p className="mt-2 text-ink-mid">이전 실행 기록은 현재 원고의 준비 완료가 아닙니다. 현재 원고·근거·이미지는 다시 검사하며, 이 버튼은 예약 등록이나 발행을 실행하지 않습니다.</p>
+    <p className="mt-2 text-ink-mid">원고 재작성, 이미지 보완 중 필요한 단계를 실행합니다. 제목·본문·이미지가 바뀔 수 있습니다.</p>
+    <p className="mt-2 text-ink-mid">이전 실행 기록은 현재 원고의 준비 완료가 아닙니다. 현재 원고·이미지는 다시 검사하며, 이 버튼은 예약 등록이나 발행을 실행하지 않습니다.</p>
     {summary && <>
       <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-3 gap-y-1">
         {(Object.keys(RECOVERY_ACTION_LABELS) as RecoveryAction[]).map((phase) => <div key={phase} className="contents">
@@ -921,7 +800,7 @@ function RecoveryPanel({ summary, dirty, busy, disabled, locked, onRecover, mess
       <details className="mt-3 border-t border-line-soft pt-2">
         <summary className="cursor-pointer rounded-sm font-semibold focus-visible:outline-2 focus-visible:outline-accent">원인·조치 이력 {summary.attempts.length}건</summary>
         {summary.attempts.map((attempt, index) => <div key={index} className="mt-2 border-t border-line-soft pt-2">
-          <p>{RECOVERY_CAUSE_LABELS[attempt.cause]} · {RECOVERY_ACTION_LABELS[attempt.action]} {attempt.attempt}회차</p>
+          <p>{RECOVERY_CAUSE_LABELS[attempt.cause] ?? "이전 원인"} · {RECOVERY_ACTION_LABELS[attempt.action] ?? "이전 조치"} {attempt.attempt}회차</p>
           <p className="mt-1 text-ink-mid">{attempt.startedAt} · {{ running: "실행 중", success: "완료", failed: "실패", interrupted: "중단" }[attempt.outcome]}{attempt.finishedAt && ` · 종료 ${attempt.finishedAt}`}</p>
           {attempt.reasons.length > 0 && <p className="mt-1 break-words text-warn-fg">{attempt.reasons.join(" / ")}</p>}
         </div>)}
@@ -998,7 +877,7 @@ function NarrativePlanPanel({ metadata }: { metadata: NarrativeMetadata | null }
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="text-sm font-bold text-ink">서술 각도</h2>
-          <p className="mt-1 text-xs text-ink-mid">저장된 편집 참고입니다. 도입·결말을 강제하지 않으며 독자 질문과 원문 근거가 우선합니다.</p>
+          <p className="mt-1 text-xs text-ink-mid">저장된 편집 참고입니다. 도입·결말을 강제하지 않으며 독자 질문이 우선합니다.</p>
         </div>
         <Badge tone="ok">
           {metadata.label} · {metadata.stance}
@@ -1091,7 +970,7 @@ function GenerationChoicesPanel({ choices, draft }: { choices: ContentStudioSele
   const currentIntro = extractBodyIntro(draft.body_md);
   // 새 기록은 전체 제목·본문에 묶는다. 구버전 선정 기록은 당시 제목·도입 비교로만 표시한다.
   const editedAfterGeneration = choices.appliedContentHash
-    ? choices.appliedContentHash !== evidenceContentHash(draft.title, draft.body_md)
+    ? choices.appliedContentHash !== draftContentHash(draft.title, draft.body_md)
     : (choices.selectedTitle != null && draft.title !== choices.selectedTitle) ||
       (choices.selectedIntro != null && currentIntro?.trim() !== choices.selectedIntro.trim());
 
@@ -1216,7 +1095,7 @@ function GenerationChoicesPanel({ choices, draft }: { choices: ContentStudioSele
  * 어떤 후보도 무언가를 막지 않는다. 그래서 점수 숫자도 함께 지웠다. 남겨두면 "27점
  * 제목보다 31점 제목이 낫다"로 읽히는데 그 비교는 근거가 없다.
  *
- * 현재 원고의 금지 표현·원문 근거 문제는 별도 검사와 안내에서 다룬다.
+ * 현재 원고의 금지 표현 문제는 별도 검사와 안내에서 다룬다.
  * 프롬프트 지시만으로 통과시키지 않으며, 이 후보 목록은 검사나 발행 승인을 대신하지 않는다.
  */
 function TitleCandidatePanel({

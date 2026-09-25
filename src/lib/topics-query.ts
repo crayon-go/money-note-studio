@@ -117,8 +117,7 @@ export function listTopics(): TopicListRow[] {
     if (!activity && ["review", "review_done", "scheduled"].includes(row.status) &&
         !["processing", "submitted", "submitted_unverified"].includes(row.schedule_status ?? "")) {
       try {
-        issues = reviewCompletionIssues(row.id, row.draft_id ?? undefined,
-          row.scheduled_at ? parseKstStamp(row.scheduled_at) : undefined);
+        issues = reviewCompletionIssues(row.id, row.draft_id ?? undefined);
       } catch {
         // 한 원고의 손상으로 목록 전체를 숨기지 않는다. 미검사는 준비 완료가 아니라 보류다.
         issues = ["현재 원고의 검토 정보를 읽지 못했습니다. 편집 화면에서 확인해 주세요."];
@@ -142,8 +141,7 @@ export async function listTopicsAsync(): Promise<TopicListRow[]> {
         !["held", "review", "ready", "pending", "failed"].includes(row.workflow.state)) continue;
     let issues: string[];
     try {
-      issues = await reviewCompletionIssuesAsync(row.id, row.draft_id ?? undefined,
-        row.scheduled_at ? parseKstStamp(row.scheduled_at) : undefined);
+      issues = await reviewCompletionIssuesAsync(row.id, row.draft_id ?? undefined);
     } catch {
       // 파일 조회 실패도 준비 완료로 표시하지 않는다. 조회만 하며 복구는 시작하지 않는다.
       issues = ["현재 원고의 이미지 검사를 완료하지 못했습니다. 다시 확인해 주세요."];

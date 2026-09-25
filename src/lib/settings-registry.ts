@@ -522,11 +522,6 @@ export const SETTING_DEFS: readonly SettingDef[] = [
 
   // ── 콘텐츠 생성 ───────────────────────────────────────────────────────
   {
-    key: "recovery_collect_max_attempts", type: "int", default: 2, min: 0, max: 3,
-    group: "content", label: "원문 보완 시도 상한", unit: "회",
-    help: "같은 원고의 원문 보완 시도 횟수입니다. 중단된 시도도 포함하며 0이면 끕니다.",
-  },
-  {
     key: "recovery_write_max_attempts", type: "int", default: 2, min: 0, max: 3,
     group: "content", label: "원고 재작성 시도 상한", unit: "회",
     help: "검증에 실패한 원고를 다시 작성할 횟수입니다. 실패한 후보는 기존 원고를 덮어쓰지 않습니다. 0이면 끕니다.",
@@ -544,27 +539,7 @@ export const SETTING_DEFS: readonly SettingDef[] = [
   {
     key: "recovery_attempt_timeout_min", type: "int", default: 15, min: 1, max: 60,
     group: "content", label: "자동 복구 한 시도 대기 한도", unit: "분",
-    help: "원문 조회, 재작성, 이미지 보완 각각의 한 시도가 끝나기를 기다릴 시간입니다.",
-  },
-  {
-    key: "evidence_query_limit", type: "int", default: 3, min: 1, max: 6,
-    group: "content", label: "원문 근거 검색어 상한", unit: "개",
-    help: "글 하나의 공식 원문을 찾을 때 사용할 검색어 수입니다.",
-  },
-  {
-    key: "evidence_source_limit", type: "int", default: 6, min: 1, max: 12,
-    group: "content", label: "원문 근거 조회 문서 상한", unit: "개",
-    help: "검색 결과와 직접 지정한 주소에서 실제 조회할 공식 문서 수입니다.",
-  },
-  {
-    key: "evidence_fetch_attempts", type: "int", default: 2, min: 1, max: 3,
-    group: "content", label: "원문 근거 조회 시도 상한", unit: "회",
-    help: "일시적인 통신 오류가 나면 이 횟수 안에서 다시 조회합니다. 첫 시도를 포함합니다.",
-  },
-  {
-    key: "evidence_timeout_sec", type: "int", default: 10, min: 1, max: 30,
-    group: "content", label: "원문 근거 조회 대기 한도", unit: "초",
-    help: "문서 한 번 조회 시 주소 이동과 본문 수신까지 기다릴 시간입니다.",
+    help: "재작성, 이미지 보완 각각의 한 시도가 끝나기를 기다릴 시간입니다.",
   },
   {
     key: "suggest_per_category",
@@ -596,17 +571,6 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     group: "content",
     label: "본문 이미지 동시 생성",
     unit: "장",
-  },
-  {
-    key: "draft_staleness_days",
-    type: "int",
-    default: 7,
-    min: 1,
-    max: 90,
-    group: "content",
-    label: "시점 의존 근거 재확인 기간",
-    unit: "일",
-    help: "금리·조건·뉴스처럼 시점에 따라 달라지는 원문은 이 기간이 지나면 재확인합니다. 예약 글은 실제 공개 예정 시각을 기준으로 검사합니다.",
   },
   {
     key: "trend_cache_ttl_min",

@@ -27,7 +27,7 @@ const draft = {
   meta_description: original[3], tistory_category: original[4], topic_title: original[0],
   keyword: "예금", topic_category: "금융", topic_status: "review", revision: "before",
   title_candidates: JSON.stringify([{ title: "다른 제목 후보", score: 0, reason: "시험 후보" }]),
-  generation_choices: null, topic_recommendation_context: null, evidenceIssues: [], evidence_locked: 0,
+  generation_choices: null, registration_locked: 0,
   narrative_metadata: null,
 };
 const images = {
@@ -52,7 +52,7 @@ async function fill(page: Page, contents: string[]) {
 async function assertLocked(page: Page, contents: string[], completing = true) {
   for (const name of fields) assert.equal(await field(page, name).isEditable(), false, name);
   for (const name of ["다른 제목 후보", "저장", "이미지 준비", "다시 생성",
-    ...(completing ? ["공식 원문 다시 확인", "자동 복구 실행"] : [])]) {
+    ...(completing ? ["자동 복구 실행"] : [])]) {
     const buttons = page.getByRole("button", { name, exact: true, includeHidden: true });
     assert.ok(await buttons.count(), name);
     for (const button of await buttons.all()) {
@@ -130,7 +130,7 @@ export async function runEditorReviewTests(): Promise<void> {
           calls.push("navigate");
           await route.fulfill({ contentType: "text/html", body: "<p>Offline dashboard</p>" });
         } else if (url.pathname === "/api/drafts/1" && method === "GET") {
-          await route.fulfill({ json: { ...draft, evidence_locked: scenario === "locked" ? 1 : 0,
+          await route.fulfill({ json: { ...draft, registration_locked: scenario === "locked" ? 1 : 0,
             topic_status: scenario === "scheduled" || scenario === "published" ? scenario : "review" } });
         } else if (url.pathname === "/api/drafts/1/body-images" && method === "GET") {
           if (saveStarted) { calls.push("images"); reached.images.resolve(route); }
@@ -238,7 +238,7 @@ export async function runEditorReviewTests(): Promise<void> {
       const missingJob = scenario === "absent" || scenario === "initial-network-absent";
       if (missingJob) await page.clock.install();
       const recovery = { inputKey: "a".repeat(64), archivePath: "", attempts: [],
-        remaining: { collect: 1, write: 1, images: 1 }, exhausted: false, disabled: false, reasons: [],
+        remaining: { write: 1, images: 1 }, exhausted: false, disabled: false, reasons: [],
         status: scenario === "historical-ready" ? "ready" : "running", active: scenario === "active-recovery" };
       const candidate = { sourceKey: key, generatedAt: "2026-09-23T00:00:00.000Z", sections: [
         { ...images.sections[0], imageUrl: "/api/drafts/1/thumbnails/images/candidate.png" },

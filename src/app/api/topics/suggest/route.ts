@@ -27,7 +27,7 @@ import { fetchBlogCompetition } from "@/lib/naver-blog-competition";
 import { explorationSeeds, underexploredGroups } from "@/lib/theme-coverage";
 import { findNearDuplicate, type DedupeCandidate } from "@/lib/topic-dedupe";
 import { fetchKeywordVolumeEvidence, normalizeAdKeyword } from "@/lib/naver-searchad";
-import { editorialBriefStaticIssues, parseRecommendationContext, parseTopicSuggestions, EDITORIAL_BRIEF_OUTPUT, type TopicSuggestion, type RecommendationContext } from "@/lib/topic-editorial";
+import { parseRecommendationContext, parseTopicSuggestions, EDITORIAL_BRIEF_OUTPUT, type TopicSuggestion, type RecommendationContext } from "@/lib/topic-editorial";
 import { insertTopicRecommendation } from "@/lib/topic-recommendation-store";
 import { contentProhibitionIssues } from "@/lib/content-prohibitions";
 import {
@@ -198,11 +198,6 @@ export async function POST(req: Request) {
       const titleIssues = contentProhibitionIssues(s.title, null);
       if (titleIssues.length) {
         rejected.push({ title: s.title, against: "(제목)", reason: titleIssues.join(" / ") });
-        continue;
-      }
-      const briefIssues = editorialBriefStaticIssues(s.brief);
-      if (briefIssues.length) {
-        rejected.push({ title: s.title, against: "(확인 자료)", reason: briefIssues.join(" / ") });
         continue;
       }
       const match = findNearDuplicate({ title: s.title, keyword: s.keyword, brief: s.brief }, dedupePool);
@@ -525,13 +520,12 @@ const SUGGESTION_SYSTEM = `당신은 한국어 경제·금융 블로그 "${BLOG_
 독자는 예금·대출·세금·투자·주거의 구체적인 문제로 검색한 일반 개인입니다.
 
 ## 추천 순서
-독자의 상황과 질문을 먼저 정하고, 답할 범위와 확인할 자료를 정한 뒤 제목을 씁니다.
+독자의 상황과 질문을 먼저 정하고, 답할 범위를 정한 뒤 제목을 씁니다.
 키워드가 겹친다는 이유만으로 관련 없는 사건을 붙이지 않습니다. 입주 전 점검 질문을 보험사의 활동 실적으로 바꾸는 식의 추천은 제외합니다.
 search는 조건·비교·계산·절차처럼 검색자의 문제를 해결하는 글입니다. 관련 뉴스가 없어도 됩니다.
 news는 실제 변화가 독자의 생활·금융 판단에 주는 영향을 설명하는 글입니다. 근거 없는 발표·통계·시행일을 만들어 붙이지 않습니다.
 answerScope에는 독자가 읽고 알게 될 내용을, exclude에는 옆길로 새지 않을 범위를 적습니다.
-evidenceNeeded의 각 항목에는 공식 기관명과 식별 가능한 문서명·문서 종류를 하나씩 적습니다. 한 항목에 여러 기관이나 문서를 '및'·'·'·'와'·'과'로 묶거나, 이름 없이 '해당 기관'·'해당 공고'라고 쓰지 않습니다.
-evidenceNeeded는 자료 탐색 우선순위일 뿐 그 자료의 사실이 확보됐다는 뜻이 아닙니다. 편집 계획은 사실검증 완료가 아닙니다.
+evidenceNeeded에는 금리·한도·세율·시행일처럼 글에서 기준 시점을 밝히거나 단정을 피해야 할 값을 짧게 적습니다(없으면 빈 배열). 기관 이름이나 문서 제목을 채울 의무는 없습니다. 편집 계획은 사실검증 완료가 아닙니다.
 
 ## 신호 해석
 뉴스는 소재 발견 단서이지 검색량이 아닙니다. 자동완성은 반환된 연관 검색어이지 인기 순위가 아닙니다.
@@ -541,7 +535,7 @@ evidenceNeeded는 자료 탐색 우선순위일 뿐 그 자료의 사실이 확�
 ## 중복과 후속
 날짜·대상 독자·문체·서술 각도만 바꾼 같은 답변은 새 글이 아닙니다.
 같은 키워드라도 질문과 답할 내용이 실제로 다를 때만 별도 후보로 제안합니다.
-같은 질문의 답이 바뀌었다면 기존 발행 주제 ID와 달라진 답·확인할 원문을 followUp에 적습니다. 이런 후보는 자동 신규 저장이 아니라 갱신 검토로 안내됩니다.
+같은 질문의 답이 바뀌었다면 기존 발행 주제 ID와 달라진 답을 followUp에 적습니다. 이런 후보는 자동 신규 저장이 아니라 갱신 검토로 안내됩니다.
 
 ## 금융 안전
 개별 종목 매수·매도 권유, 목표가·수익률 예측, 원금·수익·승인 보장, 대출 알선은 금지합니다.

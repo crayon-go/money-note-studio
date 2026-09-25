@@ -55,11 +55,6 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
       evidenceNeeded: ["국토교통부 공공주택 특별법 시행규칙 신생아 공급 자격"],
     } },
   ];
-  const compoundDocument = { ...suggestions[1], title: "여러 문서를 한 항목에 묶은 후보", keyword: "신생아공급자격",
-    brief: { ...suggestions[1].brief,
-      question: "신생아공급자격은 어떤 문서에서 확인하는가?",
-      evidenceNeeded: ["국토교통부 공공주택 특별법 시행규칙과 해당 모집공고의 신생아 공급 자격"],
-    } };
   const xml = (item: TopicSuggestion, brief: unknown = item.brief) =>
     `<topic><title>${item.title}</title><keyword>${item.keyword}</keyword><category>${item.category}</category><difficulty>${item.difficulty}</difficulty><brief>${JSON.stringify(brief)}</brief></topic>`;
   const malformedTitle = "답변 범위가 빠진 청약 계획";
@@ -68,7 +63,7 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
   const wrongCategory = { ...suggestions[1], title: "요청하지 않은 카테고리의 후보", category: "경제이슈::정책·제도" };
   const responseXml = [
     xml(suggestions[0]), xml({ ...suggestions[0], title: malformedTitle }, missingScope),
-    xml(suggestions[1]), xml(compoundDocument), xml(wrongCategory),
+    xml(suggestions[1]), xml(wrongCategory),
   ].join("\n");
   const titlesByQuery = new Map(suggestions.map((item) => [item.keyword,
     ["자격 심사", "공식 공고 읽기", "서류 준비", "적용 시점"].map((suffix) => `${item.keyword} ${suffix}`),
@@ -183,8 +178,6 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
       assert.ok(result.warnings.some((warning) => /읽을 수 없는 후보 1개/.test(warning)));
       assert.ok(result.dedupeRejected.some((item) => item.title === malformedTitle && /브리프 필드 누락/.test(item.reason)),
         "답변 범위는 필수이며 누락 후보만 거절합니다.");
-      assert.ok(result.dedupeRejected.some((item) => item.title === compoundDocument.title && item.against === "(확인 자료)" &&
-        /여러 문서|이름 없는/.test(item.reason)), "여러 문서나 이름 없는 문서를 묶은 신규 후보를 저장 전에 거절합니다.");
       assert.ok(result.dedupeRejected.some((item) => item.title === wrongCategory.title && item.against === "(카테고리)"));
       assert.doesNotMatch(JSON.stringify(result), /기회\s*50/);
       return result;
@@ -230,7 +223,7 @@ export async function runTopicSuggestRouteTests(): Promise<void> {
     const first = await request(2, suggestions.map((item) => item.keyword));
     assert.equal(first.added, 2);
     assert.equal(first.ids.length, 2);
-    assert.equal(first.dedupeRejected.length, 3);
+    assert.equal(first.dedupeRejected.length, 2);
     assert.ok(first.warnings.some((warning) => /후보 2개.*검색량이 미확인/.test(warning)));
     assertStored(first.ids);
     const firstRows = rows();

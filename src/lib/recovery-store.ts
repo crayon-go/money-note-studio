@@ -15,8 +15,7 @@ export interface RecoverySession {
 }
 export const recoveryHash = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 export const recoveryLimits = (): Record<RecoveryAction, number> => ({
-  collect: intSetting("recovery_collect_max_attempts"), write: intSetting("recovery_write_max_attempts"),
-  images: intSetting("recovery_images_max_attempts"),
+  write: intSetting("recovery_write_max_attempts"), images: intSetting("recovery_images_max_attempts"),
 });
 export function recoveryLeaseUntil(): string {
   // KST 저장 시각은 초 단위다. 절삭 때문에 실제 작업 제한보다 소유권이 먼저 끝나지 않게 한다.

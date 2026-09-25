@@ -17,7 +17,6 @@ import { setSetting } from "../src/lib/settings-store";
 import { recoverStaleStateOnBoot } from "../src/lib/stale-recovery";
 import { GET as preflight } from "../src/app/api/publish/preflight/route";
 import { PATCH as patchTopic, DELETE as deleteTopic } from "../src/app/api/topics/[id]/route";
-import { attachEvidenceForFixture } from "./evidence-fixture-store";
 
 export async function runPublicationRecoveryTests(): Promise<void> {
   assert.equal(process.env.NODE_ENV, "test");
@@ -107,7 +106,6 @@ export async function runPublicationRecoveryTests(): Promise<void> {
       (topic_id, title, body_md, tags, meta_description, tistory_category, generated_at, updated_at)
       VALUES (?, ?, ?, '', '', ?, ${SQL_NOW}, ${SQL_NOW})`).run(topicId, title, body, category).lastInsertRowid);
     draftIds.push(draftId);
-    attachEvidenceForFixture(draftId);
     const directory = dataPath("thumbnails", String(draftId));
     await fs.mkdir(dataPath("thumbnails"), { recursive: true });
     await fs.mkdir(directory);
@@ -643,7 +641,7 @@ export async function runPublicationRecoveryTests(): Promise<void> {
     const revisionAt = cli.indexOf("const expectedRevision = draftContentRevision(draft)");
     const sessionAt = cli.indexOf("await ensureNaverSession(");
     const transactionAt = cli.indexOf("receiptId = conn.transaction(() => {");
-    const inspectAt = cli.indexOf("inspectDraftForPublication(draft.id, scheduledAt)", transactionAt);
+    const inspectAt = cli.indexOf("inspectDraftForPublication(draft.id)", transactionAt);
     const revisionCheckAt = cli.indexOf("draftContentRevision(current) !== expectedRevision", transactionAt);
     const receiptAt = cli.indexOf("INSERT INTO publish_schedules", transactionAt);
     const commitAt = cli.indexOf("}).immediate()", transactionAt);

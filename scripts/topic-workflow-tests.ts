@@ -23,7 +23,6 @@ import { BatchDraftButton } from "../src/app/home/batch-draft-button";
 import { buildDashboardStats } from "../src/app/home/dashboard-panels";
 import { filterTopics, groupBySection } from "../src/app/home/topic-utils";
 import type { CreatingState, TopicRow } from "../src/app/home/types";
-import { attachEvidenceForFixture } from "./evidence-fixture-store";
 
 export async function runTopicWorkflowTests(): Promise<void> {
   assert.equal(process.env.NODE_ENV, "test");
@@ -58,7 +57,6 @@ export async function runTopicWorkflowTests(): Promise<void> {
       VALUES ('워크플로 조건 확인',?,?,${SQL_NOW})`).run(category, status).lastInsertRowid);
     const draftId = Number(conn.prepare(`INSERT INTO drafts (topic_id,title,body_md,generated_at,updated_at)
       VALUES (?,'워크플로 조건 확인',?,${SQL_NOW},${SQL_NOW})`).run(id, body).lastInsertRowid);
-    attachEvidenceForFixture(draftId);
     const directory = dataPath("thumbnails", String(draftId));
     await fs.mkdir(directory, { recursive: true });
     directories.push(directory);
