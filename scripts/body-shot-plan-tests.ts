@@ -38,7 +38,8 @@ export async function runBodyShotPlanPureTests() {
   assert.equal(sha(JSON.stringify([...plan])), "992b1e94be2ae71ee15ba3f861e0ebbf023833c73b6a42dd5faa6adedbf6e73d",
     "대표 개선이 기존 본문 장면·근거를 바꾸지 않는다");
   const bodyPrompts = [...plan.values()].map((scene) => buildBodyImagePrompt(CONTEXT, "", undefined, scene));
-  assert.equal(sha(JSON.stringify(bodyPrompts)), "189410d433578cd9e43b77c60aec32cc7b08a528c7133a921c71a1debdd88c7f",
+  // 2026-09-27: 설명용 예시 규칙 한 줄을 "생각하는 상황만"에서 "브리프의 피사체만"으로 바꿔 명시적으로 교체했다.
+  assert.equal(sha(JSON.stringify(bodyPrompts)), "4bec59deaeee0839999d3754868520ca93e9c8cd6240332596aecc9cb5983100",
     "대표 개선이 기존 본문 프롬프트를 바꾸지 않는다");
   assert.deepEqual([...plan.values()].map((scene) => buildBodyImagePrompt({ ...CONTEXT, bodyMd: BODY }, "", undefined, scene)), bodyPrompts,
     "대표용 전체 원고 전달이 본문 장면 프롬프트에는 영향을 주지 않는다");
@@ -232,15 +233,29 @@ export async function runBodyShotPlanPureTests() {
     { sectionIndex: 0.5, md: concrete[0][0] },
   ]);
   assert.deepEqual([...excluded.keys()], [0]);
-  const fallback = planBodySceneSegments(Array.from({ length: 8 }, (_, sectionIndex) => ({ sectionIndex, md: "조건의 적용 범위를 살핀다." })));
-  assert.deepEqual([...fallback.values()].slice(0, 3).map((scene) => scene.shotType), ["medium-close", "over-shoulder", "medium"]);
-  for (const scene of fallback.values()) {
+  const fallbackSegments = Array.from({ length: 8 }, (_, sectionIndex) => ({ sectionIndex, md: "조건의 적용 범위를 살핀다." }));
+  const fallback = planBodySceneSegments(fallbackSegments);
+  assert.deepEqual(fallback, planBodySceneSegments(fallbackSegments), "같은 본문은 같은 폴백 계획을 만든다");
+  const fallbackScenes = [...fallback.values()];
+  // 폴백이 한 장면뿐이던 동안 단서 없는 해설 글의 본문 사진이 전부 같은 인물·창가였다(2026-09-27).
+  assert.equal(new Set(fallbackScenes.slice(0, 6).map((scene) => scene.subject)).size, 6, "단서 없는 조각 여섯은 서로 다른 장면을 받는다");
+  assert.equal(new Set(fallbackScenes.map((scene) => scene.sceneKey)).size, fallbackScenes.length, "한 글 안에서 같은 장면·구도를 반복하지 않는다");
+  assert.equal(fallbackScenes[6].subject, fallbackScenes[0].subject, "장면이 한 바퀴 돌면 사용 횟수 순으로 다시 시작한다");
+  for (const scene of fallbackScenes) {
     assert.equal(scene.role, "illustrative");
     assert.equal(scene.fallbackReason, "no-positive-concrete-cue");
     assert.equal(scene.support, "조건의 적용 범위를 살핀다.");
-    assert.equal(scene.sceneKey, `illustrative:${scene.shotType}`);
-    assert.match(buildBodyImagePrompt(CONTEXT, "", undefined, scene), /설명용 예시 폴백 사유: no-positive-concrete-cue/);
+    assert.match(scene.subject, /^설명용 예시: /);
+    assert.doesNotMatch(scene.subject, /스마트폰|컴퓨터|종이|서류|창구|아파트|건설|책상|머그컵|저금통|동전|노트/);
+    assert.ok(scene.sceneKey.startsWith("illustrative:") && scene.sceneKey.endsWith(`:${scene.shotType}`));
+    const prompt = buildBodyImagePrompt(CONTEXT, "", undefined, scene);
+    assert.match(prompt, /설명용 예시 폴백 사유: no-positive-concrete-cue/);
+    assert.ok(!prompt.includes(`${scene.shotType} (하나의 연속된 공간을 중간 거리에서 관찰한다)`), `${scene.shotType} 구도 설명이 있어야 한다`);
+    assert.doesNotMatch(prompt, /생각하는 상황만/);
   }
+  const firstSubjects = new Set(Array.from({ length: 12 }, (_, i) =>
+    planBodySceneSegments([{ sectionIndex: 0, md: `조건의 적용 범위를 ${i}번째로 살핀다.` }]).get(0)!.subject));
+  assert.ok(firstSubjects.size > 1, "글마다 폴백의 시작 장면이 달라야 여러 글의 첫 사진이 모두 같지 않다");
   assert.equal(illustrativeBodyScene("").fallbackReason, "no-usable-excerpt");
   const oldRole: VisualSceneRole = { role: "legacy-unknown", shotType: "unsupported-camera", subject: "실제 기관의 수익 인증 화면", action: "상승 수치를 보여준다" };
   const noPlan = buildBodyImagePrompt(CONTEXT, "", "조건을 확인한다.");

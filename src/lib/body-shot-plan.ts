@@ -112,18 +112,64 @@ function positiveHits(text: string, cues: RegExp): number {
   }).map((match) => match[0])).size;
 }
 
-// 구체적 현장을 뒷받침하지 못할 때 독자의 검토 행위만 예시로 삼는다. 실제 장소나 사건을
-// 지어내지 않고 원문 발췌와 폴백 사유를 남기므로, 임의의 복도·야경보다 안전한 폴백이다.
-export function illustrativeBodyScene(excerpt: string, fallbackReason = "no-positive-concrete-cue"): BodyScenePlan {
+interface IllustrativeScene {
+  key: string;
+  subject: string;
+  action: string;
+  shots: readonly string[];
+}
+
+// 구체적 현장을 뒷받침하지 못할 때 쓰는 설명용 예시. 폴백이 "독자의 어깨와 손" 하나뿐이던
+// 동안 경제 해설 글은 조각 대부분이 단서를 못 찾아(최근 77장 중 69장) 같은 사람·같은 종이·같은
+// 창가가 구도 이름만 바꿔 연달아 올라갔다. 그래서 어느 것도 실제 장소·기관·사건을 주장하지 않는
+// 장면 여럿을 두고, 한 글 안에서는 겹치지 않게 돌린다. 단서가 없는 조각에는 관련성으로 가를
+// 근거가 없으므로 이 안에서 순환하는 것이 "관련 후보 안에서만 반복을 줄인다"와 어긋나지 않는다.
+const ILLUSTRATIVE_SCENES: readonly IllustrativeScene[] = [
+  { key: "reader", subject: "설명용 예시: 창가에서 생각에 잠긴 익명 인물의 뒷모습과 어깨",
+    action: "논점을 숙고하는 순간. 손에는 아무것도 들지 않고, 배경의 장소·기관은 식별할 수 없게 한다",
+    shots: ["over-shoulder", "medium", "low-key"] },
+  { key: "facade", subject: "설명용 예시: 특정 건물을 식별할 수 없는 업무지구 고층 건물의 유리·금속 외벽",
+    action: "반복되는 창과 외벽에 비친 하늘을 관찰한다. 간판·로고·기관 표식은 넣지 않는다",
+    shots: ["low-angle", "reflection", "environment-wide"] },
+  { key: "street", subject: "설명용 예시: 도심 보행로를 지나는 초점 밖 통행인들의 흐름",
+    action: "평범한 일상의 이동을 관찰한다. 얼굴은 알아볼 수 없게 흐리고 특정 장소·상점 간판을 넣지 않는다",
+    shots: ["environment-wide", "medium", "low-angle"] },
+  { key: "room", subject: "설명용 예시: 사람이 떠난 빈 회의실의 테이블과 의자",
+    action: "창으로 드는 측광이 테이블 위에 긴 그림자를 만든다. 서류·기기·화면은 올려 두지 않는다",
+    shots: ["medium", "low-key", "environment-wide"] },
+  { key: "texture", subject: "설명용 예시: 석재·금속 면 위에 떨어진 창틀 그림자와 빛의 경계",
+    action: "빛과 그림자의 형태만으로 화면을 구성한다. 물건을 추가하지 않는다",
+    shots: ["macro-texture", "low-key", "close-up"] },
+  { key: "city", subject: "설명용 예시: 해 질 무렵 높은 곳에서 내려다본 도시 교차로와 차량 흐름",
+    action: "도시의 규모와 움직임을 멀리서 관찰한다. 특정 도시·건물을 알아볼 수 있는 랜드마크는 넣지 않는다",
+    shots: ["environment-wide", "low-key", "reflection"] },
+];
+
+// 글마다 폴백의 시작 장면을 달리해 여러 글의 첫 사진이 모두 같은 장면이 되지 않게 한다.
+// 스케줄과 같은 이유로 무작위가 아니라 본문 해시다 — 한 장만 다시 뽑아도 전체 계획이 같아야 한다.
+function textHash(text: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  return hash;
+}
+
+// 실제 장소나 사건을 지어내지 않고 원문 발췌와 폴백 사유를 남기므로, 임의의 복도·야경보다
+// 안전한 폴백이다. 계획 없이 직접 호출하면 첫 장면을 쓴다.
+export function illustrativeBodyScene(
+  excerpt: string,
+  fallbackReason = "no-positive-concrete-cue",
+  scene: IllustrativeScene = ILLUSTRATIVE_SCENES[0],
+  shotType: string = scene.shots[0],
+): BodyScenePlan {
   const sentence = evidenceSentences(excerpt)[0];
   return {
     role: "illustrative",
-    shotType: "medium-close",
-    subject: "설명용 예시: 이 대목을 검토하는 익명 독자의 어깨와 손",
-    action: "발췌의 논점을 숙고하는 설명용 연출. 구체적 장소·기관·기기·서류는 추정하지 않고 배경을 식별할 수 없게 한다",
+    shotType,
+    subject: scene.subject,
+    action: scene.action,
     support: sentence?.support ?? "",
     fallbackReason: sentence ? fallbackReason : "no-usable-excerpt",
-    sceneKey: "illustrative:medium-close",
+    sceneKey: `illustrative:${scene.key}:${shotType}`,
   };
 }
 
@@ -136,12 +182,17 @@ export function planBodySceneSegments(
   const masked = maskNonEvidence(ordered.map((segment) => segment.md).join("\n\n"));
   const assigned = new Map<number, BodyScenePlan>();
   const used = new Map<string, number>();
+  const plannable = (segment: (typeof ordered)[number]) => Number.isInteger(segment.sectionIndex)
+    && segment.sectionIndex >= 0 && !segment.isClosing
+    && !CLOSING_COMMENT_RE.test(segment.md.trim()) && !/^출처:/.test(segment.md.trim());
+  // 호출부마다 맺음·출처 조각을 넘기거나 빼므로, 사진이 붙는 조각만으로 시작 장면을 정한다.
+  const start = textHash(ordered.filter(plannable).map((segment) => segment.md).join("\n\n")) % ILLUSTRATIVE_SCENES.length;
+  const illustrativeOrder = ILLUSTRATIVE_SCENES.map((_, i) => ILLUSTRATIVE_SCENES[(start + i) % ILLUSTRATIVE_SCENES.length]);
   let offset = 0;
   for (const segment of ordered) {
     const segmentMask = masked.slice(offset, offset + segment.md.length);
     offset += segment.md.length + 2;
-    if (!Number.isInteger(segment.sectionIndex) || segment.sectionIndex < 0 || segment.isClosing
-      || CLOSING_COMMENT_RE.test(segment.md.trim()) || /^출처:/.test(segment.md.trim())) continue;
+    if (!plannable(segment)) continue;
     const sentences = evidenceSentences(segment.md, segmentMask);
     const candidates = SCENE_CUES.flatMap((cue, cueIndex) => sentences.flatMap((sentence, sentenceIndex) => {
       // 모바일이 명시된 온라인 절차를 다양성 때문에 데스크톱으로 바꾸지 않는다.
@@ -156,11 +207,13 @@ export function planBodySceneSegments(
       || a.sentenceIndex - b.sentenceIndex || a.cueIndex - b.cueIndex);
     const candidate = candidates[0];
     if (!candidate) {
-      const fallback = illustrativeBodyScene(sentences[0]?.support ?? "");
-      const shots = ["medium-close", "over-shoulder", "medium"];
-      fallback.shotType = [...shots].sort((a, b) =>
-        (used.get(`illustrative:${a}`) ?? 0) - (used.get(`illustrative:${b}`) ?? 0))[0];
-      fallback.sceneKey = `illustrative:${fallback.shotType}`;
+      // 정렬은 안정적이므로 사용 횟수가 같으면 이 글의 시작 순서를 따른다.
+      const scene = [...illustrativeOrder].sort((a, b) =>
+        (used.get(`illustrative:${a.key}`) ?? 0) - (used.get(`illustrative:${b.key}`) ?? 0))[0];
+      const shotType = [...scene.shots].sort((a, b) =>
+        (used.get(`illustrative:${scene.key}:${a}`) ?? 0) - (used.get(`illustrative:${scene.key}:${b}`) ?? 0))[0];
+      const fallback = illustrativeBodyScene(sentences[0]?.support ?? "", undefined, scene, shotType);
+      used.set(`illustrative:${scene.key}`, (used.get(`illustrative:${scene.key}`) ?? 0) + 1);
       used.set(fallback.sceneKey, (used.get(fallback.sceneKey) ?? 0) + 1);
       assigned.set(segment.sectionIndex, fallback);
       continue;
