@@ -9,7 +9,7 @@ import {
   todayRequestCount,
 } from "./neighbor-job";
 import { isSafeCommentText } from "./neighbor-template-quality";
-import { breakerMessage, failureBreakerThreshold } from "./automation-pace";
+import { breakerMessage, failureBreakerThreshold, requestGapMs } from "./automation-pace";
 import { rollRunTarget, runTargetNotice, type RunTargetEvent } from "./neighbor-run-target";
 import { intSetting } from "./settings";
 import { recordAccountEvent } from "./account-events";
@@ -149,7 +149,7 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
     let consecutiveFailures = 0;
     // 실행 시작 시점에 한 번 읽는다 — 루프 도중 값이 바뀌면 로그 해석이 어려워진다.
     const breakerThreshold = failureBreakerThreshold();
-    const extraWaitMs = intSetting("neighbor_request_extra_sec") * 1000;
+    const gapSpreadSec = intSetting("neighbor_request_interval_spread_sec");
     const ghostWithinMs = activeWithinMs();
     let index = 0;
     let capacityChecked = false;
@@ -310,8 +310,10 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
       }
 
       if (summary.requested >= target) break;
-      input.onEvent?.({ type: "step", message: `다음 후보까지 ${input.intervalSeconds}초 대기 (성공 ${summary.requested}/${target})` });
-      await waitBeforeNextRequest(input.intervalSeconds, extraWaitMs, input.signal);
+      // 간격은 사람 사이마다 새로 뽑는다 — 실행 시작에 한 번 정하면 이번 실행 내내 같은 간격이다.
+      const gapMs = requestGapMs(input.intervalSeconds, gapSpreadSec);
+      input.onEvent?.({ type: "step", message: `다음 후보까지 ${Math.round(gapMs / 1000)}초 대기 (성공 ${summary.requested}/${target})` });
+      await waitBeforeNextRequest(gapMs, input.signal);
     }
 
     input.onEvent?.({ type: "summary", summary });
@@ -830,11 +832,7 @@ function throwIfAborted(signal?: AbortSignal) {
   if (signal?.aborted) throw new Error("서로이웃 신청 작업이 취소되었습니다.");
 }
 
-async function waitBeforeNextRequest(seconds: number, extraMs: number, signal?: AbortSignal) {
-  // 무작위 추가 시간은 매번 같은 간격으로 신청하지 않기 위한 것이라 재현성이 필요 없다
-  // (발행 스케줄러와 반대 — 그쪽은 재계산 때 같은 결과가 나와야 한다).
-  const extra = Math.floor(Math.random() * Math.max(0, extraMs));
-  const ms = Math.max(0, seconds * 1000 + extra);
+async function waitBeforeNextRequest(ms: number, signal?: AbortSignal) {
   await new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error("서로이웃 신청 작업이 취소되었습니다."));

@@ -74,6 +74,17 @@ export function nextPaceMs(pace: Pace, extraMs = 0): number {
   return pace.minSec * 1000 + extraMs + Math.floor(Math.random() * pace.extraSec * 1000);
 }
 
+/**
+ * 서로이웃 신청 사이 대기 ms. 기본 간격을 가운데 두고 ±폭 안에서 **호출할 때마다** 새로 뽑는다
+ * (15초 ±5초 → 10~20초). 실행 시작에 한 번 정해 두면 30명 내내 같은 간격이 되므로 사람 사이마다
+ * 부른다. 폭이 기본 간격보다 크면 음수가 되지 않게 0에서 멈춘다.
+ */
+export function requestGapMs(baseSec: number, spreadSec: number): number {
+  const spreadMs = Math.max(0, spreadSec) * 1000;
+  const offset = Math.floor(Math.random() * (spreadMs * 2 + 1)) - spreadMs;
+  return Math.max(0, baseSec * 1000 + offset);
+}
+
 /** 사람이 읽을 수 있는 중단 사유. 5개 러너가 같은 문구를 쓴다. */
 export function breakerMessage(threshold: number, cause: string): string {
   return `연속 실패 ${threshold}회 — ${cause} 가능성이 있어 중단합니다.`;

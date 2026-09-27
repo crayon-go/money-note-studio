@@ -146,10 +146,11 @@ export default function NeighborsPage() {
   const commentStrategy = settings.text("neighbor_comment_sort") === "added" ? "added" : "updated";
   // 활동 계획 문구의 간격은 설정에서 계산한다. "2~5초"처럼 적어두면 설정을 바꿔도
   // 화면만 옛 숫자로 남아, 사용자가 보는 값과 실제로 도는 값이 갈린다.
-  const requestPaceText = paceRangeText(
-    settings.int("neighbor_request_interval_sec"),
-    settings.int("neighbor_request_extra_sec")
-  );
+  // 신청 간격은 기본 간격이 가운데인 ±폭이다(하트·댓글은 기본 + 추가 시간).
+  const requestGapBase = settings.int("neighbor_request_interval_sec");
+  const requestGapSpread = settings.int("neighbor_request_interval_spread_sec");
+  const requestGapLow = Math.max(0, requestGapBase - requestGapSpread);
+  const requestPaceText = paceRangeText(requestGapLow, requestGapBase + requestGapSpread - requestGapLow);
   const likePaceText = paceRangeText(settings.int("like_pace_min_sec"), settings.int("like_pace_extra_sec"));
   const commentPaceText = paceRangeText(settings.int("comment_pace_min_sec"), settings.int("comment_pace_extra_sec"));
   const likeTargetCount = settings.int("like_feed_per_run");
@@ -522,8 +523,9 @@ export default function NeighborsPage() {
 
                 <div className="grid gap-4 md:grid-cols-2">
                   <SettingNumberField settings={settings} settingKey="neighbor_request_per_run" />
-                  <SettingNumberField settings={settings} settingKey="neighbor_request_interval_sec" />
                   <SettingNumberField settings={settings} settingKey="neighbor_request_count_spread" />
+                  <SettingNumberField settings={settings} settingKey="neighbor_request_interval_sec" />
+                  <SettingNumberField settings={settings} settingKey="neighbor_request_interval_spread_sec" />
                 </div>
                 <SettingsSaveNotice settings={settings} />
 

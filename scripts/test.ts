@@ -98,6 +98,7 @@ import { classifyImageJobResult } from "../src/lib/image-job-result";
 import { startPublishJob } from "../src/lib/publish-job";
 import { startNeighborJob } from "../src/lib/neighbor-job";
 import { rollRunTarget, runTargetNotice } from "../src/lib/neighbor-run-target";
+import { requestGapMs } from "../src/lib/automation-pace";
 import { POST as regenerateDraftImage } from "../src/app/api/drafts/[id]/body-images/regenerate/route";
 import { DELETE as deleteDraftImages } from "../src/app/api/drafts/[id]/thumbnails/route";
 import Database from "better-sqlite3";
@@ -332,6 +333,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "naver-publisher: aligns body left, not center", fn: testPublisherLeftAlignContract },
   { name: "naver-publisher: dry-run dump detects the representative image", fn: testDryRunRepresentativeDetection },
   { name: "neighbors: no self-imposed daily request cap", fn: testNeighborRequestHasNoDailyCap },
+  { name: "neighbors: request gap is base ± spread, drawn per request", fn: testNeighborRequestGapIsPerRequestSpread },
   { name: "neighbors: request count varies inside the configured spread", fn: testNeighborRequestSpread },
   { name: "neighbors: every count-based runner rolls its target", fn: testRunTargetSpreadAppliedToAllRunners },
   { name: "neighbors: handles both group UI branches (existing group / new group)", fn: testNeighborGroupBranches },
@@ -3800,6 +3802,27 @@ async function testNeighborRequestHasNoDailyCap() {
     "실행 목표를 하루 누적으로 다시 자르고 있다");
   const job = await fs.readFile(path.join(process.cwd(), "src/lib/neighbor-job.ts"), "utf8");
   assert.doesNotMatch(job, /requestDailyCap/);
+}
+
+// 신청 사이 간격은 기본 간격이 가운데인 ±폭이고, 사람 사이마다 새로 뽑는다(2026-09-27, 사용자 요청).
+// 예전 '추가 대기 시간'은 0~N초를 더하기만 해서 15초 설정이 15~20초로 돌았다.
+async function testNeighborRequestGapIsPerRequestSpread() {
+  assert.equal(settingDef("neighbor_request_extra_sec"), undefined, "더하기만 하던 추가 대기 설정이 되살아났다");
+  assert.equal(settingDef("neighbor_request_interval_spread_sec")?.default, 5);
+  const seen = new Set<number>();
+  for (let i = 0; i < 2000; i++) {
+    const ms = requestGapMs(15, 5);
+    assert.ok(ms >= 10_000 && ms <= 20_000, `간격 ${ms}ms가 10~20초 밖으로 나갔다`);
+    seen.add(Math.round(ms / 1000));
+  }
+  assert.ok(seen.has(10) && seen.has(20) && seen.has(15), `간격이 범위 양끝까지 퍼지지 않는다: ${[...seen].sort()}`);
+  assert.equal(requestGapMs(15, 0), 15_000, "폭 0인데 기본 간격 그대로가 아니다");
+  for (let i = 0; i < 200; i++) assert.ok(requestGapMs(3, 10) >= 0, "폭이 기본 간격보다 클 때 음수 대기가 된다");
+
+  // 실행 시작에 한 번이 아니라 대기 직전에 매번 뽑는지 소스로 고정한다(브라우저 없이 루프를 돌릴 수 없다).
+  const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-neighbor.ts"), "utf8");
+  assert.match(source, /const gapMs = requestGapMs\(input\.intervalSeconds, gapSpreadSec\);[\s\S]{0,300}await waitBeforeNextRequest\(gapMs, input\.signal\)/,
+    "신청 간격을 사람 사이마다 새로 뽑지 않는다");
 }
 
 // 모바일 BuddyAddForm은 그룹 UI를 상호배타적 두 분기로 렌더한다(AngularJS `ng-if`):

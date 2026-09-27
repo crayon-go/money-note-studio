@@ -302,18 +302,20 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     group: "neighbor_request",
     label: "신청 사이 기본 간격",
     unit: "초",
-    help: "신청 하나를 마치고 다음 신청까지 기본으로 기다리는 시간. 여기에 아래 '추가 대기 시간'이 무작위로 더해진다.",
+    help: "신청 하나를 마치고 다음 신청까지 기다리는 시간의 가운데 값. 아래 '신청 간격 무작위 폭'만큼 위아래로 매번 달라진다.",
   },
+  // neighbor_request_extra_sec(기본 간격에 0~N초를 더하기만 하던 값)는 없다(2026-09-27).
+  // 15초에 5초면 15~20초라 설정한 기본 간격이 사실상 최솟값이었다. 이제 기본 간격이 가운데다.
   {
-    key: "neighbor_request_extra_sec",
+    key: "neighbor_request_interval_spread_sec",
     type: "int",
     default: 5,
     min: 0,
     max: 60,
     group: "neighbor_request",
-    label: "신청 추가 대기 시간",
+    label: "신청 간격 무작위 폭",
     unit: "초",
-    help: "기본 간격에 0초~이 값 사이의 무작위 시간을 더한다. 0으로 두면 매번 정확히 같은 간격으로 신청해서 사람이 아니라는 게 드러난다.",
+    help: "신청과 신청 사이마다 기본 간격에서 이 폭만큼 위아래로 새로 정한다. 15초에 5초면 사람마다 10~20초. 0이면 매번 정확히 같은 간격으로 신청해서 사람이 아니라는 게 드러난다.",
   },
   // neighbor_request_daily_cap은 없다(2026-09-27). 1회 신청 개수를 사용자가 직접 정하고,
   // 하루 누적으로 자르는 두 번째 숫자가 그 개수를 조용히 줄였다(80명 설정이 50명에서 끝났다).
