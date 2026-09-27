@@ -85,6 +85,9 @@ interface BodyImageSection {
   fallbackFrom?: string | null;
   quality?: { score: number; status: CheckStatus; reasons: string[] } | null;
   scenePlan?: BodyScenePlan;
+  // 서버 SDK를 끌어오는 summary-card.ts를 클라이언트에서 import하지 않으려고 모양만 옮긴다.
+  summaryCard?: { status: "done"; headline: string; points: { icon: string; text: string; support: string }[] }
+    | { status: "skipped"; reason: string };
 }
 
 interface ImageQualityReport {
@@ -145,7 +148,7 @@ export default function EditPage({ params }: { params: Promise<{ id: string }> }
   const visibleImages = images?.map((image) => {
     const ownUrl = image.imageUrl?.startsWith(`/api/drafts/${draft?.id}/thumbnails/images/`) &&
       /^[-a-zA-Z0-9._]+\.(png|jpg)$/.test(image.imageUrl.split("/").at(-1) ?? "");
-    return hideImages || !ownUrl ? { ...image, imageUrl: null, scenePlan: undefined } : image;
+    return hideImages || !ownUrl ? { ...image, imageUrl: null, scenePlan: undefined, summaryCard: undefined } : image;
   }) ?? null;
 
   useEffect(() => {
@@ -1293,6 +1296,18 @@ function ImagePanel({
                 {s.status === "failed" && s.error && (
                   <p className="text-[10px] leading-snug text-fail-fg">{s.error}</p>
                 )}
+                {!isRep && s.summaryCard && (s.summaryCard.status === "done" ? (
+                  <details className="text-[10px] leading-relaxed text-ink-mid">
+                    <summary className="cursor-pointer font-semibold">한눈에 보기 카드</summary>
+                    <p className="mt-1 font-semibold">{s.summaryCard.headline}</p>
+                    <ul className="mt-1 list-disc pl-4">
+                      {s.summaryCard.points.map((point) => <li key={point.text}>{point.text}</li>)}
+                    </ul>
+                    <p className="mt-1">요점마다 본문 문단을 근거로 확인했지만, 문구가 본문의 뜻과 같은지는 직접 확인해주세요.</p>
+                  </details>
+                ) : (
+                  <p className="text-[10px] leading-snug text-warn-fg">한눈에 보기 카드 없이 일반 사진으로 두었습니다: {s.summaryCard.reason}</p>
+                ))}
                 {!isRep && s.scenePlan && (
                   <details className="text-[10px] leading-relaxed text-ink-mid">
                     <summary className="cursor-pointer font-semibold">장면 생성 지시</summary>

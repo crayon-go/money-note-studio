@@ -114,7 +114,7 @@ export async function POST(
       { status: 400 }
     );
   }
-  const { heading, sectionSummary, sceneRole } = section;
+  const { heading, sectionSummary, sceneRole, summaryCard } = section;
   const loadCache = () => (conn.prepare("SELECT payload FROM draft_body_images WHERE draft_id = ?")
     .get(draftId) as { payload: string } | undefined)?.payload;
   const originalRaw = loadCache();
@@ -158,7 +158,8 @@ export async function POST(
       sectionIndex,
       heading,
       sectionSummary,
-      sceneRole
+      sceneRole,
+      { summaryCard }
     );
     candidateUrl = result.imageUrl;
     if (result.status !== "done" || !result.imageUrl) {

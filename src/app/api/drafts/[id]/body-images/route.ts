@@ -4,6 +4,7 @@ import type { BodyImagesPayload } from "@/lib/db";
 import { imageSlotsForBody } from "@/lib/markdown";
 import { analyzeImageQuality } from "@/lib/image-quality";
 import { recoveryImageSourceKey } from "@/lib/recovery-model";
+import { isSummaryCardRecord } from "@/lib/summary-card";
 
 // 본문 이미지 목록 조회.
 // 저장된 본문 이미지(draft_body_images) + 현재 body_md의 이미지 슬롯을 합쳐
@@ -46,6 +47,7 @@ export async function GET(
       if (scene !== undefined && (!scene || typeof scene !== "object" || Array.isArray(scene) ||
         ["role", "shotType", "subject", "action", "support", "sceneKey"].some((key) => typeof scene[key] !== "string") ||
         (scene.fallbackReason !== null && typeof scene.fallbackReason !== "string"))) throw new Error("invalid scene plan");
+      if (image.summaryCard !== undefined && !isSummaryCardRecord(image.summaryCard)) throw new Error("invalid summary card");
       if (typeof image.sectionIndex !== "number" || !Number.isSafeInteger(image.sectionIndex) || image.sectionIndex < -1 ||
         indexes.has(image.sectionIndex) || typeof image.heading !== "string" ||
         (image.imageUrl !== null && typeof image.imageUrl !== "string") ||
@@ -114,6 +116,7 @@ export async function GET(
         modelUsed: img?.modelUsed ?? null,
         fallbackFrom: img?.fallbackFrom ?? null,
         ...(img?.scenePlan ? { scenePlan: img.scenePlan } : {}),
+        ...(img?.summaryCard ? { summaryCard: img.summaryCard } : {}),
       };
     });
   };

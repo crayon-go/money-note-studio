@@ -18,7 +18,8 @@ function normalizeThumbnailTitle(title: string): string {
 
 // 공백도 원문의 일부다. 줄 끝 공백을 남겨 lines.join("")이 정규화 원문과 같게 한다.
 // 이 분배는 동기식 제안일 뿐, 실제 크기 판정은 아래 Pango 래스터로만 한다.
-function balancedLines(text: string, count: number): string[] {
+// 요약 카드(`summary-card.ts`)도 같은 줄 나눔·실측 배치를 쓴다. 숫자와 단위를 줄 사이로 떼지 않는 규칙이 한 곳에 있어야 한다.
+export function balancedLines(text: string, count: number): string[] {
   if (count === 1 || !text) return [text];
   const chars = Array.from(graphemes.segment(text), (part) => part.segment);
   const target = chars.length / count;
@@ -90,12 +91,12 @@ export function coverKickerLabel(category: string | undefined | null): string {
   return normalizeThumbnailTitle(index < 0 ? raw : raw.slice(index + 2));
 }
 
-function renderText(text: string, size: number, weight: "Bold" | "SemiBold", fontDir: string) {
+export function renderText(text: string, size: number, weight: "Bold" | "SemiBold", fontDir: string, color = "#ffffff") {
   const escaped = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   // fontfile은 파일 등록, font는 등록된 패밀리/굵기 선택이다. 둘 다 필요하다.
   // width/height 자동 줄바꿈 없이 잉크 경계 전체를 PNG로 받아 그대로 합성한다.
   return sharp({ text: {
-    text: `<span foreground="#ffffff">${escaped}</span>`,
+    text: `<span foreground="${color}">${escaped}</span>`,
     font: `Pretendard ${weight} ${size}`,
     fontfile: path.join(fontDir, `Pretendard-${weight}.otf`),
     dpi: 72,
@@ -146,9 +147,9 @@ export async function assertTitleOverlayReady(): Promise<void> {
   }
 }
 
-async function fitText(
+export async function fitText(
   lines: string[], weight: "Bold" | "SemiBold", fontDir: string,
-  width: number, height: number, maxSize: number, minSize = 1,
+  width: number, height: number, maxSize: number, minSize = 1, color = "#ffffff",
 ) {
   type Raster = Awaited<ReturnType<typeof renderText>>;
   let best: { rasters: Raster[]; size: number; gap: number; height: number } | undefined;
@@ -159,7 +160,7 @@ async function fitText(
   while (low <= high) {
     let rasters: Raster[] | undefined;
     try {
-      rasters = await Promise.all(lines.map((line) => renderText(line, size, weight, fontDir)));
+      rasters = await Promise.all(lines.map((line) => renderText(line, size, weight, fontDir, color)));
     } catch (error) {
       // Cairo가 명시한 크기 초과만 부적합 후보로 본다. 폰트·원문 오류는 그대로 전달한다.
       if (!(error instanceof Error) || error.message.trim() !== "text: invalid value (typically too big) for the size of the input (surface, pattern, etc.)") throw error;

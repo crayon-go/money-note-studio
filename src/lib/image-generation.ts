@@ -25,6 +25,7 @@ import { splitBodyForImages } from "./markdown";
 import { logOperation } from "./operation-log";
 import { generateImagesStreaming, type ImageContext, type ImageSection } from "./thumbnails";
 import { SQL_NOW } from "./kst";
+import { isSummaryCardRecord } from "./summary-card";
 import { recoveryImageSourceKey } from "./recovery-model";
 
 interface DraftRow {
@@ -162,13 +163,15 @@ export function targetSections(
   );
   return [
     { sectionIndex: -1, heading: "" },
-    ...segments.map((segment) => ({
+    ...segments.map((segment, index) => ({
       sectionIndex: segment.sectionIndex,
       // 예전에는 소제목 문자열이 들어갔다. 소제목이 없어진 뒤로는 그 조각의 첫 문장을 쓴다 —
       // 이미지 프롬프트가 "이 부분이 무슨 이야기인지"를 알아야 장면이 본문과 붙는다.
       heading: segment.label,
       sectionSummary: summarizeMarkdownForImage(segment.md, 320),
       sceneRole: resolveSceneRole ? resolveSceneRole(segment.sectionIndex, segment.label) : planned?.get(segment.sectionIndex),
+      // 대표 이미지 다음, 본문 첫 사진 자리가 요약 카드다. 전체 생성·개별 재생성·복구가 이 표시를 같이 읽는다.
+      ...(index === 0 ? { summaryCard: true } : {}),
     })),
   ];
 }
@@ -401,7 +404,8 @@ function validStoredImage(value: unknown): value is BodyImage {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const image = value as BodyImage;
   const scene = image.scenePlan;
-  return Number.isSafeInteger(image.sectionIndex) && image.sectionIndex >= -1 && typeof image.heading === "string" &&
+  const validCard = image.summaryCard === undefined || isSummaryCardRecord(image.summaryCard);
+  return validCard &&Number.isSafeInteger(image.sectionIndex) && image.sectionIndex >= -1 && typeof image.heading === "string" &&
     (image.imageUrl === null || typeof image.imageUrl === "string") && (image.status === "done" || image.status === "failed") &&
     [image.error, image.modelUsed, image.fallbackFrom].every((field) => field === undefined || typeof field === "string") &&
     (scene === undefined || (!!scene && typeof scene === "object" && !Array.isArray(scene) &&

@@ -23,6 +23,7 @@ import { runMarkdownRenderingTests } from "./markdown-rendering-tests";
 import { runBodyPreviewTests } from "./body-preview-tests";
 import { runEditorReviewTests } from "./editor-review-tests";
 import { runBodyShotPlanTests } from "./body-shot-plan-tests";
+import { runSummaryCardTests } from "./summary-card-tests";
 import { runCoverOverlayTests } from "./cover-overlay-tests";
 import { runBrandAssetsTests, runBrandExportTests } from "./brand-assets-tests";
 import { runImageResumeTests } from "./image-resume-tests";
@@ -365,6 +366,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "images: rejects a regenerate request while the draft is locked", fn: testDraftImageRouteConflict },
   { name: "images: classifies success, partial, and fatal generation results", fn: testImageJobResultClassification },
   { name: "images: preserves body scenes and provenance across the stage 9 cover change", fn: runBodyShotPlanTests },
+  { name: "images: grounds summary card points in the body and keeps the photo when the card fails", fn: runSummaryCardTests },
   { name: "images: resumes checkpoints without relabeling stale images", fn: runImageResumeTests },
   { name: "images: regenerates offline with snapshots and atomic replacement", fn: runImageRegenerationTests },
   { name: "images: decodes actual files across readiness, recovery, and publication gates", fn: runImageIntegrityTests },
@@ -1729,12 +1731,15 @@ async function testCoverCaptionStyle() {
   // Black은 자획이 뭉쳐 편집 사진 위에서 무겁다. Bold + SemiBold 두 벌로 위계를 만든다.
   assert.match(code, /fitText\(lines, "Bold", fontDir, fitW, titleH, capFont,/);
   assert.match(code, /fitText\(\[label\], "SemiBold", fontDir, fitW, captionH,/);
-  assert.match(code, /lines\.map\(\(line\) => renderText\(line, size, weight, fontDir\)\)/);
+  assert.match(code, /lines\.map\(\(line\) => renderText\(line, size, weight, fontDir, color\)\)/);
   assert.match(code, /font: `Pretendard \$\{weight\} \$\{size\}`/);
   assert.match(code, /fontfile: path\.join\(fontDir, `Pretendard-\$\{weight\}\.otf`\)/);
   assert.doesNotMatch(code, /Pretendard-Black\.otf/, "Black 웨이트가 되살아났다");
   assert.match(code, /sharp\(\{ text: \{/);
-  assert.match(code, /foreground="#ffffff"/);
+  // 글자 색 인자는 요약 카드(먹색 글자)용이다. 대표 자막 호출은 색을 넘기지 않으므로 흰색 기본값이 계약이다.
+  assert.match(code, /foreground="\$\{color\}"/);
+  assert.match(code, /fontDir: string, color = "#ffffff"\)/);
+  assert.match(code, /minSize = 1, color = "#ffffff",/);
   assert.match(code, /raster\.info\.width <= width/);
   assert.match(code, /rasters\?\.reduce\(\(sum, raster\) => sum \+ raster\.info\.height, 0\)/);
   assert.match(code, /totalHeight <= height/);

@@ -575,6 +575,14 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     unit: "장",
   },
   {
+    key: "summary_card_enabled",
+    type: "bool",
+    default: true,
+    group: "content",
+    label: "첫 본문 사진을 요약 카드로",
+    help: "대표 이미지 다음에 오는 첫 본문 사진 아래에 글의 요점 3~4개를 아이콘과 함께 얹은 '한눈에 보기' 카드를 만든다. 요점을 본문 문단에서 확인하지 못한 글은 일반 사진으로 둔다. 이미 만든 사진은 바뀌지 않는다.",
+  },
+  {
     key: "trend_cache_ttl_min",
     type: "int",
     default: 180,

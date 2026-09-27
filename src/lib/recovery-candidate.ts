@@ -144,7 +144,8 @@ export async function stageRecoveryImages(
     if (!images.some((image) => image.sectionIndex === section.sectionIndex && image.status === "done")) {
       try {
         const generated = await (dependencies.generate ?? generateOneImage)(ctx, section.sectionIndex,
-          section.heading, section.sectionSummary, section.sceneRole, { signal, skipTransportRetries: true });
+          section.heading, section.sectionSummary, section.sceneRole,
+          { signal, skipTransportRetries: true, summaryCard: section.summaryCard });
         signal.throwIfAborted();
         if (generated.status === "done" && (!generated.imageUrl || !await imageExists(generated.imageUrl, input.draftId))) {
           throw new Error("생성된 이미지 파일을 읽을 수 없습니다.");

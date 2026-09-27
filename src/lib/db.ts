@@ -4,6 +4,7 @@ import { dataPath } from "@/lib/data-path";
 import { migrateDatabase } from "@/lib/migrations";
 import { backfillTopicUniverse } from "@/lib/topic-universe-backfill";
 import type { BodyScenePlan } from "./body-shot-plan";
+import type { SummaryCardRecord } from "./summary-card";
 
 let _db: Database.Database | null = null;
 
@@ -65,6 +66,7 @@ export interface BodyImage {
   modelUsed?: string;
   fallbackFrom?: string;
   scenePlan?: BodyScenePlan;
+  summaryCard?: SummaryCardRecord;
 }
 
 export interface BodyImagesPayload {

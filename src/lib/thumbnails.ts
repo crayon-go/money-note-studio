@@ -12,10 +12,11 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { applyTitleOverlay, assertTitleOverlayReady, coverKickerLabel } from "./thumbnail-overlay";
 import { dataPath } from "./data-path";
-import { intSetting } from "./settings";
+import { boolSetting, intSetting } from "./settings";
 import type { VisualSceneRole } from "./topic-universe";
 import { illustrativeBodyScene, type BodyScenePlan } from "./body-shot-plan";
 import { resolveAzureImageConfig } from "./azure-image-config";
+import { renderSummaryCard, writeSummaryCard, type SummaryCardGenerator, type SummaryCardRecord } from "./summary-card";
 
 const FETCH_TIMEOUT = 30_000;
 // gpt-image-1.5: 보통 30~60초/장. 안전 여유 2분.
@@ -44,6 +45,9 @@ export interface ImageGenerationOptions {
   signal?: AbortSignal;
   // 복구 엔진이 배치 시도 횟수를 소유한다. 모델 간 폴백은 기존 공급자 동작으로 유지한다.
   skipTransportRetries?: boolean;
+  // 본문 첫 사진 자리만 요약 카드로 만든다. 슬롯 계획(`targetSections`)이 정하고 호출부는 전달만 한다.
+  summaryCard?: boolean;
+  summaryGenerate?: SummaryCardGenerator;
 }
 
 // Azure 이미지 생성 저수준 호출 — prompt를 받아 raw 이미지 버퍼를 반환.
@@ -187,6 +191,7 @@ export interface ImageSlotResult {
   modelUsed?: string;
   fallbackFrom?: string;
   scenePlan?: BodyScenePlan;
+  summaryCard?: SummaryCardRecord;
 }
 
 export interface ImageSection {
@@ -194,6 +199,7 @@ export interface ImageSection {
   heading: string;
   sectionSummary?: string;
   sceneRole?: VisualSceneRole;
+  summaryCard?: boolean;
 }
 
 // 이미지 1장 생성. sectionIndex=-1이면 대표 이미지(제목 오버레이), 그 외는 본문 사진.
@@ -205,9 +211,18 @@ export async function generateOneImage(
   sceneRole?: VisualSceneRole,
   options: ImageGenerationOptions = {}
 ): Promise<ImageSlotResult> {
+  // 요약 문구는 사진과 함께 기다린다. 사진이 실패하거나 취소되면 이 호출도 함께 끊는다.
+  const summaryController = new AbortController();
   try {
     options.signal?.throwIfAborted();
     const isRepresentative = sectionIndex < 0;
+    const summary = !isRepresentative && options.summaryCard && ctx.bodyMd?.trim() && boolSetting("summary_card_enabled")
+      ? writeSummaryCard({
+        draft: { title: ctx.title, bodyMd: ctx.bodyMd, category: ctx.category },
+        signal: options.signal ? AbortSignal.any([options.signal, summaryController.signal]) : summaryController.signal,
+        generate: options.summaryGenerate,
+      }).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error }))
+      : undefined;
     const prompt = isRepresentative
       ? buildRepresentativePrompt(ctx)
       : buildBodyImagePrompt(ctx, heading, sectionSummary, sceneRole);
@@ -232,6 +247,22 @@ export async function generateOneImage(
       processed = await applyTitleOverlay(processed, ctx.title, coverKickerLabel(ctx.category));
       options.signal?.throwIfAborted();
     }
+    let summaryCard: SummaryCardRecord | undefined;
+    if (summary) {
+      const settled = await summary;
+      options.signal?.throwIfAborted();
+      try {
+        if (!settled.ok) throw settled.error;
+        processed = await renderSummaryCard(processed, settled.value);
+        summaryCard = { status: "done", ...settled.value };
+      } catch (error) {
+        // 요약 카드는 사진 위에 얹는 덧층이다. 문구 근거를 확인하지 못했거나 배치가 넘쳐도 그 자리의
+        // 사진은 이미 정상으로 나왔으므로, 사진을 버리고 유료 생성을 다시 하지 않는다. 사유는 남겨
+        // 카드 없이 나간 비율을 셀 수 있게 한다.
+        options.signal?.throwIfAborted();
+        summaryCard = { status: "skipped", reason: error instanceof Error ? error.message : String(error) };
+      }
+    }
     const prefix = isRepresentative ? "cover" : `body-${sectionIndex}`;
     const id = `${prefix}-${randomUUID()}`;
     const imageUrl = await saveThumbnailFile(ctx.draftId, id, "jpg", processed, options.signal);
@@ -245,6 +276,7 @@ export async function generateOneImage(
       fallbackFrom: generated.fallbackFrom,
       ...(!isRepresentative && sceneRole && "sceneKey" in sceneRole && "support" in sceneRole
         ? { scenePlan: sceneRole as BodyScenePlan } : {}),
+      ...(summaryCard ? { summaryCard } : {}),
     };
   } catch (e) {
     options.signal?.throwIfAborted();
@@ -255,6 +287,8 @@ export async function generateOneImage(
       status: "failed",
       error: e instanceof Error ? e.message : String(e),
     };
+  } finally {
+    summaryController.abort();
   }
 }
 
@@ -287,6 +321,7 @@ async function generateOneImageWithRetry(
   options: ImageStreamingOptions
 ): Promise<ImageSlotResult> {
   options.signal?.throwIfAborted();
+  options = { ...options, summaryCard: section.summaryCard };
   const first = await generateOneImage(ctx, section.sectionIndex, section.heading, section.sectionSummary, section.sceneRole, options);
   options.onGenerated?.(first);
   options.signal?.throwIfAborted();
