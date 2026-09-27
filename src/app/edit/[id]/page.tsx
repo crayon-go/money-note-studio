@@ -1298,7 +1298,9 @@ function ImagePanel({
                     <summary className="cursor-pointer font-semibold">장면 생성 지시</summary>
                     <p className="mt-1">{s.scenePlan.subject}</p>
                     <p className="mt-1">본문 단서: {s.scenePlan.support || "확인할 구체적 장면 단서 없음"}</p>
-                    {s.scenePlan.fallbackReason && <p className="mt-1 text-warn-fg">구체적 현장을 뒷받침하지 못해 설명용 예시로 지시했습니다.</p>}
+                    {s.scenePlan.fallbackReason === "topic-illustration"
+                      ? <p className="mt-1 text-warn-fg">구체적 현장 단서가 없어 본문 주제어에 맞춘 설명용 예시로 지시했습니다.</p>
+                      : s.scenePlan.fallbackReason && <p className="mt-1 text-warn-fg">구체적 현장을 뒷받침하지 못해 설명용 예시로 지시했습니다.</p>}
                     <p className="mt-1">생성 지시 기록이며 실제 사진 내용의 검증 결과는 아닙니다.</p>
                   </details>
                 )}

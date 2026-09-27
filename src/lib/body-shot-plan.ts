@@ -145,6 +145,106 @@ const ILLUSTRATIVE_SCENES: readonly IllustrativeScene[] = [
     shots: ["environment-wide", "low-key", "reflection"] },
 ];
 
+interface TopicScene extends IllustrativeScene {
+  cues: RegExp;
+}
+
+// 물리 단서가 없는 조각의 설명용 예시를 본문의 주제어로 고른다. 순환 여섯 장면만으로는
+// 금리 글·환율 글·연금 글이 같은 외벽과 회의실을 나눠 받았다(최근 94편 329장 중 247장이 폴백).
+// SCENE_CUES와 분리한 이유: 주제어는 매체가 아니므로 다른 매체 단서의 부정 범위를 끊는 주어로
+// 쓰이면 안 되고, "금리가 오르지 않는다"도 여전히 금리 이야기다. 그래서 부정은 보지 않고 명시적
+// 무관 선언만 뺀다. 장면은 어느 것도 실제 기관·장소·사건을 주장하지 않는 설명용 예시다.
+// 은행 단독은 넣지 않는다 — 대출·예금 글 대부분에 나와 모든 조각이 같은 영업점이 된다.
+// export하는 이유는 테스트 하나다(키·피사체·구도 계약). 런타임 소비자는 planBodySceneSegments뿐이다.
+export const TOPIC_SCENES: readonly TopicScene[] = [
+  { key: "policy", cues: /금통위|기준\s*금리|통화\s*정책|기자\s*회견|브리핑|금리\s*(?:인상|인하|동결)/g,
+    subject: "설명용 예시: 기관 문장이 없는 빈 브리핑룸의 연단과 마이크",
+    action: "발표 직전이나 직후의 비어 있는 연단을 관찰한다. 배경막에 글자·문장·기관 표식을 넣지 않는다",
+    shots: ["medium", "low-key", "environment-wide"] },
+  { key: "rate", cues: /금리|이자|예금|적금|만기|파킹\s*통장|예적금/g,
+    subject: "설명용 예시: 기관 표식이 없는 금융 영업점 대기 공간에 줄지어 놓인 빈 의자",
+    action: "영업 시간 전후의 조용한 대기 공간을 관찰한다. 번호표·안내문·간판은 읽히지 않게 한다",
+    shots: ["environment-wide", "medium", "low-angle"] },
+  { key: "fx", cues: /환율|달러|환전|원화|엔화|외화|원\/달러/g,
+    subject: "설명용 예시: 공항 출국장을 지나는 여행 가방과 초점 밖 여행객들",
+    action: "출국장의 넓은 공간과 이동을 관찰한다. 항공사·공항 표식과 전광판 글자는 읽히지 않게 한다",
+    shots: ["environment-wide", "medium", "low-angle"] },
+  { key: "stock", cues: /주식|증시|코스피|코스닥|주가|종목|ETF|배당|상장|지수/g,
+    subject: "설명용 예시: 화면이 모두 꺼진 채 나란히 놓인 모니터 줄과 빈 의자가 있는 어두운 사무 공간",
+    action: "장이 끝난 뒤의 고요함을 관찰한다. 모든 화면은 꺼져 있고 차트·숫자를 띄우지 않는다",
+    shots: ["low-key", "medium", "reflection"] },
+  { key: "pension", cues: /연금|노후|은퇴|퇴직/g,
+    subject: "설명용 예시: 공원 산책로를 나란히 걷는 중년 두 사람의 뒷모습",
+    action: "오후의 낮은 햇빛 아래 천천히 걷는 순간. 얼굴은 보이지 않게 하고 특정 장소를 알아볼 수 없게 한다",
+    shots: ["environment-wide", "medium", "low-key"] },
+  { key: "loan", cues: /대출|상환|원리금|DSR|LTV|담보/g,
+    subject: "설명용 예시: 빈 상담 테이블을 사이에 두고 마주 앉은 두 사람의 손",
+    action: "상담 중의 한 순간. 테이블 위에는 아무것도 올려 두지 않고 얼굴은 프레임 밖에 둔다",
+    shots: ["medium-close", "close-up", "over-shoulder"] },
+  { key: "commute", cues: /월급|연봉|급여|직장인|연말\s*정산|근로\s*소득|사회\s*초년생/g,
+    subject: "설명용 예시: 출근 시간 지하철 승강장에 들어오는 열차와 초점 밖 통근자들",
+    action: "하루가 시작되는 이동을 관찰한다. 노선 표시·광고·역 이름은 읽히지 않게 한다",
+    shots: ["environment-wide", "medium", "low-angle"] },
+  { key: "tax", cues: /세금|과세|세액|공제|절세|소득세|양도세|종부세|상속|증여/g,
+    subject: "설명용 예시: 저녁 무렵 창마다 불이 켜진 주거 건물들을 멀리서 본 풍경",
+    action: "각 가정의 저녁을 멀리서 관찰한다. 특정 단지·주소를 알아볼 수 있는 표식은 넣지 않는다",
+    shots: ["environment-wide", "low-key", "reflection"] },
+  { key: "lease", cues: /전세|월세|보증금|임대차|이삿짐|전입/g,
+    subject: "설명용 예시: 짐을 빼고 비운 방 한쪽에 쌓인 무지 이삿짐 상자",
+    action: "이사 전후의 빈 공간을 관찰한다. 상자에 글자·상표를 넣지 않고 주소를 알아볼 수 있는 창밖 풍경은 흐린다",
+    shots: ["medium", "environment-wide", "low-key"] },
+  { key: "housing-market", cues: /집값|청약|분양|재건축|재개발|주택\s*시장|부동산\s*시장/g,
+    subject: "설명용 예시: 높은 곳에서 내려다본 밀집한 주거 건물의 지붕과 옥상",
+    action: "도시 주거지의 밀도를 멀리서 관찰한다. 특정 단지·지역을 알아볼 수 있는 표식은 넣지 않는다",
+    shots: ["environment-wide", "low-key", "reflection"] },
+  { key: "prices", cues: /물가|장바구니|식료품|생활비|소비자\s*가격/g,
+    subject: "설명용 예시: 대형 마트 진열대 사이 통로와 초점 밖 장바구니",
+    action: "장을 보는 일상을 관찰한다. 상품 라벨·가격표·상표는 읽히지 않게 흐린다",
+    shots: ["medium", "environment-wide", "low-angle"] },
+  // "이유가·여유가·보유가"와 "~를 경유해"를 연료로 읽지 않는다(실측 오탐).
+  { key: "fuel", cues: /(?<![가-힣])유가|국제\s*유가|휘발유|경유(?:차|값|가격)|주유|기름값|원유/g,
+    subject: "설명용 예시: 해 질 무렵 주유소 주유기에 걸린 주유 노즐",
+    action: "주유 직전의 순간을 관찰한다. 가격 표시판·상표는 프레임 밖에 두거나 읽히지 않게 한다",
+    shots: ["medium-close", "close-up", "low-key"] },
+  { key: "trade", cues: /수출|관세|무역|수입품|교역/g,
+    subject: "설명용 예시: 회사 표식이 없는 컨테이너가 층층이 쌓인 야적장",
+    action: "화물 야적장의 규모를 관찰한다. 컨테이너에 글자·로고를 넣지 않고 실제 물량을 입증하지 않는다",
+    shots: ["environment-wide", "low-angle", "medium"] },
+  { key: "corporate", cues: /실적|영업\s*이익|매출|공시(?!\s*(?:가격|지가))|어닝|상장사/g,
+    subject: "설명용 예시: 늦은 저녁 층마다 불이 켜진 사무용 건물을 건너편에서 본 풍경",
+    action: "퇴근 무렵 사무실의 불빛을 멀리서 관찰한다. 간판·로고로 특정 기업을 알아볼 수 없게 한다",
+    shots: ["environment-wide", "reflection", "low-angle"] },
+  { key: "card", cues: /카드|결제|할부|포인트\s*적립/g,
+    subject: "설명용 예시: 상점 계산대에서 무지 카드를 결제 단말기에 대는 손",
+    action: "결제하는 순간. 카드와 단말기에 상표·숫자·화면 글자를 넣지 않는다",
+    shots: ["close-up", "medium-close", "over-shoulder"] },
+  { key: "small-business", cues: /자영업|소상공인|(?<![가-힣])가게|폐업|점포|창업/g,
+    subject: "설명용 예시: 해 질 무렵 셔터가 반쯤 내려간 작은 상점의 입구",
+    action: "영업을 마무리하는 시간을 관찰한다. 간판·상호는 넣지 않고 특정 거리를 알아볼 수 없게 한다",
+    shots: ["medium", "low-key", "environment-wide"] },
+  { key: "family", cues: /자녀|육아|출산|아동|신혼|부모/g,
+    subject: "설명용 예시: 오후 햇빛이 드는 보도를 손잡고 걷는 어른과 아이의 뒷모습",
+    action: "평범한 가족의 이동을 관찰한다. 얼굴은 보이지 않게 하고 특정 장소를 알아볼 수 없게 한다",
+    shots: ["environment-wide", "medium", "low-angle"] },
+  { key: "insurance", cues: /보험/g,
+    subject: "설명용 예시: 비 오는 도심 보도에서 우산을 쓰고 걷는 사람의 뒷모습",
+    action: "빗속을 지나는 순간을 관찰한다. 얼굴은 보이지 않게 하고 간판·상호는 넣지 않는다",
+    shots: ["medium", "environment-wide", "reflection"] },
+  { key: "crypto", cues: /가상\s*자산|비트코인|암호\s*화폐|코인/g,
+    subject: "설명용 예시: 어두운 서버실에 늘어선 서버 랙과 작은 표시등 불빛",
+    action: "서버실의 반복되는 구조와 빛을 관찰한다. 화면·로고·글자는 넣지 않는다",
+    shots: ["low-key", "environment-wide", "macro-texture"] },
+];
+
+const TOPIC_EXCLUDED_RE = /무관|다루지\s*않|관계\s*없|관련이\s*없/;
+
+function topicHits(text: string, cues: RegExp): number {
+  return [...text.matchAll(cues)].filter((match) => {
+    const after = text.slice(match.index + match[0].length).split(/[.;!?]/)[0];
+    return !TOPIC_EXCLUDED_RE.test(after);
+  }).length;
+}
+
 // 글마다 폴백의 시작 장면을 달리해 여러 글의 첫 사진이 모두 같은 장면이 되지 않게 한다.
 // 스케줄과 같은 이유로 무작위가 아니라 본문 해시다 — 한 장만 다시 뽑아도 전체 계획이 같아야 한다.
 function textHash(text: string): number {
@@ -207,6 +307,21 @@ export function planBodySceneSegments(
       || a.sentenceIndex - b.sentenceIndex || a.cueIndex - b.cueIndex);
     const candidate = candidates[0];
     if (!candidate) {
+      // 주제 장면은 한 글에 한 번만 쓴다. 금리 글의 조각마다 같은 대기 공간이 나오면 폴백 하나가
+      // 반복되던 문제를 주제어 이름으로 되풀이할 뿐이다.
+      const topic = TOPIC_SCENES.flatMap((scene, cueIndex) => used.has(`illustrative:${scene.key}`) ? []
+        : sentences.flatMap((sentence, sentenceIndex) => {
+          const hits = topicHits(sentence.text, scene.cues);
+          return hits ? [{ scene, cueIndex, sentence, sentenceIndex, hits }] : [];
+        }))
+        .sort((a, b) => b.hits - a.hits || a.sentenceIndex - b.sentenceIndex || a.cueIndex - b.cueIndex)[0];
+      if (topic) {
+        const plan = illustrativeBodyScene(topic.sentence.support, "topic-illustration", topic.scene, topic.scene.shots[0]);
+        used.set(`illustrative:${topic.scene.key}`, 1);
+        used.set(plan.sceneKey, 1);
+        assigned.set(segment.sectionIndex, plan);
+        continue;
+      }
       // 정렬은 안정적이므로 사용 횟수가 같으면 이 글의 시작 순서를 따른다.
       const scene = [...illustrativeOrder].sort((a, b) =>
         (used.get(`illustrative:${a.key}`) ?? 0) - (used.get(`illustrative:${b.key}`) ?? 0))[0];

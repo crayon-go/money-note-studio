@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
-import { illustrativeBodyScene, planBodyScenes, planBodySceneSegments, type BodyScenePlan } from "../src/lib/body-shot-plan";
+import { illustrativeBodyScene, planBodyScenes, planBodySceneSegments, TOPIC_SCENES, type BodyScenePlan } from "../src/lib/body-shot-plan";
 import { assignSceneRoles, loadSceneRoleResolver } from "../src/lib/image-scene-roles";
 import { imageSlotsForBody, splitBodyForImages } from "../src/lib/markdown";
 import { buildBodyImagePrompt, buildRepresentativePrompt, generateOneImage, imageSizeFor, SHOT_TYPE_GUIDE } from "../src/lib/thumbnails";
@@ -168,7 +168,9 @@ export async function runBodyShotPlanPureTests() {
     const scene = planBodySceneSegments([{ sectionIndex: 0, md: support }]).get(0)!;
     assert.equal(scene.sceneKey.split(":")[0], key, support);
     assert.equal(scene.support, support, "부정 범위 분석이 원문 근거를 변경하지 않는다");
-    assert.equal(scene.fallbackReason, key === "illustrative" ? "no-positive-concrete-cue" : null, support);
+    // 매체 부정 범위의 시험이다. 매체가 부정된 조각이 금리 같은 주제어 예시로 가는 것은 정상이다.
+    if (key === "illustrative") assert.ok(["no-positive-concrete-cue", "topic-illustration"].includes(scene.fallbackReason!), support);
+    else assert.equal(scene.fallbackReason, null, support);
   }
 
   for (const separator of [". ", ".", "; ", "! ", "? "]) {
@@ -257,6 +259,54 @@ export async function runBodyShotPlanPureTests() {
     planBodySceneSegments([{ sectionIndex: 0, md: `조건의 적용 범위를 ${i}번째로 살핀다.` }]).get(0)!.subject));
   assert.ok(firstSubjects.size > 1, "글마다 폴백의 시작 장면이 달라야 여러 글의 첫 사진이 모두 같지 않다");
   assert.equal(illustrativeBodyScene("").fallbackReason, "no-usable-excerpt");
+
+  // 물리 단서가 없는 조각은 순환 장면보다 본문 주제어의 설명용 예시를 먼저 받는다(2026-09-27).
+  // 순환 여섯 장면만 있던 동안 최근 94편 329장 중 247장이 그 여섯 장면을 나눠 받았다.
+  const rotationKeys = new Set(fallbackScenes.map((scene) => scene.sceneKey.split(":")[1]));
+  assert.equal(new Set(TOPIC_SCENES.map((scene) => scene.key)).size, TOPIC_SCENES.length);
+  for (const scene of TOPIC_SCENES) {
+    assert.ok(!rotationKeys.has(scene.key), `${scene.key}: 순환 장면과 키가 겹치면 사용 횟수가 섞인다`);
+    assert.match(scene.subject, /^설명용 예시: /);
+    assert.doesNotMatch(scene.subject, /스마트폰|컴퓨터|종이|서류|창구|아파트|건설|책상|머그컵|저금통|동전|노트|돈다발|금괴|지폐|차트|그래프/);
+    assert.ok(scene.cues.global, `${scene.key}: matchAll에는 g 플래그가 필요하다`);
+    for (const shot of scene.shots) assert.ok(SHOT_TYPE_GUIDE[shot], `${scene.key}: ${shot} 구도 설명이 없다`);
+  }
+  const rateSupport = "우대 조건을 채우면 예금 금리가 연 0.3%p 올라간다.";
+  const topical = planBodySceneSegments([
+    { sectionIndex: 0, md: `적용 범위를 먼저 본다. ${rateSupport}` },
+    { sectionIndex: 1, md: "만기 전에 해지하면 약정 이자가 줄어든다." },
+    { sectionIndex: 2, md: "원·달러 환율이 오르면 환전 비용이 커진다." },
+    { sectionIndex: 3, md: "모바일 앱에서 연금 계좌를 조회한다." },
+    { sectionIndex: 4, md: "세액공제 한도는 연말정산에서 확인한다." },
+  ]);
+  const rateScene = topical.get(0)!;
+  assert.match(rateScene.sceneKey, /^illustrative:rate:/);
+  assert.equal(rateScene.role, "illustrative", "주제어는 현장을 입증하지 않으므로 설명용 예시로 남는다");
+  assert.equal(rateScene.fallbackReason, "topic-illustration");
+  assert.equal(rateScene.support, rateSupport, "근거는 주제어가 걸린 온전한 문장이다");
+  assert.doesNotMatch(topical.get(1)!.sceneKey, /^illustrative:rate:/, "같은 주제 장면은 한 글에 한 번만 쓴다");
+  assert.match(topical.get(2)!.sceneKey, /^illustrative:fx:/);
+  assert.match(topical.get(3)!.sceneKey, /^mobile:/, "물리 단서가 주제어보다 먼저다");
+  assert.equal(topical.get(3)!.fallbackReason, null);
+  assert.match(topical.get(4)!.sceneKey, /^illustrative:tax:/);
+  const topicalSegments = [...topical.keys()].map((sectionIndex) => ({ sectionIndex,
+    md: [`적용 범위를 먼저 본다. ${rateSupport}`, "만기 전에 해지하면 약정 이자가 줄어든다.",
+      "원·달러 환율이 오르면 환전 비용이 커진다.", "모바일 앱에서 연금 계좌를 조회한다.",
+      "세액공제 한도는 연말정산에서 확인한다."][sectionIndex] }));
+  assert.deepEqual(planBodySceneSegments([...topicalSegments].reverse()), topical, "입력 순서와 무관하게 같은 계획이다");
+  const topicalPrompt = buildBodyImagePrompt(CONTEXT, "", undefined, rateScene);
+  assert.match(topicalPrompt, /설명용 예시 폴백 사유: topic-illustration/);
+  assert.ok(topicalPrompt.includes(rateScene.subject));
+  const falseTopics = [
+    "이 글은 환율과 무관하다.", "금리는 이 글에서 다루지 않는다.",
+    "그 이유가 몇 가지 있다.", "초기 여유가 있다면 다른 방식을 고른다.", "두 단계를 경유해 처리한다.",
+    "더 멀리 나가게 된다.",
+  ];
+  for (const md of falseTopics) {
+    const scene = planBodySceneSegments([{ sectionIndex: 0, md }]).get(0)!;
+    assert.equal(scene.fallbackReason, "no-positive-concrete-cue", md);
+  }
+  assert.match(planBodySceneSegments([{ sectionIndex: 0, md: "국제유가가 오르면 휘발유 값도 따라간다." }]).get(0)!.sceneKey, /^illustrative:fuel:/);
   const oldRole: VisualSceneRole = { role: "legacy-unknown", shotType: "unsupported-camera", subject: "실제 기관의 수익 인증 화면", action: "상승 수치를 보여준다" };
   const noPlan = buildBodyImagePrompt(CONTEXT, "", "조건을 확인한다.");
   assert.equal(buildBodyImagePrompt(CONTEXT, "", "조건을 확인한다.", oldRole), noPlan);
