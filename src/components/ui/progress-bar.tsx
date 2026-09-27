@@ -38,8 +38,8 @@ export function ProgressBar({
   overflowTone?: ProgressTone;
   className?: string;
 }) {
-  // 목표가 0이면 나눗셈이 Infinity가 된다. "상한 0 = 기능 끔"이 실제 설정 값이므로
-  // (`neighbor_request_daily_cap: 0`) 크래시가 아니라 빈 막대로 그린다.
+  // 목표가 0이면 나눗셈이 Infinity가 된다. "개수 0 = 기능 끔"이 실제 설정 값이므로
+  // (`neighbor_request_per_run: 0`) 크래시가 아니라 빈 막대로 그린다.
   const ratio = target <= 0 ? 0 : Math.min(1, value / target);
   const over = target > 0 && value > target;
   const fill = over && overflowTone ? fills[overflowTone] : fills[tone];

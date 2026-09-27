@@ -96,8 +96,7 @@ import {
 } from "../src/lib/draft-image-lock";
 import { classifyImageJobResult } from "../src/lib/image-job-result";
 import { startPublishJob } from "../src/lib/publish-job";
-import { startNeighborJob, recordNeighborRequest, todayRequestCount } from "../src/lib/neighbor-job";
-import { runNeighborRequests } from "../src/lib/naver-neighbor";
+import { startNeighborJob } from "../src/lib/neighbor-job";
 import { rollRunTarget, runTargetNotice } from "../src/lib/neighbor-run-target";
 import { POST as regenerateDraftImage } from "../src/app/api/drafts/[id]/body-images/regenerate/route";
 import { DELETE as deleteDraftImages } from "../src/app/api/drafts/[id]/thumbnails/route";
@@ -332,7 +331,7 @@ const tests: { name: string; fn: TestFn }[] = [
   { name: "naver-publisher: treats required image insertion as blocking", fn: testPublisherImageContract },
   { name: "naver-publisher: aligns body left, not center", fn: testPublisherLeftAlignContract },
   { name: "naver-publisher: dry-run dump detects the representative image", fn: testDryRunRepresentativeDetection },
-  { name: "neighbors: daily cap actually stops execution", fn: testNeighborDailyCapStopsExecution },
+  { name: "neighbors: no self-imposed daily request cap", fn: testNeighborRequestHasNoDailyCap },
   { name: "neighbors: request count varies inside the configured spread", fn: testNeighborRequestSpread },
   { name: "neighbors: every count-based runner rolls its target", fn: testRunTargetSpreadAppliedToAllRunners },
   { name: "neighbors: handles both group UI branches (existing group / new group)", fn: testNeighborGroupBranches },
@@ -3790,70 +3789,17 @@ function testAccountLevelCommentBlock() {
   assert.equal(isAccountLevelCommentBlock("댓글을 허용하지 않는 글입니다."), false);
 }
 
-// 일일 상한이 **실제로 실행을 멈추는지** 확인한다.
-// 원래 프로젝트에서는 2026-07-10에 자체 상한이 제거된 뒤 이 숫자가 UI 표시용으로만
-// 남아 아무것도 막지 않았다 — 사용자가 상한을 3으로 낮춰도 조용히 무제한이었다.
-// 그 상태는 크래시가 아니라 "상한을 설정했다는 착각"으로 나타나므로 테스트로만 잡힌다.
-//
-// runNeighborRequests는 브라우저를 띄우기 전에 상한을 검사하고 return하므로,
-// 이 테스트는 네이버에 아무 요청도 보내지 않는다.
-async function testNeighborDailyCapStopsExecution() {
-  const conn = db();
-  const originalCap = intSetting("neighbor_request_daily_cap");
-  const testBlogs = ["cap_test_1", "cap_test_2", "cap_test_3"];
-  const cleanup = () => {
-    const stmt = conn.prepare("DELETE FROM neighbor_request_history WHERE blog_id = ?");
-    for (const id of testBlogs) stmt.run(id);
-    setSettingChecked("neighbor_request_daily_cap", originalCap);
-  };
-
-  try {
-    for (const id of testBlogs) {
-      conn.prepare("DELETE FROM neighbor_request_history WHERE blog_id = ?").run(id);
-    }
-    const before = todayRequestCount();
-    for (const id of testBlogs) recordNeighborRequest(id, "테스트키워드");
-    assert.equal(todayRequestCount(), before + 3, "오늘 신청 카운터가 누적되지 않는다");
-
-    // 상한을 이미 쓴 만큼으로 낮추면 남은 수가 0 → 실행 자체를 하지 않아야 한다.
-    setSettingChecked("neighbor_request_daily_cap", todayRequestCount());
-    const steps: string[] = [];
-    const summary = await runNeighborRequests({
-      keyword: SAMPLE_KEYWORD,
-      limit: 10,
-      intervalSeconds: 60,
-      groupName: "서로이웃",
-      messages: ["좋은 글 잘 읽었습니다. 이웃 신청드립니다."],
-      onEvent: (event) => {
-        if (event.type === "step") steps.push(event.message);
-      },
-    });
-
-    assert.equal(summary.requested, 0, "상한 도달인데 신청이 실행됐다");
-    assert.equal(summary.visited, 0, "상한 도달인데 블로그를 방문했다");
-    assert.ok(
-      steps.some((s) => /일일 상한.*도달/.test(s)),
-      `상한 도달을 알리지 않았다: ${JSON.stringify(steps)}`
-    );
-
-    // 남은 수보다 큰 목표를 주면 남은 수만큼으로 깎아야 한다(요청값을 그대로 쓰면 안 된다).
-    // 무작위 폭(neighbor_request_count_spread)이 붙은 뒤에도 상한이 먼저다 — 폭이 위로
-    // 흔들린 값이 그대로 목표가 되면 상한을 넘겨 신청한다.
-    setSettingChecked("neighbor_request_daily_cap", todayRequestCount() + 2);
-    const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-neighbor.ts"), "utf8");
-    assert.match(
-      source,
-      /const target = Math\.min\(planned, remainingToday\)/,
-      "실행 목표가 남은 상한으로 깎이지 않는다 — 상한을 넘겨 신청한다"
-    );
-    assert.doesNotMatch(
-      source,
-      /Math\.max\(1,\s*remainingToday\)/,
-      "남은 상한이 0인데 최소 1건을 강제하고 있다 — 상한이 무력해진다"
-    );
-  } finally {
-    cleanup();
-  }
+// 자체 일일 신청 상한은 없다(2026-09-27, 사용자 요청). 1회 신청 개수를 80으로 두었는데 오늘 누적
+// 상한(50)이 목표를 조용히 깎아 50/80에서 "완료"로 끝났다 — 개수는 사용자가 정한 값 하나여야 한다.
+// 네이버 자체 한도(100/일)는 안내와 NeighborLimitError 교차검증에만 쓰고 목표를 자르지 않는다.
+async function testNeighborRequestHasNoDailyCap() {
+  assert.equal(settingDef("neighbor_request_daily_cap"), undefined, "일일 신청 상한 설정이 되살아났다");
+  const source = await fs.readFile(path.join(process.cwd(), "src/lib/naver-neighbor.ts"), "utf8");
+  assert.match(source, /const target = rollRunTarget\(input\.limit, spread\)/, "실행 목표가 설정 개수(±폭)가 아니다");
+  assert.doesNotMatch(source, /remainingToday|requestDailyCap|Math\.min\([^)]*NAVER_HARD_DAILY_LIMIT/,
+    "실행 목표를 하루 누적으로 다시 자르고 있다");
+  const job = await fs.readFile(path.join(process.cwd(), "src/lib/neighbor-job.ts"), "utf8");
+  assert.doesNotMatch(job, /requestDailyCap/);
 }
 
 // 모바일 BuddyAddForm은 그룹 UI를 상호배타적 두 분기로 렌더한다(AngularJS `ng-if`):
@@ -3862,12 +3808,11 @@ async function testNeighborDailyCapStopsExecution() {
 // 없으면 `page.locator("select").first()`로 폴백했고, 그 자리의 유일한 select가
 // 공개/비공개(#buddyGroupOpenYnSelect)라서 후보 전원이 실패했다.
 // 브라우저를 띄우는 테스트는 못 하므로 소스 텍스트로 두 분기 처리를 고정한다
-// (`testNeighborDailyCapStopsExecution`과 같은 기법).
+// (`testNeighborRequestHasNoDailyCap`과 같은 기법).
 /**
  * 실행 개수 무작위 폭 — 설정 개수 ±폭 안에서만 흔들려야 한다.
  *
- * 폭이 개수보다 클 때 음수 목표가 나오면 루프가 즉시 끝나 "실행했는데 0건"이 되고, 폭이
- * 상한을 무시하면 반대로 상한을 넘긴다(그건 `testNeighborDailyCapStopsExecution`이 본다).
+ * 폭이 개수보다 클 때 음수 목표가 나오면 루프가 즉시 끝나 "실행했는데 0건"이 된다.
  */
 function testNeighborRequestSpread() {
   assert.equal(rollRunTarget(80, 0), 80, "폭 0인데 설정 개수를 그대로 쓰지 않는다");
@@ -7278,7 +7223,7 @@ function testSettingsRegistryContracts() {
 
   // 사고 이력이 있는 항목은 경고 배지를 받는다(2026-07-31 어뷰징 경고).
   const danger = SETTING_DEFS.filter((def) => def.danger).map((def) => def.key);
-  for (const key of ["comment_visit_all_enabled", "comment_visit_all_cap", "neighbor_request_daily_cap"]) {
+  for (const key of ["comment_visit_all_enabled", "comment_visit_all_cap"]) {
     assert.ok(danger.includes(key), `위험 표시가 빠졌다: ${key}`);
   }
   // 전체 방문 모드 상한은 500이 아니라 100 이하여야 한다(429개 댓글 사고의 원인).

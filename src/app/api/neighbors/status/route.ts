@@ -4,7 +4,6 @@ import {
   NAVER_HARD_DAILY_LIMIT,
   isNeighborKind,
   kindLabel,
-  requestDailyCap,
   runningNeighborJob,
   todayRequestCount,
 } from "@/lib/neighbor-job";
@@ -43,9 +42,7 @@ export async function GET() {
 
   return NextResponse.json({
     todayRequested: todayRequestCount(),
-    // dailyLimit은 실제로 실행을 멈추는 사용자 상한. naverHardLimit은 네이버 자체 한도로
-    // 참고 표시용이다. 이전에는 둘이 같은 숫자(100)라 구분이 없었다.
-    dailyLimit: requestDailyCap(),
+    // 자체 일일 상한은 없다. naverHardLimit은 네이버 자체 한도로 참고 표시용이다 — 실행을 자르지 않는다.
     naverHardLimit: NAVER_HARD_DAILY_LIMIT,
     runningKind: running && isNeighborKind(running.kind) ? running.kind : null,
     runningLabel: running && isNeighborKind(running.kind) ? kindLabel(running.kind as NeighborJobKind) : null,

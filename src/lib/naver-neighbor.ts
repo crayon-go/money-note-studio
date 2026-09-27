@@ -5,7 +5,6 @@ import { shouldSkipNeighborTarget } from "./neighbor-target-quality";
 import {
   NAVER_HARD_DAILY_LIMIT,
   recordNeighborRequest,
-  requestDailyCap,
   requestedBlogIds,
   todayRequestCount,
 } from "./neighbor-job";
@@ -46,7 +45,7 @@ export interface NeighborSummary {
   alreadyPending: number;
   skipped: number;
   failed: number;
-  /** 이번 실행의 목표(무작위 폭·일일 상한 적용 후). 진행률·자동실행 이력이 이 값을 쓴다. */
+  /** 이번 실행의 목표(무작위 폭 적용 후). 진행률·자동실행 이력이 이 값을 쓴다. */
   target: number;
 }
 
@@ -90,36 +89,18 @@ export async function runNeighborRequests(input: NeighborRequestInput): Promise<
     target: 0,
   };
 
-  // 한도는 두 층이다.
-  //   ① 사용자 일일 상한(neighbor_request_daily_cap) — 여기서 실제로 자른다.
-  //   ② 네이버 하드리밋 — 넘을 것 같으면 안내만 하고, 실제 차단 판정은
-  //      NeighborLimitError(네이버 원문 문구 + 카운터 교차검증)가 한다.
+  // 자체 일일 상한으로 자르지 않는다 — 개수는 사용자가 정한 1회 신청 개수다.
+  // 네이버 하드리밋은 넘을 것 같으면 안내만 하고, 실제 차단 판정은
+  // NeighborLimitError(네이버 원문 문구 + 카운터 교차검증)가 한다.
   const usedToday = todayRequestCount();
-  const dailyCap = requestDailyCap();
-  const remainingToday = Math.max(0, dailyCap - usedToday);
-  if (remainingToday === 0) {
-    input.onEvent?.({
-      type: "step",
-      message: `오늘 신청 ${usedToday}명으로 일일 상한(${dailyCap}명)에 도달했습니다 — 실행하지 않습니다. 설정에서 상한을 조정할 수 있습니다.`,
-    });
-    input.onEvent?.({ type: "summary", summary });
-    return summary;
-  }
   // 설정 개수를 그대로 쓰지 않고 무작위 폭 안에서 흔든다(설정: neighbor_request_count_spread).
   // 매일 정확히 같은 개수로 도는 것은 사람의 사용 양상이 아니다.
   const spread = intSetting("neighbor_request_count_spread");
-  const planned = rollRunTarget(input.limit, spread);
-  const rollNotice = runTargetNotice(planned, input.limit, spread, "명");
+  const target = rollRunTarget(input.limit, spread);
+  const rollNotice = runTargetNotice(target, input.limit, spread, "명");
   if (rollNotice) input.onEvent?.({ type: "step", message: rollNotice });
-  const target = Math.min(planned, remainingToday);
   input.onEvent?.({ type: "target", target, configured: input.limit });
   summary.target = target;
-  if (target < planned) {
-    input.onEvent?.({
-      type: "step",
-      message: `목표 ${planned}명 중 ${target}명만 진행합니다 — 오늘 남은 상한이 ${remainingToday}명입니다(누적 ${usedToday}/${dailyCap}).`,
-    });
-  }
   if (usedToday + target > NAVER_HARD_DAILY_LIMIT) {
     input.onEvent?.({
       type: "step",

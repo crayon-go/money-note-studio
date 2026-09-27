@@ -66,7 +66,7 @@ function paceRangeText(minSec: number, extraSec: number): string {
 
 interface NeighborStatus {
   todayRequested: number;
-  dailyLimit: number;
+  naverHardLimit: number;
   runningKind: string | null;
   runningLabel: string | null;
   keywordStats: { keyword: string; requested: number; accepted: number }[];
@@ -611,7 +611,7 @@ export default function NeighborsPage() {
                         : `${requestCount}명`}{" "}
                       도달까지 반복 · 신청 사이{" "}
                       {requestPaceText} 간격 · 메시지 {requestMessages.length}종 무작위
-                      {status && ` · 오늘 잔여 한도 ${Math.max(0, status.dailyLimit - status.todayRequested)}명`}
+                      {status && ` · 네이버 한도까지 ${Math.max(0, status.naverHardLimit - status.todayRequested)}명`}
                     </div>
                   </div>
                   <RunButton
@@ -1109,12 +1109,11 @@ function NeighborOverview({
   // 끄자마자 반영돼야 한다(현황은 15초마다 새로 온다).
   const autoRunOn = AUTO_RUN_KEYS.filter((keys) => settings.bool(keys.enabled)).length;
   const autoRunTotal = AUTO_RUN_KEYS.length;
-  // 한도에 닿았으면 `warn`으로 올린다 — 숫자만 `48/50`으로 보여주면 다음 실행이 왜
-  // 0건으로 끝나는지 화면에서 알 수 없다.
-  const requestTone: StatTone = status && status.todayRequested >= status.dailyLimit ? "warn" : "neutral";
+  // 자체 상한은 없다. 분모는 네이버 자체 한도이고, 닿으면 네이버가 신청을 막으므로 `warn`으로 올린다.
+  const requestTone: StatTone = status && status.todayRequested >= status.naverHardLimit ? "warn" : "neutral";
   const stats: { label: string; value: string; desc: string; tone: StatTone; icon: LucideIcon }[] = [
     { label: "선택 키워드", value: selectedKeyword || "-", desc: "신청·검색 하트·검색 댓글에 적용", tone: selectedKeyword ? "neutral" : "warn", icon: Search },
-    { label: "오늘 신청", value: status ? `${status.todayRequested}/${status.dailyLimit}` : "-", desc: "서로이웃 신청 성공 기준", tone: requestTone, icon: UserPlus },
+    { label: "오늘 신청", value: status ? `${status.todayRequested}/${status.naverHardLimit}` : "-", desc: "서로이웃 신청 성공 기준 · 분모는 네이버 한도", tone: requestTone, icon: UserPlus },
     // 실행 중은 `info`(파랑)다. `ok`(초록)를 쓰면 "성공"으로 읽히는데 아직 끝나지 않았다.
     { label: "실행 상태", value: status?.runningLabel ?? "대기", desc: running || "현재 실행 중인 이웃 자동화 없음", tone: running ? "info" : "neutral", icon: Activity },
     { label: "7일 하트", value: `${status?.activitySummary?.likes7d ?? 0}개`, desc: `이웃 ${status?.activitySummary?.feedLikes7d ?? 0} · 검색 ${status?.activitySummary?.searchLikes7d ?? 0}`, tone: "neutral", icon: Heart },

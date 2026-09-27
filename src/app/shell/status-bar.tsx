@@ -109,15 +109,16 @@ function PublishChip({ status }: { status: ShellStatus }) {
 }
 
 function NeighborChip({ status }: { status: ShellStatus }) {
-  const { today, cap } = status.neighbor;
-  const atCap = cap > 0 && today >= cap;
+  // 자체 상한은 없다. 분모는 네이버 자체 한도이고, 닿으면 네이버가 신청을 막는다.
+  const { today, naverLimit } = status.neighbor;
+  const atLimit = today >= naverLimit;
   return (
     <span className="inline-flex items-center gap-1.5 text-ink-mid">
       이웃 신청{" "}
-      <span className={`tabular font-mono font-semibold ${atCap ? "text-warn-fg" : "text-ink"}`}>
-        {today}/{cap}
+      <span className={`tabular font-mono font-semibold ${atLimit ? "text-warn-fg" : "text-ink"}`}>
+        {today}/{naverLimit}
       </span>
-      {atCap && <span className="text-warn-fg">상한 도달</span>}
+      {atLimit && <span className="text-warn-fg">네이버 한도 도달</span>}
     </span>
   );
 }

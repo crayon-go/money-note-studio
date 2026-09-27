@@ -315,18 +315,8 @@ export const SETTING_DEFS: readonly SettingDef[] = [
     unit: "초",
     help: "기본 간격에 0초~이 값 사이의 무작위 시간을 더한다. 0으로 두면 매번 정확히 같은 간격으로 신청해서 사람이 아니라는 게 드러난다.",
   },
-  {
-    key: "neighbor_request_daily_cap",
-    type: "int",
-    default: 50,
-    min: 0,
-    max: 100,
-    group: "neighbor_request",
-    label: "일일 신청 상한",
-    unit: "명",
-    danger: true,
-    help: "오늘 누적 신청이 이 수에 닿으면 실행을 멈춘다. 네이버 자체 한도는 100/일이라 그 이상은 설정할 수 없다.",
-  },
+  // neighbor_request_daily_cap은 없다(2026-09-27). 1회 신청 개수를 사용자가 직접 정하고,
+  // 하루 누적으로 자르는 두 번째 숫자가 그 개수를 조용히 줄였다(80명 설정이 50명에서 끝났다).
   {
     key: "neighbor_ghost_blog_days",
     type: "int",

@@ -5,7 +5,7 @@ import { kstDateKey } from "@/lib/kst";
 import { NAVER_SESSION_PATH } from "@/lib/naver-session";
 import { currentNaverOperation } from "@/lib/naver-operation-lock";
 import { boolSetting } from "@/lib/settings";
-import { requestDailyCap, todayRequestCount } from "@/lib/neighbor-job";
+import { NAVER_HARD_DAILY_LIMIT, todayRequestCount } from "@/lib/neighbor-job";
 
 // 앱 셸 상단 상태 바 전용 요약.
 //
@@ -87,7 +87,7 @@ export async function GET() {
       failed: publishToday.failed ?? 0,
     },
     reviewDoneCount: reviewDone.count,
-    neighbor: { today: todayRequestCount(), cap: requestDailyCap() },
+    neighbor: { today: todayRequestCount(), naverLimit: NAVER_HARD_DAILY_LIMIT },
     autopilotEnabled: boolSetting("autopilot_enabled"),
     runningOperation: active
       ? { label: active.label, owner: active.owner, elapsedMs: Date.now() - active.startedAt }

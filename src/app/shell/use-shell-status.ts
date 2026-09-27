@@ -7,7 +7,7 @@ export interface ShellStatus {
   sessionAgeDays: number | null;
   publishToday: { total: number; done: number; unverified: number; failed: number };
   reviewDoneCount: number;
-  neighbor: { today: number; cap: number };
+  neighbor: { today: number; naverLimit: number };
   autopilotEnabled: boolean;
   runningOperation: { label: string; owner: string; elapsedMs: number } | null;
 }

@@ -34,7 +34,6 @@ import {
 import { ensureNaverSession } from "./ensure-naver-session";
 import { syncAcceptedNeighbors } from "./neighbor-accept-sync";
 import { db } from "./db";
-import { intSetting } from "./settings";
 import { SQL_NOW, SQL_TODAY } from "./kst";
 import {
   currentNaverOperation,
@@ -313,20 +312,11 @@ export function neighborIdleResponse(): Response {
 // ---------------------------------------------------------------------
 // 일일 서로이웃 신청 한도 추적
 // ---------------------------------------------------------------------
-// 두 개의 한도를 구분한다.
-//
-//   NAVER_HARD_DAILY_LIMIT — 네이버 자체 하드리밋. 우리가 정하는 값이 아니므로 상수다.
-//     ① 네이버 "한도 안내" 문구의 오탐 검증  ② UI 현황 표시에 쓴다.
-//   requestDailyCap() — 사용자가 정하는 상한. **실제로 실행을 멈춘다.**
-//
-// 2026-07-10에 자체 상한이 제거된 뒤로는 표시용 숫자만 남고 아무것도 막지 않았다.
-// 사용자가 개수를 지정한다는 요구와 어긋나지 않는다 — 상한도 사용자가 정한다.
+// 자체 일일 상한은 없다(2026-09-27). 실행 개수는 '1회 신청 개수'가 정하고, 하루 누적은 사람이 정한다.
+// NAVER_HARD_DAILY_LIMIT은 네이버 자체 하드리밋이라 우리가 정하는 값이 아니므로 상수다.
+//   ① 네이버 "한도 안내" 문구의 오탐 검증  ② 넘을 것 같을 때의 안내  ③ UI 현황 표시에 쓴다.
+// 이 값으로 실행을 자르지 않는다 — 실제 차단 판정은 네이버 화면(NeighborLimitError)이 한다.
 export const NAVER_HARD_DAILY_LIMIT = 100;
-
-/** 오늘 누적 신청이 이 수에 닿으면 실행을 멈춘다(사용자 설정). */
-export function requestDailyCap(): number {
-  return intSetting("neighbor_request_daily_cap");
-}
 
 // 오늘(로컬 기준) 신청 성공 수.
 export function todayRequestCount(): number {

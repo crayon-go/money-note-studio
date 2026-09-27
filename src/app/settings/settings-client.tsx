@@ -30,7 +30,7 @@ import { NaverCredentialCard } from "./naver-credential-card";
 const GROUP_HELP: Partial<Record<SettingGroup, string>> = {
   publish: "예약은 다음날부터 잡힙니다. 발행 가능 시간대를 하루 발행 개수만큼 균등 분할하고, 각 구간에서 시각 하나를 고릅니다.",
   neighbor_request:
-    "네이버 서로이웃 신청은 계정당 하루 100명이 한도입니다. 아래 일일 상한은 그보다 낮게 두는 자체 제한이며, 도달하면 실행이 멈춥니다.",
+    "네이버 서로이웃 신청은 계정당 하루 100명이 한도입니다. 이 앱은 하루 누적으로 자르지 않으니, 같은 날 여러 번 돌릴 때는 1회 신청 개수를 합쳐 보세요.",
   neighbor_comment: "댓글은 이웃 자동화 중 스팸 판정 위험이 가장 큽니다. 개수를 올릴 때는 간격도 함께 올리세요.",
   ticker: "이 그룹의 값은 서버가 부팅할 때 한 번 읽습니다. 바꾼 뒤에는 개발 서버를 재시작해야 적용됩니다.",
 };
