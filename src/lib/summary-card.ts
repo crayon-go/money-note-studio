@@ -241,10 +241,27 @@ const INK = "#0B1220"; // 먹색(대표 자막 스크림과 같은 값)
 const SLATE = "#4A5D70"; // 청회색. PANEL 위 대비 약 6:1
 const DIVIDER = "#D6D2CA";
 
+// 요점은 한 줄짜리 문장이라 길이만 맞춰 나누면 "5년간 / 납입,"처럼 구가 끊긴다. 가운데 근처의
+// 쉼표·쌍점 뒤(숫자 속 쉼표는 제외)를 먼저 고르고, 없거나 한쪽이 너무 짧으면 길이 균형으로 나눈다.
+// 대표 이미지 자막의 줄 나눔(balancedLines)은 건드리지 않는다.
+export function summaryCardTwoLines(text: string): string[] {
+  const total = graphemeLength(text);
+  let best: { at: number; distance: number } | undefined;
+  for (const match of text.matchAll(/[,;:]\s+/g)) {
+    const at = match.index + match[0].length;
+    const head = graphemeLength(text.slice(0, at).trimEnd());
+    if (head < total / 3 || total - head < total / 3) continue;
+    const distance = Math.abs(head - total / 2);
+    if (!best || distance < best.distance) best = { at, distance };
+  }
+  return best ? [text.slice(0, best.at).trimEnd(), text.slice(best.at)] : balancedLines(text, 2);
+}
+
 async function fitHeadline(text: string, fontDir: string, width: number) {
   let best: Awaited<ReturnType<typeof fitText>>;
   for (let count = 1; count <= 2; count++) {
-    const fitted = await fitText(balancedLines(text, count), "Bold", fontDir, width, 150, 60, (best?.size ?? 39) + 1, INK);
+    const lines = count === 1 ? [text] : summaryCardTwoLines(text);
+    const fitted = await fitText(lines, "Bold", fontDir, width, 150, 60, (best?.size ?? 39) + 1, INK);
     if (fitted) best = fitted;
     if (best?.size === 60) break;
   }
@@ -260,7 +277,11 @@ async function layoutPoints(points: SummaryCardPoint[], fontDir: string, width: 
       const gap = Math.round(size * 0.3);
       let lines = [await renderText(point.text, size, "SemiBold", fontDir, INK)];
       if (lines[0].info.width > width) {
-        lines = await Promise.all(balancedLines(point.text, 2).map((line) => renderText(line, size, "SemiBold", fontDir, INK)));
+        const render = (parts: string[]) => Promise.all(parts.map((line) => renderText(line, size, "SemiBold", fontDir, INK)));
+        const clause = summaryCardTwoLines(point.text);
+        lines = await render(clause);
+        // 뜻 경계로 나눈 줄이 이 크기에서 넘치면, 크기를 줄이기 전에 길이 균형 나눔을 먼저 시도한다.
+        if (lines.some((line) => line.info.width > width)) lines = await render(balancedLines(point.text, 2));
       }
       if (lines.length > 2 || lines.some((line) => line.info.width > width)) break;
       const textH = lines.reduce((sum, line) => sum + line.info.height, 0) + gap * (lines.length - 1);

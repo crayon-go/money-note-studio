@@ -5,7 +5,7 @@ import path from "node:path";
 import sharp from "sharp";
 import {
   buildSummaryCardPrompt, isSummaryCardRecord, renderSummaryCard, resolveSummaryCard, SUMMARY_CARD_SIZE,
-  summaryCardSupportOptions, writeSummaryCard, type SummaryCardRequest,
+  summaryCardSupportOptions, summaryCardTwoLines, writeSummaryCard, type SummaryCardRequest,
 } from "../src/lib/summary-card";
 import { targetSections } from "../src/lib/image-generation";
 import { generateOneImage } from "../src/lib/thumbnails";
@@ -80,6 +80,16 @@ export async function runSummaryCardPureTests(): Promise<void> {
   assert.ok(isSummaryCardRecord({ status: "done", ...resolved }));
   for (const bad of [null, [], {}, { status: "skipped" }, { status: "done", headline: "h", points: [{ icon: "info", text: 1, support: "s" }] },
     { status: "done", headline: "h" }]) assert.equal(isSummaryCardRecord(bad), false);
+
+  assert.deepEqual(summaryCardTwoLines("월 최대 70만 원까지 5년간 납입, 중간에 멈춰도 계좌는 유지된다"),
+    ["월 최대 70만 원까지 5년간 납입,", "중간에 멈춰도 계좌는 유지된다"], "쉼표 뒤에서 나눈다");
+  assert.equal(summaryCardTwoLines("잔액 1,000만 원까지는 예금자보호 한도 안에 들어간다").some((line) => /^000/.test(line)), false,
+    "숫자 속 쉼표에서는 나누지 않는다");
+  assert.equal(summaryCardTwoLines("단, 기본금리 4.5%에 우대금리 최대 1.5%p가 더해지는 구조")[0] === "단,", false,
+    "한쪽이 너무 짧아지는 쉼표는 고르지 않는다");
+  for (const text of ["월 최대 70만 원까지 5년간 납입, 중간에 멈춰도 계좌는 유지된다", "기본금리 4.5%에 우대금리 최대 1.5%p가 더해지는 구조"]) {
+    assert.equal(summaryCardTwoLines(text).join("").replace(/\s/g, ""), text.replace(/\s/g, ""), "나눠도 글자를 잃지 않는다");
+  }
 
   const slots = targetSections(Array(12).fill(BODY).join("\n\n"));
   assert.ok(slots.length >= 4);
