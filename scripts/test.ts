@@ -3759,6 +3759,12 @@ function testNeighborTemplateQuality() {
     assert.equal(analyzeTemplateRisk(text).level, "risky", `자기 블로그 유도를 통과시켰다: ${text}`);
   }
 
+  // 기본 댓글이 검열에 걸리면 러너가 조용히 걸러내 실제로 도는 목록만 줄어든다.
+  for (const text of DEFAULT_COMMENT_TEMPLATES) {
+    assert.equal(analyzeTemplateRisk(text).level, "safe", `기본 댓글 문구가 검열에 걸린다: ${text}`);
+  }
+  assert.equal(new Set(DEFAULT_COMMENT_TEMPLATES).size, DEFAULT_COMMENT_TEMPLATES.length, "기본 댓글 문구에 중복이 있다");
+
   const summary = summarizeTemplateRisks(["좋은 글 잘 읽었습니다. 정리해주신 내용이 도움이 됐어요.", "공감 꾹 누르고 갑니다", "반사 부탁드려요"]);
   assert.deepEqual(summary, { risky: 1, warn: 1 });
   const safe = safeCommentTemplates(["반사 부탁드려요", "제 블로그도 놀러오세요"]);
