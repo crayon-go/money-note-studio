@@ -1,5 +1,5 @@
 import type { Page } from "playwright";
-import { anthropic, COMMENT_MODEL_ID } from "./anthropic";
+import { anthropic, COMMENT_MODEL_ID, THINKING_OFF_SONNET_5_5 } from "./anthropic";
 
 // AI 맞춤 댓글 생성 — 글 제목·본문 첫 부분을 읽고 그 글에 맞는 짧은 댓글을 만든다.
 // 실패(LLM 오류·본문 추출 실패) 시 null을 반환하고 호출부가 템플릿으로 fallback한다.
@@ -65,10 +65,11 @@ export async function generateAiComment(snippet: PostSnippet): Promise<string | 
   try {
     const res = await anthropic().messages.create({
       model: COMMENT_MODEL_ID,
-      // 댓글은 60~100자면 충분하고 200자 넘으면 아래에서 버린다. Sonnet 5는 thinking이
+      // 댓글은 60~100자면 충분하고 200자 넘으면 아래에서 버린다. Sonnet 5 이후 thinking이
       // 기본 on이라 max_tokens(=thinking+텍스트 합계)를 300으로 두면 thinking이 다 먹고
       // 댓글이 잘린다(실측 stop_reason=max_tokens). 짧은 답에 thinking은 불필요 → 끈다.
-      thinking: { type: "disabled" },
+      // Sonnet 5.5는 disabled가 400이라 between_tools로 끈다(anthropic.ts 참고).
+      thinking: THINKING_OFF_SONNET_5_5,
       max_tokens: 300,
       system: COMMENT_SYSTEM_PROMPT,
       messages: [

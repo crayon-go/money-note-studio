@@ -1,4 +1,5 @@
 import { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
+import type { ThinkingConfigParam } from "@anthropic-ai/sdk/resources/messages";
 import { BLOG_NAME } from "./brand";
 
 let _client: AnthropicBedrock | null = null;
@@ -48,12 +49,18 @@ export const DRAFT_MODEL_ID =
 // 금융 안전 규칙을 지키는 깊이가 조용히 줄어들므로 Opus 5 때의 기본값을 명시해 둔다.
 export const DRAFT_OUTPUT_CONFIG = { effort: "high" } as const;
 
-// 댓글·콘텐츠 스튜디오용. Haiku 계열에서 Sonnet 5로 상향(2026-08).
+// 댓글·콘텐츠 스튜디오용. Haiku 계열에서 Sonnet 5로 상향(2026-08), Sonnet 5.5로 교체(2026-09-30).
 export const COMMENT_MODEL_ID =
   process.env.BEDROCK_COMMENT_MODEL_ID ??
   process.env.COMMENT_MODEL_ID ??
   process.env.ANTHROPIC_DEFAULT_SONNET_MODEL ??
-  "global.anthropic.claude-sonnet-5";
+  "global.anthropic.claude-sonnet-5-5";
+
+// 짧은 답(댓글·헬스체크)에서 thinking을 끄는 설정. Sonnet 5.5는 `{type:"disabled"}`가 400이고
+// 가장 낮은 설정이 `between_tools`다(effort `high` 이하에서만, 다른 필드 없이). SDK 0.95 타입에
+// 아직 없어서 캐스팅한다. **Sonnet 5.5 전용 값이다** — 다른 모델은 이 값을 400으로 거절하므로
+// COMMENT_MODEL_ID를 다른 세대로 바꾸면 여기도 함께 바꿔야 한다.
+export const THINKING_OFF_SONNET_5_5 = { type: "between_tools" } as unknown as ThinkingConfigParam;
 
 export const CONTENT_STUDIO_MODEL_ID =
   process.env.BEDROCK_CONTENT_STUDIO_MODEL_ID ?? COMMENT_MODEL_ID;

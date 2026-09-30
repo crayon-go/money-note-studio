@@ -165,7 +165,7 @@ export async function generateContentStudioSelection({
       system: CONTENT_STUDIO_CANDIDATE_SYSTEM_PROMPT,
       prompt: buildContentStudioCandidatePrompt(requestContext),
       model: CONTENT_STUDIO_MODEL_ID,
-      // Sonnet 5는 thinking이 기본 on이고 max_tokens가 thinking+텍스트 합계 상한이다.
+      // Sonnet 5 이후 thinking이 기본 on이고 max_tokens가 thinking+텍스트 합계 상한이다.
       // 후보 XML 자체는 ~2000토큰인데 thinking 몫이 회차마다 크게 흔들린다 —
       // 같은 프롬프트 6회에서 출력 총량이 3,864~10,658토큰이었다(2026-08-16 실측).
       // 12,000은 그 최댓값과 12%밖에 안 떨어져 있어서 **간헐적으로 잘렸다**.

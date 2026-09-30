@@ -157,7 +157,7 @@ BEDROCK_MODEL_ID                       # 예: global.anthropic.claude-opus-5-5 (
                                        # application inference profile ARN을 넣는다(403 방지).
                                        # 셸의 ANTHROPIC_DEFAULT_OPUS_MODEL/…_SONNET_MODEL이
                                        # 그 ARN이면 비워 둬도 된다
-BEDROCK_COMMENT_MODEL_ID               # 댓글 자동화용 (Sonnet 5)
+BEDROCK_COMMENT_MODEL_ID               # 댓글 자동화용 (Sonnet 5.5)
 BEDROCK_CONTENT_STUDIO_MODEL_ID        # 선택: 본문 작성 후 제목 후보용. 없으면 댓글 모델 사용
 AZURE_OPENAI_ENDPOINT / AZURE_OPENAI_API_KEY  # 이미지 생성(gpt-image)
 AZURE_OPENAI_DEPLOYMENT_15 / AZURE_OPENAI_DEPLOYMENT_2  # 대체 모델 / 주 모델(gpt-image-2.5-sunburst)
@@ -165,7 +165,7 @@ AZURE_OPENAI_DEPLOYMENT_15 / AZURE_OPENAI_DEPLOYMENT_2  # 대체 모델 / 주 �
 
 **운영 수치(발행량·이웃 신청수·간격·추가 대기 시간·상한)는 env가 아니라 대시보드 설정 화면에서 조절한다.** 시간 단위는 전부 초·분·시·일로 노출한다 — ms는 쓰지 않는다. 값은 `settings` 테이블에 저장되고 수동 실행·자동실행 티커·오토파일럿이 같은 값을 읽는다. 브라우저 localStorage에는 수치를 두지 않는다 — 더 안전해진 코드 기본값보다 오래 살아남아 사고를 낸 전례가 있다.
 
-Bedrock은 `BEDROCK_MODEL_ID`에 Opus 애플리케이션 추론 프로파일, `BEDROCK_COMMENT_MODEL_ID`에 Sonnet 프로파일을 지정해 사용한다. 제목 후보는 별도 설정이 없으면 Sonnet을 공유한다. 2026-09-22 운영 설정은 `~/.zshrc`의 해당 프로파일과 일치하며 두 경로 모두 실제 응답을 확인했다. Fable·Haiku의 셸 설정도 있지만 현재 앱의 역할을 자동으로 바꾸지는 않는다. 서버를 시작하는 프로세스에는 `AWS_BEARER_TOKEN_BEDROCK`이 전달돼야 한다.
+Bedrock은 `BEDROCK_MODEL_ID`에 Opus 애플리케이션 추론 프로파일, `BEDROCK_COMMENT_MODEL_ID`에 Sonnet 프로파일을 지정해 사용한다. 제목 후보는 별도 설정이 없으면 Sonnet을 공유한다. 2026-09-22 운영 설정은 `~/.zshrc`의 해당 프로파일과 일치하며 두 경로 모두 실제 응답을 확인했다. Fable·Haiku의 셸 설정도 있지만 현재 앱의 역할을 자동으로 바꾸지는 않는다. 서버를 시작하는 프로세스에는 `AWS_BEARER_TOKEN_BEDROCK`이 전달돼야 한다. 2026-09-30 Sonnet을 5.5 프로파일로 교체했다 — 5.5는 `thinking: {type:"disabled"}`를 400으로 거절하므로 댓글·헬스체크는 `THINKING_OFF_SONNET_5_5`(`between_tools`)로 thinking을 끈다. 이 값은 Sonnet 5.5 전용이라 댓글 모델을 다른 세대로 바꾸면 함께 바꾼다.
 
 이미지 엔드포인트는 `https://<리소스>/openai/v1`을 사용한다. 전체 `/openai/v1/images/generations` 주소를 넣어도 같은 요청으로 정규화하며, v1 요청의 `model`은 `AZURE_OPENAI_DEPLOYMENT_2`다. 변수 이름은 기존 설정 호환 때문에 유지하고 기본 모델은 `gpt-image-2.5-sunburst`로 바꿨다. 연결 상태의 모델 목록 조회는 생성 성공을 보증하지 않는다. 운영 적용 시 새 모델의 1024×1024 이미지 1장을 폴백 없이 생성·디코딩했으며, 기존 정상 사진은 일괄 재생성하지 않았다.
 
