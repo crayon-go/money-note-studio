@@ -3765,6 +3765,20 @@ function testNeighborTemplateQuality() {
   }
   assert.equal(new Set(DEFAULT_COMMENT_TEMPLATES).size, DEFAULT_COMMENT_TEMPLATES.length, "기본 댓글 문구에 중복이 있다");
 
+  // 신청 메시지도 러너가 isSafeCommentText로 거르므로 걸리는 문구는 조용히 빠져 실제 목록이 줄어든다.
+  // 같은 줄(특히 마무리 줄)이 여러 메시지에 반복되면 받는 사람이 정형 문구로 읽는다.
+  assert.ok(DEFAULT_NEIGHBOR_MESSAGES.length >= 100, "기본 신청 메시지가 100개 미만이다");
+  assert.equal(new Set(DEFAULT_NEIGHBOR_MESSAGES).size, DEFAULT_NEIGHBOR_MESSAGES.length, "기본 신청 메시지에 중복이 있다");
+  const requestLines = new Set<string>();
+  for (const text of DEFAULT_NEIGHBOR_MESSAGES) {
+    assert.equal(analyzeTemplateRisk(text).level, "safe", `기본 신청 메시지가 검열에 걸린다: ${text}`);
+    assert.ok(text.length <= 100, `기본 신청 메시지가 네이버 글자 수 제한(100자)을 넘는다: ${text}`);
+    for (const line of text.split("\n")) {
+      assert.ok(!requestLines.has(line), `기본 신청 메시지에 같은 줄이 반복된다: ${line}`);
+      requestLines.add(line);
+    }
+  }
+
   const summary = summarizeTemplateRisks(["좋은 글 잘 읽었습니다. 정리해주신 내용이 도움이 됐어요.", "공감 꾹 누르고 갑니다", "반사 부탁드려요"]);
   assert.deepEqual(summary, { risky: 1, warn: 1 });
   const safe = safeCommentTemplates(["반사 부탁드려요", "제 블로그도 놀러오세요"]);
